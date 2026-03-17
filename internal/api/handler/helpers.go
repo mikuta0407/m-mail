@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 )
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -17,4 +18,8 @@ func writeError(w http.ResponseWriter, status int, message, code string) {
 
 func stub501(w http.ResponseWriter, _ *http.Request) {
 	writeError(w, http.StatusNotImplemented, "not implemented", "NOT_IMPLEMENTED")
+}
+
+func portStr(port int) string {
+	return strconv.Itoa(port)
 }

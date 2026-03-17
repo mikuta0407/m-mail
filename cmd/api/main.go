@@ -1,15 +1,20 @@
 package main
 
 import (
+	"context"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 
+	dbpkg "github.com/mikuta0407/m-mail/db"
 	"github.com/mikuta0407/m-mail/internal/api"
 	"github.com/mikuta0407/m-mail/internal/auth"
 	"github.com/mikuta0407/m-mail/internal/config"
-	dbpkg "github.com/mikuta0407/m-mail/db"
+	imapmanager "github.com/mikuta0407/m-mail/internal/imap"
+	"github.com/mikuta0407/m-mail/internal/notify"
 	storagedb "github.com/mikuta0407/m-mail/internal/storage/db"
 	"github.com/mikuta0407/m-mail/static"
 )
@@ -17,6 +22,9 @@ import (
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -37,9 +45,17 @@ func main() {
 		slog.Error("failed to init crypto", "error", err)
 		os.Exit(1)
 	}
-	_ = crypto // used by account handlers in later tasks
 
 	sessions := auth.NewSessionStore(cfg.SessionAuthKey, cfg.SessionEncKey, cfg.Secure)
+	broker := notify.NewBroker()
+	manager := imapmanager.NewAccountManager(database, broker, crypto)
+
+	// Start IMAP sync for all existing accounts.
+	go func() {
+		if err := manager.StartAll(ctx); err != nil {
+			slog.Error("manager: StartAll failed", "error", err)
+		}
+	}()
 
 	distFS, err := fs.Sub(static.FS, "dist")
 	if err != nil {
@@ -51,6 +67,8 @@ func main() {
 		DB:         database,
 		Sessions:   sessions,
 		Crypto:     crypto,
+		Broker:     broker,
+		Manager:    manager,
 		CSRFKey:    cfg.SessionAuthKey[:32],
 		Secure:     cfg.Secure,
 		FrontendFS: distFS,

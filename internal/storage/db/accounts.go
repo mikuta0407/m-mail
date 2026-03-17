@@ -138,6 +138,35 @@ func (db *DB) GetAccountWithSecret(ctx context.Context, accountID string) (Accou
 	return a, nil
 }
 
+// ListAllAccountsWithSecret returns all accounts (all users) with encrypted secrets.
+// Used internally by AccountManager at startup — never expose to API responses.
+func (db *DB) ListAllAccountsWithSecret(ctx context.Context) ([]AccountWithSecret, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT id, user_id, display_name, imap_host, imap_port, imap_tls,
+		       smtp_host, smtp_port, smtp_tls, username, created_at, secret_encrypted
+		FROM accounts ORDER BY created_at ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list all accounts: %w", err)
+	}
+	defer rows.Close()
+
+	var accounts []AccountWithSecret
+	for rows.Next() {
+		var a AccountWithSecret
+		if err := rows.Scan(
+			&a.ID, &a.UserID, &a.DisplayName,
+			&a.IMAPHost, &a.IMAPPort, &a.IMAPTLS,
+			&a.SMTPHost, &a.SMTPPort, &a.SMTPTLS,
+			&a.Username, &a.CreatedAt, &a.EncryptedSecret,
+		); err != nil {
+			return nil, fmt.Errorf("scan account with secret: %w", err)
+		}
+		accounts = append(accounts, a)
+	}
+	return accounts, rows.Err()
+}
+
 func (db *DB) DeleteAccount(ctx context.Context, userID, accountID string) error {
 	res, err := db.ExecContext(ctx,
 		`DELETE FROM accounts WHERE id = ? AND user_id = ?`,

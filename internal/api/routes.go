@@ -13,6 +13,8 @@ import (
 	"github.com/mikuta0407/m-mail/internal/api/handler"
 	apimiddleware "github.com/mikuta0407/m-mail/internal/api/middleware"
 	"github.com/mikuta0407/m-mail/internal/auth"
+	imappkg "github.com/mikuta0407/m-mail/internal/imap"
+	"github.com/mikuta0407/m-mail/internal/notify"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
@@ -20,6 +22,8 @@ type RouterDeps struct {
 	DB         *db.DB
 	Sessions   *auth.SessionStore
 	Crypto     *auth.Crypto
+	Broker     *notify.Broker
+	Manager    *imappkg.AccountManager
 	CSRFKey    []byte
 	Secure     bool
 	FrontendFS fs.FS
@@ -51,7 +55,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	))
 
 	authH := handler.NewAuthHandler(deps.DB, deps.Sessions)
-	accountH := handler.NewAccountHandler(deps.DB, deps.Sessions, deps.Crypto)
+	accountH := handler.NewAccountHandler(deps.DB, deps.Sessions, deps.Crypto, deps.Manager)
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	requireAuth := apimiddleware.RequireAuth(deps.Sessions)
 
@@ -95,7 +99,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 			r.Put("/settings/notifications/{mailboxID}", handler.NotificationUpdate)
 
 			// SSE
-			r.Get("/events", handler.SSEEvents)
+			r.Get("/events", handler.SSEEventsHandler(deps.Sessions, deps.Broker))
 		})
 	})
 

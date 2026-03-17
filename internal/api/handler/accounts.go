@@ -1,9 +1,9 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -17,10 +17,11 @@ type AccountHandler struct {
 	db       *db.DB
 	sessions *auth.SessionStore
 	crypto   *auth.Crypto
+	manager  *imappkg.AccountManager
 }
 
-func NewAccountHandler(database *db.DB, sessions *auth.SessionStore, crypto *auth.Crypto) *AccountHandler {
-	return &AccountHandler{db: database, sessions: sessions, crypto: crypto}
+func NewAccountHandler(database *db.DB, sessions *auth.SessionStore, crypto *auth.Crypto, manager *imappkg.AccountManager) *AccountHandler {
+	return &AccountHandler{db: database, sessions: sessions, crypto: crypto, manager: manager}
 }
 
 // GET /api/accounts
@@ -49,8 +50,9 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify IMAP credentials before saving
+	imapPort := portStr(req.IMAPPort)
 	if err := imappkg.TestConnection(
-		req.IMAPHost, fmt.Sprintf("%d", req.IMAPPort), req.IMAPTLS,
+		req.IMAPHost, imapPort, req.IMAPTLS,
 		req.Username, req.Password,
 	); err != nil {
 		writeError(w, http.StatusBadRequest,
@@ -71,6 +73,18 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
 	}
+
+	// Start IMAP sync for the new account in the background
+	go func() {
+		full, err := h.db.GetAccountWithSecret(context.Background(), account.ID)
+		if err != nil {
+			return
+		}
+		if err := h.manager.AddAccount(context.Background(), full, userID); err != nil {
+			_ = err // logged by manager
+		}
+	}()
+
 	writeJSON(w, http.StatusCreated, account)
 }
 
