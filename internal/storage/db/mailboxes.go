@@ -143,6 +143,35 @@ func (db *DB) ListNotifyMailboxes(ctx context.Context, accountID string, maxCoun
 	return result, rows.Err()
 }
 
+// GetMailboxByAttribute finds the first mailbox for an account whose attributes
+// contain attr (e.g. `\Sent`). Falls back to searching by name if not found.
+func (db *DB) GetMailboxByAttribute(ctx context.Context, accountID, attr string) (Mailbox, error) {
+	// SQLite JSON_EACH to find attribute in JSON array
+	rows, err := db.QueryContext(ctx, `
+		SELECT id, account_id, name, delimiter, attributes, uid_validity, last_uid, last_sync_at
+		FROM mailboxes
+		WHERE account_id = ?
+		  AND EXISTS (
+		      SELECT 1 FROM json_each(attributes)
+		      WHERE lower(value) = lower(?)
+		  )
+		LIMIT 1`,
+		accountID, attr,
+	)
+	if err != nil {
+		return Mailbox{}, fmt.Errorf("get mailbox by attr: %w", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		m, err := scanMailboxRow(rows)
+		if err != nil {
+			return Mailbox{}, err
+		}
+		return m, nil
+	}
+	return Mailbox{}, ErrNotFound
+}
+
 func scanMailbox(row *sql.Row) (Mailbox, error) {
 	var m Mailbox
 	var attrsJSON string

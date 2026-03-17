@@ -57,7 +57,9 @@ func NewRouter(deps RouterDeps) http.Handler {
 	authH := handler.NewAuthHandler(deps.DB, deps.Sessions)
 	accountH := handler.NewAccountHandler(deps.DB, deps.Sessions, deps.Crypto, deps.Manager)
 	mailboxH := handler.NewMailboxHandler(deps.DB, deps.Sessions)
-	messageH := handler.NewMessageHandler(deps.DB, deps.Sessions, deps.Manager)
+	messageH := handler.NewMessageHandler(deps.DB, deps.Sessions, deps.Manager, deps.Broker)
+	sendH := handler.NewSendHandler(deps.DB, deps.Sessions, deps.Manager)
+	settingsH := handler.NewSettingsHandler(deps.DB, deps.Sessions, deps.Manager)
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	requireAuth := apimiddleware.RequireAuth(deps.Sessions)
 
@@ -90,15 +92,15 @@ func NewRouter(deps RouterDeps) http.Handler {
 			r.Get("/mailboxes/{mailboxID}/messages/{uid}/inline/{cid}", messageH.InlineGet)
 
 			// Send & Drafts
-			r.Post("/send", handler.SendMessage)
-			r.Get("/outbox/{id}", handler.OutboxGet)
-			r.Post("/drafts", handler.DraftCreate)
-			r.Patch("/drafts/{mailboxID}/{uid}", handler.DraftUpdate)
-			r.Delete("/drafts/{mailboxID}/{uid}", handler.DraftDelete)
+			r.Post("/send", sendH.SendMessage)
+			r.Get("/outbox/{id}", sendH.OutboxGet)
+			r.Post("/drafts", sendH.DraftCreate)
+			r.Patch("/drafts/{mailboxID}/{uid}", sendH.DraftUpdate)
+			r.Delete("/drafts/{mailboxID}/{uid}", sendH.DraftDelete)
 
 			// Settings
-			r.Get("/settings/notifications", handler.NotificationList)
-			r.Put("/settings/notifications/{mailboxID}", handler.NotificationUpdate)
+			r.Get("/settings/notifications", settingsH.NotificationList)
+			r.Put("/settings/notifications/{mailboxID}", settingsH.NotificationUpdate)
 
 			// SSE
 			r.Get("/events", handler.SSEEventsHandler(deps.Sessions, deps.Broker))

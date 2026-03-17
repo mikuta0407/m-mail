@@ -15,6 +15,7 @@ import (
 	"github.com/mikuta0407/m-mail/internal/config"
 	imapmanager "github.com/mikuta0407/m-mail/internal/imap"
 	"github.com/mikuta0407/m-mail/internal/notify"
+	smtppkg "github.com/mikuta0407/m-mail/internal/smtp"
 	storagedb "github.com/mikuta0407/m-mail/internal/storage/db"
 	"github.com/mikuta0407/m-mail/static"
 )
@@ -56,6 +57,10 @@ func main() {
 			slog.Error("manager: StartAll failed", "error", err)
 		}
 	}()
+
+	// Start outbox worker.
+	outboxWorker := smtppkg.NewWorker(database, crypto, manager)
+	go outboxWorker.Start(ctx)
 
 	distFS, err := fs.Sub(static.FS, "dist")
 	if err != nil {

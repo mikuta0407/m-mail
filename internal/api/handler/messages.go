@@ -12,6 +12,7 @@ import (
 	"github.com/mikuta0407/m-mail/internal/auth"
 	imappkg "github.com/mikuta0407/m-mail/internal/imap"
 	mimepkg "github.com/mikuta0407/m-mail/internal/mime"
+	"github.com/mikuta0407/m-mail/internal/notify"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 
 	imap "github.com/emersion/go-imap/v2"
@@ -21,10 +22,11 @@ type MessageHandler struct {
 	db       *db.DB
 	sessions *auth.SessionStore
 	manager  *imappkg.AccountManager
+	broker   *notify.Broker
 }
 
-func NewMessageHandler(database *db.DB, sessions *auth.SessionStore, manager *imappkg.AccountManager) *MessageHandler {
-	return &MessageHandler{db: database, sessions: sessions, manager: manager}
+func NewMessageHandler(database *db.DB, sessions *auth.SessionStore, manager *imappkg.AccountManager, broker *notify.Broker) *MessageHandler {
+	return &MessageHandler{db: database, sessions: sessions, manager: manager, broker: broker}
 }
 
 // addressInfo is the JSON shape used in API responses.
@@ -240,12 +242,23 @@ func (h *MessageHandler) FlagsUpdate(w http.ResponseWriter, r *http.Request) {
 	addFlags := stringsToFlags(req.Add)
 	removeFlags := stringsToFlags(req.Remove)
 
-	if err := imappkg.StoreFlags(r.Context(), client, mailbox.Name, uint32(uid), addFlags, removeFlags); err != nil {
+	currentFlags, err := imappkg.StoreAndFetchFlags(r.Context(), client, mailbox.Name, uint32(uid), addFlags, removeFlags)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "store flags failed: "+err.Error(), "STORE_ERROR")
 		return
 	}
 
-	w.WriteHeader(http.StatusNoContent)
+	// Publish SSE event
+	h.broker.Publish(userID, notify.Event{
+		Type: notify.EventFlagsUpdate,
+		Data: notify.FlagsUpdatedData{
+			MailboxID: mailboxID,
+			UID:       uint32(uid),
+			Flags:     currentFlags,
+		},
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{"flags": currentFlags})
 }
 
 // resolveMailbox looks up the mailbox by ID, verifies user ownership via the account,
