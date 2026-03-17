@@ -1,3 +1,9 @@
+# Load .env if it exists
+ifneq (,$(wildcard .env))
+  include .env
+  export
+endif
+
 .PHONY: dev-api dev-web build build-web migrate migrate-down test lint
 
 # Run API server
