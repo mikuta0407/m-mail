@@ -13,6 +13,7 @@ type Config struct {
 	SessionEncKey  []byte // 32 bytes (optional)
 	ListenAddr     string
 	LogLevel       string
+	Secure         bool // true in production (HTTPS); sets Secure flag on cookies
 }
 
 func Load() (*Config, error) {
@@ -20,6 +21,7 @@ func Load() (*Config, error) {
 		DBPath:     getEnv("DB_PATH", "./m-mail.db"),
 		ListenAddr: getEnv("LISTEN_ADDR", ":8080"),
 		LogLevel:   getEnv("LOG_LEVEL", "info"),
+		Secure:     os.Getenv("SECURE") == "true",
 	}
 
 	secretHex := mustEnv("APP_SECRET_KEY")
