@@ -1,0 +1,7 @@
+.env
+*.db
+data/
+apps/web/node_modules/
+apps/web/dist/
+static/dist/
+!static/dist/index.html

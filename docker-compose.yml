@@ -1,0 +1,5 @@
+# SQLite を使用するため DB サービスは不要
+# 開発時は make dev-api / make dev-web のみで起動できます
+#
+# 将来 PostgreSQL に移行する場合はここにサービスを追加してください
+services: {}

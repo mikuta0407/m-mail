@@ -1,0 +1,33 @@
+.PHONY: dev-api dev-web build build-web migrate migrate-down test lint
+
+# Run API server
+dev-api:
+	go run ./cmd/api
+
+# Run frontend dev server (Vite, proxies /api to :8080)
+dev-web:
+	cd apps/web && npm run dev
+
+# Build frontend into static/dist, then build Go binary (single binary with embedded frontend)
+build: build-web
+	go build -o bin/m-mail ./cmd/api
+
+# Build frontend only
+build-web:
+	cd apps/web && npm run build
+
+# Run DB migrations (up)
+migrate:
+	goose -dir db/migrations sqlite3 "$${DB_PATH:-./m-mail.db}" up
+
+# Roll back last migration
+migrate-down:
+	goose -dir db/migrations sqlite3 "$${DB_PATH:-./m-mail.db}" down
+
+# Run Go tests
+test:
+	go test ./...
+
+# Run linter (requires golangci-lint)
+lint:
+	golangci-lint run ./...
