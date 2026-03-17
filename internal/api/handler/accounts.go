@@ -3,11 +3,13 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/mikuta0407/m-mail/internal/auth"
+	imappkg "github.com/mikuta0407/m-mail/internal/imap"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
@@ -43,6 +45,16 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := req.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error(), "BAD_REQUEST")
+		return
+	}
+
+	// Verify IMAP credentials before saving
+	if err := imappkg.TestConnection(
+		req.IMAPHost, fmt.Sprintf("%d", req.IMAPPort), req.IMAPTLS,
+		req.Username, req.Password,
+	); err != nil {
+		writeError(w, http.StatusBadRequest,
+			"IMAP connection failed: "+err.Error(), "IMAP_CONNECTION_FAILED")
 		return
 	}
 
