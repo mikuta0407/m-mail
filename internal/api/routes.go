@@ -17,26 +17,23 @@ import (
 )
 
 type RouterDeps struct {
-	DB       *db.DB
-	Sessions *auth.SessionStore
-	// CSRF key (32 bytes); reuses SessionAuthKey[:32]
-	CSRFKey []byte
-	Secure  bool
-	// Embedded frontend filesystem (dist/)
+	DB         *db.DB
+	Sessions   *auth.SessionStore
+	Crypto     *auth.Crypto
+	CSRFKey    []byte
+	Secure     bool
 	FrontendFS fs.FS
 }
 
 func NewRouter(deps RouterDeps) http.Handler {
 	r := chi.NewRouter()
-
 	r.Use(chimiddleware.RequestID)
 	r.Use(chimiddleware.RealIP)
 	r.Use(chimiddleware.Logger)
 	r.Use(chimiddleware.Recoverer)
 
-	// gorilla/csrf requires PlaintextHTTPContextKey when running over plain HTTP.
-	// Must be added BEFORE the CSRF middleware so the context key is set when
-	// CSRF runs its origin/referer checks.
+	// gorilla/csrf requires PlaintextHTTPContextKey before CSRF middleware
+	// when running over plain HTTP (dev). Must be first.
 	if !deps.Secure {
 		r.Use(func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,42 +43,82 @@ func NewRouter(deps RouterDeps) http.Handler {
 		})
 	}
 
-	// CSRF protection (exempts GET/HEAD/OPTIONS automatically)
-	csrfOpts := []csrf.Option{
+	r.Use(csrf.Protect(deps.CSRFKey,
 		csrf.RequestHeader("X-CSRF-Token"),
 		csrf.CookieName("_csrf"),
 		csrf.SameSite(csrf.SameSiteLaxMode),
 		csrf.Secure(deps.Secure),
-	}
-	r.Use(csrf.Protect(deps.CSRFKey, csrfOpts...))
+	))
 
 	authH := handler.NewAuthHandler(deps.DB, deps.Sessions)
+	accountH := handler.NewAccountHandler(deps.DB, deps.Sessions, deps.Crypto)
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	requireAuth := apimiddleware.RequireAuth(deps.Sessions)
 
-	// Public API routes
 	r.Route("/api", func(r chi.Router) {
+		// Public
+		r.Get("/csrf-token", handler.CSRFToken)
 		r.With(loginLimiter.Limit).Post("/login", authH.Login)
 		r.With(loginLimiter.Limit).Post("/register", authH.Register) // TODO: remove before production
-		r.Get("/csrf-token", handler.CSRFToken)
 
-		// Authenticated routes
+		// Authenticated
 		r.Group(func(r chi.Router) {
 			r.Use(requireAuth)
+
 			r.Post("/logout", authH.Logout)
 			r.Get("/me", authH.Me)
 
-			// Stubs for subsequent tasks (returns 501)
-			r.Get("/accounts", stub501)
-			r.Post("/accounts", stub501)
-			r.Delete("/accounts/{accountID}", stub501)
+			// Accounts
+			r.Get("/accounts", accountH.List)
+			r.Post("/accounts", accountH.Create)
+			r.Delete("/accounts/{accountID}", accountH.Delete)
+
+			// Mailboxes
+			r.Get("/accounts/{accountID}/mailboxes", handler.MailboxList)
+
+			// Messages
+			r.Get("/mailboxes/{mailboxID}/messages", handler.MessageList)
+			r.Get("/mailboxes/{mailboxID}/messages/{uid}", handler.MessageGet)
+			r.Patch("/mailboxes/{mailboxID}/messages/{uid}/flags", handler.FlagsUpdate)
+			r.Get("/mailboxes/{mailboxID}/messages/{uid}/attachments/{partID}", handler.AttachmentGet)
+			r.Get("/mailboxes/{mailboxID}/messages/{uid}/inline/{cid}", handler.InlineGet)
+
+			// Send & Drafts
+			r.Post("/send", handler.SendMessage)
+			r.Get("/outbox/{id}", handler.OutboxGet)
+			r.Post("/drafts", handler.DraftCreate)
+			r.Patch("/drafts/{mailboxID}/{uid}", handler.DraftUpdate)
+			r.Delete("/drafts/{mailboxID}/{uid}", handler.DraftDelete)
+
+			// Settings
+			r.Get("/settings/notifications", handler.NotificationList)
+			r.Put("/settings/notifications/{mailboxID}", handler.NotificationUpdate)
+
+			// SSE
+			r.Get("/events", handler.SSEEvents)
 		})
 	})
 
-	// Serve embedded SPA — must be last
+	// Health check (no auth)
+	r.Get("/healthz", healthz(deps.DB))
+
+	// SPA — must be last
 	r.Handle("/*", spaHandler(http.FS(deps.FrontendFS)))
 
 	return r
+}
+
+func healthz(database *db.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := database.Ping(r.Context()); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte(`{"status":"error","message":"db unavailable"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"status":"ok"}`))
+	}
 }
 
 func spaHandler(fsys http.FileSystem) http.Handler {
@@ -95,10 +132,4 @@ func spaHandler(fsys http.FileSystem) http.Handler {
 		}
 		fileServer.ServeHTTP(w, r)
 	})
-}
-
-func stub501(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusNotImplemented)
-	w.Write([]byte(`{"error":"not implemented","code":"NOT_IMPLEMENTED"}`))
 }

@@ -1,0 +1,168 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+type Account struct {
+	ID          string    `json:"id"`
+	UserID      string    `json:"user_id,omitempty"`
+	DisplayName string    `json:"display_name"`
+	IMAPHost    string    `json:"imap_host"`
+	IMAPPort    int       `json:"imap_port"`
+	IMAPTLS     string    `json:"imap_tls"`
+	SMTPHost    string    `json:"smtp_host"`
+	SMTPPort    int       `json:"smtp_port"`
+	SMTPTLS     string    `json:"smtp_tls"`
+	Username    string    `json:"username"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// AccountWithSecret includes the encrypted password for internal use only.
+// Never serialise this to JSON responses.
+type AccountWithSecret struct {
+	Account
+	EncryptedSecret []byte `json:"-"`
+}
+
+type CreateAccountParams struct {
+	DisplayName     string `json:"display_name"`
+	IMAPHost        string `json:"imap_host"`
+	IMAPPort        int    `json:"imap_port"`
+	IMAPTLS         string `json:"imap_tls"`
+	SMTPHost        string `json:"smtp_host"`
+	SMTPPort        int    `json:"smtp_port"`
+	SMTPTLS         string `json:"smtp_tls"`
+	Username        string `json:"username"`
+	Password        string `json:"password"` // plaintext, only used during creation
+	EncryptedSecret []byte `json:"-"`         // set by handler after encryption
+}
+
+func (p *CreateAccountParams) Validate() error {
+	if p.IMAPHost == "" || p.SMTPHost == "" || p.Username == "" || p.Password == "" {
+		return fmt.Errorf("imap_host, smtp_host, username, password are required")
+	}
+	if p.IMAPPort <= 0 || p.SMTPPort <= 0 {
+		return fmt.Errorf("imap_port and smtp_port must be positive")
+	}
+	validTLS := map[string]bool{"tls": true, "starttls": true, "none": true}
+	if !validTLS[p.IMAPTLS] || !validTLS[p.SMTPTLS] {
+		return fmt.Errorf("tls must be one of: tls, starttls, none")
+	}
+	return nil
+}
+
+func (db *DB) CreateAccount(ctx context.Context, userID string, p CreateAccountParams) (Account, error) {
+	row := db.QueryRowContext(ctx, `
+		INSERT INTO accounts
+		  (user_id, display_name, imap_host, imap_port, imap_tls,
+		   smtp_host, smtp_port, smtp_tls, username, secret_encrypted)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		RETURNING id, user_id, display_name, imap_host, imap_port, imap_tls,
+		          smtp_host, smtp_port, smtp_tls, username, created_at`,
+		userID, p.DisplayName, p.IMAPHost, p.IMAPPort, p.IMAPTLS,
+		p.SMTPHost, p.SMTPPort, p.SMTPTLS, p.Username, p.EncryptedSecret,
+	)
+	return scanAccount(row)
+}
+
+func (db *DB) ListAccounts(ctx context.Context, userID string) ([]Account, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT id, user_id, display_name, imap_host, imap_port, imap_tls,
+		       smtp_host, smtp_port, smtp_tls, username, created_at
+		FROM accounts WHERE user_id = ? ORDER BY created_at ASC`,
+		userID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list accounts: %w", err)
+	}
+	defer rows.Close()
+
+	var accounts []Account
+	for rows.Next() {
+		var a Account
+		if err := rows.Scan(
+			&a.ID, &a.UserID, &a.DisplayName,
+			&a.IMAPHost, &a.IMAPPort, &a.IMAPTLS,
+			&a.SMTPHost, &a.SMTPPort, &a.SMTPTLS,
+			&a.Username, &a.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan account: %w", err)
+		}
+		accounts = append(accounts, a)
+	}
+	if accounts == nil {
+		accounts = []Account{}
+	}
+	return accounts, rows.Err()
+}
+
+func (db *DB) GetAccount(ctx context.Context, userID, accountID string) (Account, error) {
+	row := db.QueryRowContext(ctx, `
+		SELECT id, user_id, display_name, imap_host, imap_port, imap_tls,
+		       smtp_host, smtp_port, smtp_tls, username, created_at
+		FROM accounts WHERE id = ? AND user_id = ?`,
+		accountID, userID,
+	)
+	a, err := scanAccount(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	return a, err
+}
+
+func (db *DB) GetAccountWithSecret(ctx context.Context, accountID string) (AccountWithSecret, error) {
+	row := db.QueryRowContext(ctx, `
+		SELECT id, user_id, display_name, imap_host, imap_port, imap_tls,
+		       smtp_host, smtp_port, smtp_tls, username, created_at, secret_encrypted
+		FROM accounts WHERE id = ?`,
+		accountID,
+	)
+	var a AccountWithSecret
+	err := row.Scan(
+		&a.ID, &a.UserID, &a.DisplayName,
+		&a.IMAPHost, &a.IMAPPort, &a.IMAPTLS,
+		&a.SMTPHost, &a.SMTPPort, &a.SMTPTLS,
+		&a.Username, &a.CreatedAt, &a.EncryptedSecret,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AccountWithSecret{}, ErrNotFound
+	}
+	if err != nil {
+		return AccountWithSecret{}, fmt.Errorf("get account with secret: %w", err)
+	}
+	return a, nil
+}
+
+func (db *DB) DeleteAccount(ctx context.Context, userID, accountID string) error {
+	res, err := db.ExecContext(ctx,
+		`DELETE FROM accounts WHERE id = ? AND user_id = ?`,
+		accountID, userID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete account: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanAccount(row *sql.Row) (Account, error) {
+	var a Account
+	err := row.Scan(
+		&a.ID, &a.UserID, &a.DisplayName,
+		&a.IMAPHost, &a.IMAPPort, &a.IMAPTLS,
+		&a.SMTPHost, &a.SMTPPort, &a.SMTPTLS,
+		&a.Username, &a.CreatedAt,
+	)
+	if err != nil {
+		return Account{}, fmt.Errorf("scan account: %w", err)
+	}
+	return a, nil
+}

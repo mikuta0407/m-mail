@@ -50,6 +50,7 @@ func main() {
 	router := api.NewRouter(api.RouterDeps{
 		DB:         database,
 		Sessions:   sessions,
+		Crypto:     crypto,
 		CSRFKey:    cfg.SessionAuthKey[:32],
 		Secure:     cfg.Secure,
 		FrontendFS: distFS,

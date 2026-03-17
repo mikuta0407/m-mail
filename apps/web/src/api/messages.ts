@@ -1,0 +1,48 @@
+import { apiFetch } from './client'
+import type {
+  MessageListResponse,
+  MessageDetail,
+  FlagsUpdateRequest,
+  FlagsUpdateResponse,
+} from './types'
+
+export interface ListMessagesParams {
+  page?: number
+  limit?: number
+  q?: string
+}
+
+export function listMessages(
+  mailboxID: string,
+  params: ListMessagesParams = {},
+): Promise<MessageListResponse> {
+  const query = new URLSearchParams()
+  if (params.page != null) query.set('page', String(params.page))
+  if (params.limit != null) query.set('limit', String(params.limit))
+  if (params.q) query.set('q', params.q)
+  const qs = query.toString()
+  return apiFetch(`/api/mailboxes/${mailboxID}/messages${qs ? `?${qs}` : ''}`)
+}
+
+export function getMessage(mailboxID: string, uid: number): Promise<MessageDetail> {
+  return apiFetch(`/api/mailboxes/${mailboxID}/messages/${uid}`)
+}
+
+export function updateFlags(
+  mailboxID: string,
+  uid: number,
+  req: FlagsUpdateRequest,
+): Promise<FlagsUpdateResponse> {
+  return apiFetch(`/api/mailboxes/${mailboxID}/messages/${uid}/flags`, {
+    method: 'PATCH',
+    body: JSON.stringify(req),
+  })
+}
+
+export function attachmentURL(mailboxID: string, uid: number, partID: string): string {
+  return `/api/mailboxes/${mailboxID}/messages/${uid}/attachments/${partID}`
+}
+
+export function inlineURL(mailboxID: string, uid: number, cid: string): string {
+  return `/api/mailboxes/${mailboxID}/messages/${uid}/inline/${encodeURIComponent(cid)}`
+}

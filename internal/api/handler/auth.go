@@ -134,13 +134,3 @@ type userResp struct {
 func userResponse(u db.User) userResp {
 	return userResp{ID: u.ID, Email: u.Email}
 }
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
-}
-
-func writeError(w http.ResponseWriter, status int, message, code string) {
-	writeJSON(w, status, map[string]string{"error": message, "code": code})
-}
