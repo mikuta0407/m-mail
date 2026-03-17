@@ -102,6 +102,16 @@ func (m *AccountManager) AddIDLEMailbox(ctx context.Context, accountID, mailboxI
 	return m.startIDLELoop(state, mailbox)
 }
 
+// GetOpClient returns the operational IMAP client for an account, or nil if not started.
+func (m *AccountManager) GetOpClient(accountID string) *Client {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if state, ok := m.states[accountID]; ok {
+		return state.opClient
+	}
+	return nil
+}
+
 // RemoveIDLEMailbox stops the IDLE loop for a mailbox (called when notify_enabled → false).
 func (m *AccountManager) RemoveIDLEMailbox(accountID, mailboxID string) {
 	m.mu.Lock()

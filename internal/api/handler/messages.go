@@ -1,28 +1,297 @@
 package handler
 
-import "net/http"
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/mikuta0407/m-mail/internal/auth"
+	imappkg "github.com/mikuta0407/m-mail/internal/imap"
+	mimepkg "github.com/mikuta0407/m-mail/internal/mime"
+	"github.com/mikuta0407/m-mail/internal/storage/db"
+
+	imap "github.com/emersion/go-imap/v2"
+)
+
+type MessageHandler struct {
+	db       *db.DB
+	sessions *auth.SessionStore
+	manager  *imappkg.AccountManager
+}
+
+func NewMessageHandler(database *db.DB, sessions *auth.SessionStore, manager *imappkg.AccountManager) *MessageHandler {
+	return &MessageHandler{db: database, sessions: sessions, manager: manager}
+}
+
+// addressInfo is the JSON shape used in API responses.
+type addressInfo struct {
+	Name    string `json:"name"`
+	Address string `json:"address"`
+}
+
+type messageListResponse struct {
+	Messages []imappkg.MessageHeader `json:"messages"`
+	Total    int                     `json:"total"`
+	Page     int                     `json:"page"`
+	PageSize int                     `json:"page_size"`
+}
+
+type messageDetailResponse struct {
+	UID         uint32       `json:"uid"`
+	Flags       []string     `json:"flags"`
+	Subject     string       `json:"subject"`
+	From        []addressInfo `json:"from"`
+	To          []addressInfo `json:"to"`
+	CC          []addressInfo `json:"cc"`
+	ReplyTo     []addressInfo `json:"reply_to"`
+	Date        time.Time    `json:"date"`
+	TextBody    string       `json:"text_body,omitempty"`
+	HTMLBody    string       `json:"html_body,omitempty"`
+	Attachments []mimepkg.PartInfo   `json:"attachments"`
+	Inlines     []mimepkg.InlineInfo `json:"inlines"`
+}
 
 // GET /api/mailboxes/:mailboxID/messages
-func MessageList(w http.ResponseWriter, r *http.Request) {
-	stub501(w, r)
+func (h *MessageHandler) List(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	mailboxID := chi.URLParam(r, "mailboxID")
+
+	mailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
+	if !ok {
+		return
+	}
+
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	const pageSize = 50
+
+	headers, total, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, page, pageSize)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "fetch failed: "+err.Error(), "FETCH_ERROR")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, messageListResponse{
+		Messages: headers,
+		Total:    total,
+		Page:     page,
+		PageSize: pageSize,
+	})
 }
 
 // GET /api/mailboxes/:mailboxID/messages/:uid
-func MessageGet(w http.ResponseWriter, r *http.Request) {
-	stub501(w, r)
+func (h *MessageHandler) Get(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	mailboxID := chi.URLParam(r, "mailboxID")
+	uidStr := chi.URLParam(r, "uid")
+
+	uid, err := strconv.ParseUint(uidStr, 10, 32)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+		return
+	}
+
+	mailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
+	if !ok {
+		return
+	}
+
+	raw, flags, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uint32(uid))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "message not found", "NOT_FOUND")
+		return
+	}
+
+	parsed, err := mimepkg.Parse(raw)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "parse failed", "PARSE_ERROR")
+		return
+	}
+
+	// Sanitize HTML body
+	if parsed.HTMLBody != "" {
+		parsed.HTMLBody = mimepkg.SanitizeHTML(parsed.HTMLBody)
+	}
+
+	resp := messageDetailResponse{
+		UID:         uint32(uid),
+		Flags:       flags,
+		Subject:     parsed.Subject,
+		From:        toAddressInfos(parsed.From),
+		To:          toAddressInfos(parsed.To),
+		CC:          toAddressInfos(parsed.CC),
+		ReplyTo:     toAddressInfos(parsed.ReplyTo),
+		Date:        parsed.Date,
+		TextBody:    parsed.TextBody,
+		HTMLBody:    parsed.HTMLBody,
+		Attachments: parsed.Attachments,
+		Inlines:     parsed.Inlines,
+	}
+	if resp.Flags == nil {
+		resp.Flags = []string{}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // GET /api/mailboxes/:mailboxID/messages/:uid/attachments/:partID
-func AttachmentGet(w http.ResponseWriter, r *http.Request) {
-	stub501(w, r)
+func (h *MessageHandler) AttachmentGet(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	mailboxID := chi.URLParam(r, "mailboxID")
+	uidStr := chi.URLParam(r, "uid")
+	partID := chi.URLParam(r, "partID")
+
+	uid, err := strconv.ParseUint(uidStr, 10, 32)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+		return
+	}
+
+	mailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
+	if !ok {
+		return
+	}
+
+	raw, err := imappkg.FetchPartRaw(r.Context(), client, mailbox.Name, uint32(uid))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "message not found", "NOT_FOUND")
+		return
+	}
+
+	data, ct, err := mimepkg.GetPart(raw, partID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "part not found", "NOT_FOUND")
+		return
+	}
+
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Disposition", "attachment")
+	w.WriteHeader(http.StatusOK)
+	w.Write(data)
 }
 
 // GET /api/mailboxes/:mailboxID/messages/:uid/inline/:cid
-func InlineGet(w http.ResponseWriter, r *http.Request) {
-	stub501(w, r)
+func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	mailboxID := chi.URLParam(r, "mailboxID")
+	uidStr := chi.URLParam(r, "uid")
+	cid := chi.URLParam(r, "cid")
+
+	uid, err := strconv.ParseUint(uidStr, 10, 32)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+		return
+	}
+
+	mailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
+	if !ok {
+		return
+	}
+
+	raw, err := imappkg.FetchPartRaw(r.Context(), client, mailbox.Name, uint32(uid))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "message not found", "NOT_FOUND")
+		return
+	}
+
+	data, ct, err := mimepkg.GetPartByCID(raw, cid)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "inline not found", "NOT_FOUND")
+		return
+	}
+
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	w.Write(data)
 }
 
 // PATCH /api/mailboxes/:mailboxID/messages/:uid/flags
-func FlagsUpdate(w http.ResponseWriter, r *http.Request) {
-	stub501(w, r)
+func (h *MessageHandler) FlagsUpdate(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	mailboxID := chi.URLParam(r, "mailboxID")
+	uidStr := chi.URLParam(r, "uid")
+
+	uid, err := strconv.ParseUint(uidStr, 10, 32)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+		return
+	}
+
+	var req struct {
+		Add    []string `json:"add"`
+		Remove []string `json:"remove"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body", "BAD_REQUEST")
+		return
+	}
+
+	mailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
+	if !ok {
+		return
+	}
+
+	addFlags := stringsToFlags(req.Add)
+	removeFlags := stringsToFlags(req.Remove)
+
+	if err := imappkg.StoreFlags(r.Context(), client, mailbox.Name, uint32(uid), addFlags, removeFlags); err != nil {
+		writeError(w, http.StatusInternalServerError, "store flags failed: "+err.Error(), "STORE_ERROR")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// resolveMailbox looks up the mailbox by ID, verifies user ownership via the account,
+// and returns the IMAP client. If any step fails it writes the error response and returns ok=false.
+func (h *MessageHandler) resolveMailbox(w http.ResponseWriter, r *http.Request, userID, mailboxID string) (db.Mailbox, *imappkg.Client, bool) {
+	mailbox, err := h.db.GetMailboxByID(r.Context(), mailboxID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "mailbox not found", "NOT_FOUND")
+			return db.Mailbox{}, nil, false
+		}
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return db.Mailbox{}, nil, false
+	}
+
+	// Verify the user owns the account this mailbox belongs to
+	if _, err := h.db.GetAccount(r.Context(), userID, mailbox.AccountID); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "mailbox not found", "NOT_FOUND")
+			return db.Mailbox{}, nil, false
+		}
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return db.Mailbox{}, nil, false
+	}
+
+	client := h.manager.GetOpClient(mailbox.AccountID)
+	if client == nil {
+		writeError(w, http.StatusServiceUnavailable, "account not connected", "ACCOUNT_NOT_CONNECTED")
+		return db.Mailbox{}, nil, false
+	}
+
+	return mailbox, client, true
+}
+
+func toAddressInfos(addrs []mimepkg.Address) []addressInfo {
+	out := make([]addressInfo, len(addrs))
+	for i, a := range addrs {
+		out[i] = addressInfo{Name: a.Name, Address: a.Address}
+	}
+	return out
+}
+
+func stringsToFlags(ss []string) []imap.Flag {
+	flags := make([]imap.Flag, len(ss))
+	for i, s := range ss {
+		flags[i] = imap.Flag(s)
+	}
+	return flags
 }

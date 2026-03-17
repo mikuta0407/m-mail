@@ -56,6 +56,8 @@ func NewRouter(deps RouterDeps) http.Handler {
 
 	authH := handler.NewAuthHandler(deps.DB, deps.Sessions)
 	accountH := handler.NewAccountHandler(deps.DB, deps.Sessions, deps.Crypto, deps.Manager)
+	mailboxH := handler.NewMailboxHandler(deps.DB, deps.Sessions)
+	messageH := handler.NewMessageHandler(deps.DB, deps.Sessions, deps.Manager)
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	requireAuth := apimiddleware.RequireAuth(deps.Sessions)
 
@@ -78,14 +80,14 @@ func NewRouter(deps RouterDeps) http.Handler {
 			r.Delete("/accounts/{accountID}", accountH.Delete)
 
 			// Mailboxes
-			r.Get("/accounts/{accountID}/mailboxes", handler.MailboxList)
+			r.Get("/accounts/{accountID}/mailboxes", mailboxH.List)
 
 			// Messages
-			r.Get("/mailboxes/{mailboxID}/messages", handler.MessageList)
-			r.Get("/mailboxes/{mailboxID}/messages/{uid}", handler.MessageGet)
-			r.Patch("/mailboxes/{mailboxID}/messages/{uid}/flags", handler.FlagsUpdate)
-			r.Get("/mailboxes/{mailboxID}/messages/{uid}/attachments/{partID}", handler.AttachmentGet)
-			r.Get("/mailboxes/{mailboxID}/messages/{uid}/inline/{cid}", handler.InlineGet)
+			r.Get("/mailboxes/{mailboxID}/messages", messageH.List)
+			r.Get("/mailboxes/{mailboxID}/messages/{uid}", messageH.Get)
+			r.Patch("/mailboxes/{mailboxID}/messages/{uid}/flags", messageH.FlagsUpdate)
+			r.Get("/mailboxes/{mailboxID}/messages/{uid}/attachments/{partID}", messageH.AttachmentGet)
+			r.Get("/mailboxes/{mailboxID}/messages/{uid}/inline/{cid}", messageH.InlineGet)
 
 			// Send & Drafts
 			r.Post("/send", handler.SendMessage)
