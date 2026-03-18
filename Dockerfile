@@ -26,10 +26,14 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /bin/m-mail 
 # ── Stage 3: minimal runtime image ───────────────────────────────────────────
 # Use alpine for wget-based healthchecks; add non-root user for security
 FROM alpine:3.20
-RUN addgroup -S mmail && adduser -S -G mmail mmail \
-    && mkdir -p /data && chown mmail:mmail /data
+# su-exec: lightweight setuid helper used by entrypoint to drop to mmail after
+# fixing /data ownership at runtime (needed for Colima/macOS volume mounts).
+RUN apk add --no-cache su-exec \
+    && addgroup -S mmail && adduser -S -G mmail mmail \
+    && mkdir -p /data
 COPY --from=builder /bin/m-mail /m-mail
-USER mmail
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
 WORKDIR /data
 EXPOSE 8080
-ENTRYPOINT ["/m-mail"]
+ENTRYPOINT ["/entrypoint.sh"]
