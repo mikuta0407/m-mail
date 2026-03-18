@@ -1,0 +1,200 @@
+import { useState } from 'react'
+import { useMutation, useQuery } from '@tanstack/react-query'
+import {
+  Box,
+  Flex,
+  Text,
+  TextField,
+  TextArea,
+  Button,
+  IconButton,
+  Heading,
+  Select,
+} from '@radix-ui/themes'
+import { sendMessage } from '../../api/send'
+import { listAccounts } from '../../api/accounts'
+import { useApp } from '../../store/AppContext'
+import type { SendRequest } from '../../api/types'
+
+export default function ComposeModal() {
+  const { compose, closeCompose } = useApp()
+
+  const [accountId, setAccountId] = useState(compose.accountId)
+  const [to, setTo] = useState(compose.replyTo?.to.join(', ') ?? '')
+  const [cc, setCc] = useState('')
+  const [bcc, setBcc] = useState('')
+  const [subject, setSubject] = useState(compose.replyTo?.subject ?? '')
+  const [bodyText, setBodyText] = useState('')
+  const [error, setError] = useState<string | null>(null)
+
+  const { data: accounts } = useQuery({
+    queryKey: ['accounts'],
+    queryFn: listAccounts,
+  })
+
+  const sendMutation = useMutation({
+    mutationFn: (req: SendRequest) => sendMessage(req),
+    onSuccess: () => {
+      closeCompose()
+    },
+    onError: (err: Error) => {
+      setError(err.message)
+    },
+  })
+
+  function handleSend() {
+    setError(null)
+    const toList = to.split(',').map((s) => s.trim()).filter(Boolean)
+    const ccList = cc.split(',').map((s) => s.trim()).filter(Boolean)
+    const bccList = bcc.split(',').map((s) => s.trim()).filter(Boolean)
+
+    if (!toList.length || !subject) {
+      setError('To and Subject are required')
+      return
+    }
+
+    sendMutation.mutate({
+      account_id: accountId,
+      to: toList,
+      cc: ccList.length ? ccList : undefined,
+      bcc: bccList.length ? bccList : undefined,
+      subject,
+      body_text: bodyText,
+      in_reply_to: compose.replyTo?.inReplyTo,
+      references: compose.replyTo?.references,
+      draft_mailbox_id: compose.draftMailboxId,
+      draft_uid: compose.draftUid,
+    })
+  }
+
+  return (
+    <Box
+      style={{
+        position: 'fixed',
+        bottom: 0,
+        right: 'var(--space-6)',
+        width: 520,
+        background: 'var(--color-background)',
+        border: '1px solid var(--gray-5)',
+        borderRadius: 'var(--radius-3) var(--radius-3) 0 0',
+        boxShadow: 'var(--shadow-5)',
+        zIndex: 1000,
+        display: 'flex',
+        flexDirection: 'column',
+      }}
+    >
+      {/* Title bar */}
+      <Flex
+        align="center"
+        justify="between"
+        px="3"
+        py="2"
+        style={{
+          background: 'var(--gray-12)',
+          borderRadius: 'var(--radius-3) var(--radius-3) 0 0',
+          cursor: 'default',
+        }}
+      >
+        <Heading size="2" style={{ color: 'white' }}>
+          {compose.replyTo ? 'Reply' : 'New Message'}
+        </Heading>
+        <IconButton
+          variant="ghost"
+          size="1"
+          onClick={closeCompose}
+          style={{ color: 'white' }}
+        >
+          ✕
+        </IconButton>
+      </Flex>
+
+      <Flex direction="column" gap="0" px="3" py="2" style={{ flex: 1 }}>
+        {/* From account selector */}
+        <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
+          <Text size="2" color="gray" style={{ minWidth: 44 }}>From</Text>
+          <Select.Root value={accountId} onValueChange={setAccountId} size="1">
+            <Select.Trigger variant="ghost" />
+            <Select.Content>
+              {accounts?.map((a) => (
+                <Select.Item key={a.id} value={a.id}>
+                  {a.display_name || a.username}
+                </Select.Item>
+              ))}
+            </Select.Content>
+          </Select.Root>
+        </Flex>
+
+        <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
+          <Text size="2" color="gray" style={{ minWidth: 44 }}>To</Text>
+          <TextField.Root
+            variant="soft"
+            size="1"
+            placeholder="recipient@example.com"
+            value={to}
+            onChange={(e) => setTo(e.target.value)}
+            style={{ flex: 1, border: 'none', background: 'transparent' }}
+          />
+        </Flex>
+
+        <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
+          <Text size="2" color="gray" style={{ minWidth: 44 }}>CC</Text>
+          <TextField.Root
+            variant="soft"
+            size="1"
+            placeholder=""
+            value={cc}
+            onChange={(e) => setCc(e.target.value)}
+            style={{ flex: 1, border: 'none', background: 'transparent' }}
+          />
+        </Flex>
+
+        <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
+          <Text size="2" color="gray" style={{ minWidth: 44 }}>BCC</Text>
+          <TextField.Root
+            variant="soft"
+            size="1"
+            placeholder=""
+            value={bcc}
+            onChange={(e) => setBcc(e.target.value)}
+            style={{ flex: 1, border: 'none', background: 'transparent' }}
+          />
+        </Flex>
+
+        <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
+          <Text size="2" color="gray" style={{ minWidth: 44 }}>Subject</Text>
+          <TextField.Root
+            variant="soft"
+            size="1"
+            placeholder=""
+            value={subject}
+            onChange={(e) => setSubject(e.target.value)}
+            style={{ flex: 1, border: 'none', background: 'transparent' }}
+          />
+        </Flex>
+
+        <TextArea
+          placeholder="Write your message..."
+          value={bodyText}
+          onChange={(e) => setBodyText(e.target.value)}
+          style={{ flex: 1, minHeight: 200, border: 'none', resize: 'none', padding: 'var(--space-2) 0' }}
+          variant="soft"
+        />
+
+        {error && <Text size="1" color="red">{error}</Text>}
+
+        <Flex justify="between" align="center" pt="2" style={{ borderTop: '1px solid var(--gray-4)' }}>
+          <Button
+            size="2"
+            onClick={handleSend}
+            loading={sendMutation.isPending}
+          >
+            Send
+          </Button>
+          <IconButton variant="ghost" color="red" size="2" onClick={closeCompose}>
+            🗑
+          </IconButton>
+        </Flex>
+      </Flex>
+    </Box>
+  )
+}

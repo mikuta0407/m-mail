@@ -1,0 +1,187 @@
+import { useEffect } from 'react'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import {
+  Flex,
+  Box,
+  Text,
+  Button,
+  Heading,
+  Spinner,
+  IconButton,
+  Badge,
+} from '@radix-ui/themes'
+import { getMessage, updateFlags, attachmentURL } from '../../api/messages'
+import { useApp } from '../../store/AppContext'
+import type { EmailAddress } from '../../api/types'
+
+interface Props {
+  mailboxId: string
+  uid: number
+  accountId: string
+}
+
+function formatAddresses(addrs: EmailAddress[]): string {
+  return addrs
+    .map((a) => (a.name ? `${a.name} <${a.address}>` : a.address))
+    .join(', ')
+}
+
+export default function MessageView({ mailboxId, uid, accountId }: Props) {
+  const { openCompose } = useApp()
+  const queryClient = useQueryClient()
+
+  const { data: msg, isLoading, isError } = useQuery({
+    queryKey: ['message', mailboxId, uid],
+    queryFn: () => getMessage(mailboxId, uid),
+  })
+
+  const markReadMutation = useMutation({
+    mutationFn: () =>
+      updateFlags(mailboxId, uid, { add: ['\\Seen'] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+    },
+  })
+
+  // Mark as read when opened
+  useEffect(() => {
+    if (msg && !msg.flags.includes('\\Seen')) {
+      markReadMutation.mutate()
+    }
+  }, [msg?.uid]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (isLoading) {
+    return (
+      <Flex align="center" justify="center" style={{ height: '100%' }}>
+        <Spinner size="3" />
+      </Flex>
+    )
+  }
+
+  if (isError || !msg) {
+    return (
+      <Flex align="center" justify="center" style={{ height: '100%' }}>
+        <Text color="red">Failed to load message</Text>
+      </Flex>
+    )
+  }
+
+  function handleReply() {
+    if (!msg) return
+    const fromAddr = msg.from?.[0]?.address ?? ''
+    const replyToAddr = msg.reply_to?.[0]?.address ?? fromAddr
+    openCompose({
+      accountId,
+      replyTo: {
+        messageId: '',
+        inReplyTo: '',
+        references: '',
+        subject: msg.subject.startsWith('Re:') ? msg.subject : `Re: ${msg.subject}`,
+        to: [replyToAddr],
+      },
+    })
+  }
+
+  const isFlagged = msg.flags.includes('\\Flagged')
+
+  function toggleFlag() {
+    if (isFlagged) {
+      updateFlags(mailboxId, uid, { remove: ['\\Flagged'] }).then(() => {
+        queryClient.invalidateQueries({ queryKey: ['message', mailboxId, uid] })
+        queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+      })
+    } else {
+      updateFlags(mailboxId, uid, { add: ['\\Flagged'] }).then(() => {
+        queryClient.invalidateQueries({ queryKey: ['message', mailboxId, uid] })
+        queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+      })
+    }
+  }
+
+  return (
+    <Flex direction="column" style={{ height: '100%', overflow: 'hidden' }}>
+      {/* Header */}
+      <Box px="4" py="3" style={{ borderBottom: '1px solid var(--gray-4)', flexShrink: 0 }}>
+        <Flex justify="between" align="start" gap="2">
+          <Heading size="4" style={{ flex: 1 }}>
+            {msg.subject || '(no subject)'}
+          </Heading>
+          <Flex gap="2" align="center">
+            <IconButton
+              variant="ghost"
+              color={isFlagged ? 'amber' : 'gray'}
+              onClick={toggleFlag}
+              title={isFlagged ? 'Unflag' : 'Flag'}
+            >
+              ★
+            </IconButton>
+            <Button size="2" variant="soft" onClick={handleReply}>
+              Reply
+            </Button>
+          </Flex>
+        </Flex>
+
+        <Flex direction="column" gap="1" mt="2">
+          <Flex gap="2">
+            <Text size="2" color="gray" style={{ minWidth: 50 }}>From:</Text>
+            <Text size="2">{formatAddresses(msg.from)}</Text>
+          </Flex>
+          <Flex gap="2">
+            <Text size="2" color="gray" style={{ minWidth: 50 }}>To:</Text>
+            <Text size="2">{formatAddresses(msg.to)}</Text>
+          </Flex>
+          {msg.cc?.length > 0 && (
+            <Flex gap="2">
+              <Text size="2" color="gray" style={{ minWidth: 50 }}>CC:</Text>
+              <Text size="2">{formatAddresses(msg.cc)}</Text>
+            </Flex>
+          )}
+          <Flex gap="2">
+            <Text size="2" color="gray" style={{ minWidth: 50 }}>Date:</Text>
+            <Text size="2">
+              {new Date(msg.date).toLocaleString()}
+            </Text>
+          </Flex>
+        </Flex>
+
+        {msg.attachments?.length > 0 && (
+          <Flex gap="2" mt="2" wrap="wrap">
+            {msg.attachments.map((att) => (
+              <a
+                key={att.part_id}
+                href={attachmentURL(mailboxId, uid, att.part_id)}
+                download={att.filename}
+                style={{ textDecoration: 'none' }}
+              >
+                <Badge color="gray" variant="outline">
+                  📎 {att.filename || 'attachment'} ({Math.round(att.size / 1024)}KB)
+                </Badge>
+              </a>
+            ))}
+          </Flex>
+        )}
+      </Box>
+
+      {/* Body */}
+      <Box style={{ flex: 1, overflowY: 'auto', padding: 'var(--space-4)' }}>
+        {msg.html_body ? (
+          <iframe
+            srcDoc={msg.html_body}
+            style={{
+              width: '100%',
+              border: 'none',
+              minHeight: 400,
+              height: '100%',
+            }}
+            sandbox="allow-same-origin"
+            title="message body"
+          />
+        ) : (
+          <Box style={{ whiteSpace: 'pre-wrap', fontFamily: 'monospace', fontSize: 14 }}>
+            {msg.text_body}
+          </Box>
+        )}
+      </Box>
+    </Flex>
+  )
+}

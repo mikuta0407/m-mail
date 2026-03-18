@@ -32,30 +32,46 @@ export interface MessageHeader {
   uid: number
   subject: string
   from: EmailAddress[]
+  to: EmailAddress[]
   date: string
   flags: string[]
   size: number
+  seen: boolean
 }
 
 export interface MessageListResponse {
   messages: MessageHeader[]
   total: number
+  page: number
+  page_size: number
 }
 
 export interface Attachment {
   part_id: string
   filename: string
-  mime_type: string
+  content_type: string
   size: number
 }
 
-export interface MessageDetail extends MessageHeader {
+export interface InlineInfo {
+  part_id: string
+  cid: string
+  content_type: string
+}
+
+export interface MessageDetail {
+  uid: number
+  flags: string[]
+  subject: string
+  from: EmailAddress[]
   to: EmailAddress[]
   cc: EmailAddress[]
-  body_text: string
-  body_html_sanitized: string
-  has_attachments: boolean
+  reply_to: EmailAddress[]
+  date: string
+  text_body: string
+  html_body: string
   attachments: Attachment[]
+  inlines: InlineInfo[]
 }
 
 export interface FlagsUpdateRequest {
@@ -102,6 +118,7 @@ export interface DraftRequest {
   body_text?: string
   body_html?: string
   in_reply_to?: string
+  references?: string
 }
 
 export interface DraftResponse {
