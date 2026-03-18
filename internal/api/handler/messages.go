@@ -238,6 +238,53 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
+// GET /api/mailboxes/:mailboxID/messages/:uid/raw
+// Returns the raw RFC822 message. Used for eml download and source view.
+func (h *MessageHandler) RawGet(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	mailboxID := chi.URLParam(r, "mailboxID")
+	uidStr := chi.URLParam(r, "uid")
+
+	uid, err := strconv.ParseUint(uidStr, 10, 32)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+		return
+	}
+
+	mailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
+	if !ok {
+		return
+	}
+
+	raw, _, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uint32(uid))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "message not found", "NOT_FOUND")
+		return
+	}
+
+	// Build a safe filename from the subject
+	filename := "message.eml"
+	if parsed, parseErr := mimepkg.Parse(raw); parseErr == nil && parsed.Subject != "" {
+		filename = mimepkg.SanitizeFilename(parsed.Subject) + ".eml"
+	}
+
+	// ?source=1 → serve as text/plain for in-browser source view
+	if r.URL.Query().Get("source") == "1" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		w.Write(raw)
+		return
+	}
+
+	w.Header().Set("Content-Type", "message/rfc822")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	w.Write(raw)
+}
+
 // PATCH /api/mailboxes/:mailboxID/messages/:uid/flags
 func (h *MessageHandler) FlagsUpdate(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)

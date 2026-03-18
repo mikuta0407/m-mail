@@ -9,8 +9,11 @@ import {
   Spinner,
   IconButton,
   Badge,
+  Dialog,
+  ScrollArea,
 } from '@radix-ui/themes'
-import { getMessage, updateFlags, attachmentURL } from '../../api/messages'
+import { useState } from 'react'
+import { getMessage, updateFlags, attachmentURL, rawURL, sourceURL } from '../../api/messages'
 import { useApp } from '../../store/AppContext'
 import type { EmailAddress } from '../../api/types'
 
@@ -46,6 +49,8 @@ function buildQuote(dateStr: string, from: EmailAddress[], text: string): string
 export default function MessageView({ mailboxId, uid, accountId }: Props) {
   const { openCompose, user } = useApp()
   const queryClient = useQueryClient()
+  const [showSource, setShowSource] = useState(false)
+  const [sourceText, setSourceText] = useState('')
 
   const { data: msg, isLoading, isError } = useQuery({
     queryKey: ['message', mailboxId, uid],
@@ -126,6 +131,15 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     })
   }
 
+  async function handleShowSource() {
+    const res = await fetch(sourceURL(mailboxId, uid))
+    const text = await res.text()
+    setSourceText(text)
+    setShowSource(true)
+  }
+
+  const safeSubject = (msg.subject || 'message').replace(/[/\\:*?"<>|]/g, '_')
+
   const isFlagged = msg.flags.includes('\\Flagged')
 
   function toggleFlag() {
@@ -147,19 +161,18 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
             {msg.subject || '(no subject)'}
           </Heading>
           <Flex gap="2" align="center">
-            <IconButton
-              variant="ghost"
-              color={isFlagged ? 'amber' : 'gray'}
-              onClick={toggleFlag}
-              title={isFlagged ? 'Unflag' : 'Flag'}
-            >
+            <IconButton variant="ghost" color={isFlagged ? 'amber' : 'gray'} onClick={toggleFlag} title={isFlagged ? 'Unflag' : 'Flag'}>
               ★
             </IconButton>
-            <Button size="2" variant="soft" onClick={handleReply}>
-              Reply
-            </Button>
-            <Button size="2" variant="soft" onClick={handleReplyAll}>
-              Reply All
+            <Button size="2" variant="soft" onClick={handleReply}>Reply</Button>
+            <Button size="2" variant="soft" onClick={handleReplyAll}>Reply All</Button>
+            <a href={rawURL(mailboxId, uid)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none' }}>
+              <Button size="2" variant="soft" color="gray" asChild>
+                <span>⬇ eml</span>
+              </Button>
+            </a>
+            <Button size="2" variant="soft" color="gray" onClick={handleShowSource}>
+              Source
             </Button>
           </Flex>
         </Flex>
@@ -218,6 +231,33 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
           </Box>
         )}
       </Box>
+
+      {/* Source dialog */}
+      <Dialog.Root open={showSource} onOpenChange={setShowSource}>
+        <Dialog.Content style={{ maxWidth: '90vw', width: 800 }}>
+          <Dialog.Title>Message Source</Dialog.Title>
+          <ScrollArea style={{ height: '70vh' }}>
+            <Box
+              style={{
+                fontFamily: 'monospace',
+                fontSize: 12,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-all',
+                padding: 'var(--space-3)',
+                background: 'var(--gray-2)',
+                borderRadius: 'var(--radius-2)',
+              }}
+            >
+              {sourceText}
+            </Box>
+          </ScrollArea>
+          <Flex justify="end" mt="3">
+            <Dialog.Close>
+              <Button variant="soft" color="gray">Close</Button>
+            </Dialog.Close>
+          </Flex>
+        </Dialog.Content>
+      </Dialog.Root>
     </Flex>
   )
 }

@@ -92,6 +92,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 			r.Patch("/mailboxes/{mailboxID}/messages/{uid}/flags", messageH.FlagsUpdate)
 			r.Get("/mailboxes/{mailboxID}/messages/{uid}/attachments/{partID}", messageH.AttachmentGet)
 			r.Get("/mailboxes/{mailboxID}/messages/{uid}/inline/{cid}", messageH.InlineGet)
+			r.Get("/mailboxes/{mailboxID}/messages/{uid}/raw", messageH.RawGet)
 
 			// Send & Drafts
 			r.Post("/send", sendH.SendMessage)

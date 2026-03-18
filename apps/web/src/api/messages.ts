@@ -46,3 +46,11 @@ export function attachmentURL(mailboxID: string, uid: number, partID: string): s
 export function inlineURL(mailboxID: string, uid: number, cid: string): string {
   return `/api/mailboxes/${mailboxID}/messages/${uid}/inline/${encodeURIComponent(cid)}`
 }
+
+export function rawURL(mailboxID: string, uid: number): string {
+  return `/api/mailboxes/${mailboxID}/messages/${uid}/raw`
+}
+
+export function sourceURL(mailboxID: string, uid: number): string {
+  return `/api/mailboxes/${mailboxID}/messages/${uid}/raw?source=1`
+}
