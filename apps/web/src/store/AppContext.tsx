@@ -1,6 +1,8 @@
 import { createContext, useContext, useState, useCallback, type ReactNode } from 'react'
 import type { User } from '../api/types'
 
+export type LayoutMode = 'three-pane' | 'two-pane-switch' | 'two-pane-split'
+
 interface ComposeState {
   open: boolean
   accountId: string
@@ -10,6 +12,7 @@ interface ComposeState {
     references: string
     subject: string
     to: string[]
+    cc?: string[]
   }
   draftMailboxId?: string
   draftUid?: number
@@ -30,16 +33,27 @@ interface AppContextValue {
   toasts: Toast[]
   addToast: (title: string, body: string) => void
   removeToast: (id: string) => void
+  layoutMode: LayoutMode
+  setLayoutMode: (mode: LayoutMode) => void
 }
 
 const AppContext = createContext<AppContextValue | null>(null)
 
 let toastCounter = 0
 
+function loadLayoutMode(): LayoutMode {
+  const saved = localStorage.getItem('layoutMode')
+  if (saved === 'three-pane' || saved === 'two-pane-switch' || saved === 'two-pane-split') {
+    return saved
+  }
+  return 'three-pane'
+}
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [compose, setCompose] = useState<ComposeState>({ open: false, accountId: '' })
   const [toasts, setToasts] = useState<Toast[]>([])
+  const [layoutMode, setLayoutModeState] = useState<LayoutMode>(loadLayoutMode)
 
   const openCompose = useCallback((opts: Partial<Omit<ComposeState, 'open'>> = {}) => {
     setCompose({ open: true, accountId: opts.accountId ?? '', ...opts })
@@ -61,8 +75,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setToasts((prev) => prev.filter((t) => t.id !== id))
   }, [])
 
+  const setLayoutMode = useCallback((mode: LayoutMode) => {
+    setLayoutModeState(mode)
+    localStorage.setItem('layoutMode', mode)
+  }, [])
+
   return (
-    <AppContext.Provider value={{ user, setUser, compose, openCompose, closeCompose, toasts, addToast, removeToast }}>
+    <AppContext.Provider value={{
+      user, setUser,
+      compose, openCompose, closeCompose,
+      toasts, addToast, removeToast,
+      layoutMode, setLayoutMode,
+    }}>
       {children}
     </AppContext.Provider>
   )
