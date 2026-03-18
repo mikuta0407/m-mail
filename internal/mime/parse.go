@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	_ "github.com/emersion/go-message/charset" // registers charset decoders (Shift_JIS, EUC-JP, ISO-2022-JP, etc.)
 	"github.com/emersion/go-message/mail"
 )
 
