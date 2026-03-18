@@ -13,6 +13,7 @@ interface ComposeState {
     subject: string
     to: string[]
     cc?: string[]
+    quoteText?: string
   }
   draftMailboxId?: string
   draftUid?: number

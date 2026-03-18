@@ -21,10 +21,10 @@ export default function ComposeModal() {
 
   const [accountId, setAccountId] = useState(compose.accountId)
   const [to, setTo] = useState(compose.replyTo?.to.join(', ') ?? '')
-  const [cc, setCc] = useState('')
+  const [cc, setCc] = useState(compose.replyTo?.cc?.join(', ') ?? '')
   const [bcc, setBcc] = useState('')
   const [subject, setSubject] = useState(compose.replyTo?.subject ?? '')
-  const [bodyText, setBodyText] = useState('')
+  const [bodyText, setBodyText] = useState(compose.replyTo?.quoteText ?? '')
   const [error, setError] = useState<string | null>(null)
 
   const { data: accounts } = useQuery({
@@ -96,7 +96,11 @@ export default function ComposeModal() {
         }}
       >
         <Heading size="2" style={{ color: 'white' }}>
-          {compose.replyTo ? 'Reply' : 'New Message'}
+          {compose.replyTo
+            ? compose.replyTo.cc !== undefined
+              ? 'Reply All'
+              : 'Reply'
+            : 'New Message'}
         </Heading>
         <IconButton
           variant="ghost"

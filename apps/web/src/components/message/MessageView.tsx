@@ -21,13 +21,30 @@ interface Props {
 }
 
 function formatAddresses(addrs: EmailAddress[]): string {
-  return addrs
+  return (addrs ?? [])
     .map((a) => (a.name ? `${a.name} <${a.address}>` : a.address))
     .join(', ')
 }
 
+/** Normalize Re: prefix: collapse multiple Re:/RE:/re: into a single "Re: " */
+function normalizeReSubject(subject: string): string {
+  const stripped = subject.replace(/^(Re:\s*)+/i, '').trim()
+  return `Re: ${stripped}`
+}
+
+/** Build quoted text for reply */
+function buildQuote(dateStr: string, from: EmailAddress[], text: string): string {
+  const dateLabel = new Date(dateStr).toLocaleString()
+  const fromLabel = formatAddresses(from)
+  const quotedLines = text
+    .split('\n')
+    .map((line) => `> ${line}`)
+    .join('\n')
+  return `\n\n---\nOn ${dateLabel}, ${fromLabel} wrote:\n${quotedLines}`
+}
+
 export default function MessageView({ mailboxId, uid, accountId }: Props) {
-  const { openCompose } = useApp()
+  const { openCompose, user } = useApp()
   const queryClient = useQueryClient()
 
   const { data: msg, isLoading, isError } = useQuery({
@@ -36,14 +53,12 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   })
 
   const markReadMutation = useMutation({
-    mutationFn: () =>
-      updateFlags(mailboxId, uid, { add: ['\\Seen'] }),
+    mutationFn: () => updateFlags(mailboxId, uid, { add: ['\\Seen'] }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
     },
   })
 
-  // Mark as read when opened
   useEffect(() => {
     if (msg && !msg.flags.includes('\\Seen')) {
       markReadMutation.mutate()
@@ -76,8 +91,37 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
         messageId: '',
         inReplyTo: '',
         references: '',
-        subject: msg.subject.startsWith('Re:') ? msg.subject : `Re: ${msg.subject}`,
+        subject: normalizeReSubject(msg.subject || ''),
         to: [replyToAddr],
+        quoteText: buildQuote(msg.date, msg.from, msg.text_body || ''),
+      },
+    })
+  }
+
+  function handleReplyAll() {
+    if (!msg) return
+    const myEmail = user?.email ?? ''
+    const fromAddr = msg.from?.[0]?.address ?? ''
+    const replyToAddr = msg.reply_to?.[0]?.address ?? fromAddr
+
+    // To: original From (reply-to), plus original To minus self
+    const toList = [
+      replyToAddr,
+      ...(msg.to ?? []).map((a) => a.address).filter((a) => a !== myEmail),
+    ]
+    // Cc: original Cc minus self
+    const ccList = (msg.cc ?? []).map((a) => a.address).filter((a) => a !== myEmail)
+
+    openCompose({
+      accountId,
+      replyTo: {
+        messageId: '',
+        inReplyTo: '',
+        references: '',
+        subject: normalizeReSubject(msg.subject || ''),
+        to: [...new Set(toList)],
+        cc: ccList.length ? [...new Set(ccList)] : undefined,
+        quoteText: buildQuote(msg.date, msg.from, msg.text_body || ''),
       },
     })
   }
@@ -85,17 +129,13 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   const isFlagged = msg.flags.includes('\\Flagged')
 
   function toggleFlag() {
-    if (isFlagged) {
-      updateFlags(mailboxId, uid, { remove: ['\\Flagged'] }).then(() => {
-        queryClient.invalidateQueries({ queryKey: ['message', mailboxId, uid] })
-        queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
-      })
-    } else {
-      updateFlags(mailboxId, uid, { add: ['\\Flagged'] }).then(() => {
-        queryClient.invalidateQueries({ queryKey: ['message', mailboxId, uid] })
-        queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
-      })
-    }
+    const op = isFlagged
+      ? updateFlags(mailboxId, uid, { remove: ['\\Flagged'] })
+      : updateFlags(mailboxId, uid, { add: ['\\Flagged'] })
+    op.then(() => {
+      queryClient.invalidateQueries({ queryKey: ['message', mailboxId, uid] })
+      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+    })
   }
 
   return (
@@ -118,6 +158,9 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
             <Button size="2" variant="soft" onClick={handleReply}>
               Reply
             </Button>
+            <Button size="2" variant="soft" onClick={handleReplyAll}>
+              Reply All
+            </Button>
           </Flex>
         </Flex>
 
@@ -130,7 +173,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
             <Text size="2" color="gray" style={{ minWidth: 50 }}>To:</Text>
             <Text size="2">{formatAddresses(msg.to)}</Text>
           </Flex>
-          {msg.cc?.length > 0 && (
+          {(msg.cc?.length ?? 0) > 0 && (
             <Flex gap="2">
               <Text size="2" color="gray" style={{ minWidth: 50 }}>CC:</Text>
               <Text size="2">{formatAddresses(msg.cc)}</Text>
@@ -138,13 +181,11 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
           )}
           <Flex gap="2">
             <Text size="2" color="gray" style={{ minWidth: 50 }}>Date:</Text>
-            <Text size="2">
-              {new Date(msg.date).toLocaleString()}
-            </Text>
+            <Text size="2">{new Date(msg.date).toLocaleString()}</Text>
           </Flex>
         </Flex>
 
-        {msg.attachments?.length > 0 && (
+        {(msg.attachments?.length ?? 0) > 0 && (
           <Flex gap="2" mt="2" wrap="wrap">
             {msg.attachments.map((att) => (
               <a
@@ -167,12 +208,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
         {msg.html_body ? (
           <iframe
             srcDoc={msg.html_body}
-            style={{
-              width: '100%',
-              border: 'none',
-              minHeight: 400,
-              height: '100%',
-            }}
+            style={{ width: '100%', border: 'none', minHeight: 400, height: '100%' }}
             sandbox="allow-same-origin"
             title="message body"
           />
