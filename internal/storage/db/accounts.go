@@ -167,6 +167,72 @@ func (db *DB) ListAllAccountsWithSecret(ctx context.Context) ([]AccountWithSecre
 	return accounts, rows.Err()
 }
 
+// UpdateAccountParams holds the fields that can be updated.
+// Password is optional — empty means keep existing encrypted secret.
+type UpdateAccountParams struct {
+	DisplayName string `json:"display_name"`
+	IMAPHost    string `json:"imap_host"`
+	IMAPPort    int    `json:"imap_port"`
+	IMAPTLS     string `json:"imap_tls"`
+	SMTPHost    string `json:"smtp_host"`
+	SMTPPort    int    `json:"smtp_port"`
+	SMTPTLS     string `json:"smtp_tls"`
+	Username    string `json:"username"`
+	Password    string `json:"password"`         // plaintext; empty = keep current
+	EncryptedSecret []byte `json:"-"`             // set by handler when Password is non-empty
+}
+
+func (p *UpdateAccountParams) Validate() error {
+	if p.IMAPHost == "" || p.SMTPHost == "" || p.Username == "" {
+		return fmt.Errorf("imap_host, smtp_host, username are required")
+	}
+	if p.IMAPPort <= 0 || p.SMTPPort <= 0 {
+		return fmt.Errorf("imap_port and smtp_port must be positive")
+	}
+	validTLS := map[string]bool{"tls": true, "starttls": true, "none": true}
+	if !validTLS[p.IMAPTLS] || !validTLS[p.SMTPTLS] {
+		return fmt.Errorf("tls must be one of: tls, starttls, none")
+	}
+	return nil
+}
+
+func (db *DB) UpdateAccount(ctx context.Context, userID, accountID string, p UpdateAccountParams) (Account, error) {
+	var row *sql.Row
+	if p.EncryptedSecret != nil {
+		row = db.QueryRowContext(ctx, `
+			UPDATE accounts SET
+			  display_name = ?, imap_host = ?, imap_port = ?, imap_tls = ?,
+			  smtp_host = ?, smtp_port = ?, smtp_tls = ?, username = ?,
+			  secret_encrypted = ?,
+			  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+			WHERE id = ? AND user_id = ?
+			RETURNING id, user_id, display_name, imap_host, imap_port, imap_tls,
+			          smtp_host, smtp_port, smtp_tls, username, created_at`,
+			p.DisplayName, p.IMAPHost, p.IMAPPort, p.IMAPTLS,
+			p.SMTPHost, p.SMTPPort, p.SMTPTLS, p.Username, p.EncryptedSecret,
+			accountID, userID,
+		)
+	} else {
+		row = db.QueryRowContext(ctx, `
+			UPDATE accounts SET
+			  display_name = ?, imap_host = ?, imap_port = ?, imap_tls = ?,
+			  smtp_host = ?, smtp_port = ?, smtp_tls = ?, username = ?,
+			  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+			WHERE id = ? AND user_id = ?
+			RETURNING id, user_id, display_name, imap_host, imap_port, imap_tls,
+			          smtp_host, smtp_port, smtp_tls, username, created_at`,
+			p.DisplayName, p.IMAPHost, p.IMAPPort, p.IMAPTLS,
+			p.SMTPHost, p.SMTPPort, p.SMTPTLS, p.Username,
+			accountID, userID,
+		)
+	}
+	a, err := scanAccount(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	return a, err
+}
+
 func (db *DB) DeleteAccount(ctx context.Context, userID, accountID string) error {
 	res, err := db.ExecContext(ctx,
 		`DELETE FROM accounts WHERE id = ? AND user_id = ?`,

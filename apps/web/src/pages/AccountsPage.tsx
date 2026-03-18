@@ -1,22 +1,16 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
-  Box,
-  Flex,
-  Heading,
-  Text,
-  Button,
-  Dialog,
-  TextField,
-  Select,
-  Spinner,
-  Card,
-  IconButton,
+  Box, Flex, Heading, Text, Button, Dialog, TextField,
+  Select, Spinner, Card, IconButton, Badge,
 } from '@radix-ui/themes'
-import { listAccounts, createAccount, deleteAccount } from '../api/accounts'
-import type { CreateAccountRequest } from '../api/accounts'
+import { listAccounts, createAccount, updateAccount, deleteAccount, testConnection } from '../api/accounts'
+import type { CreateAccountRequest, UpdateAccountRequest } from '../api/accounts'
+import type { Account } from '../api/types'
 
-const defaultForm: CreateAccountRequest = {
+type FormData = CreateAccountRequest & { id?: string }
+
+const defaultForm: FormData = {
   display_name: '',
   imap_host: '',
   imap_port: 993,
@@ -28,10 +22,131 @@ const defaultForm: CreateAccountRequest = {
   password: '',
 }
 
+function AccountForm({
+  initial,
+  isEdit,
+  onSubmit,
+  onClose,
+  isPending,
+  error,
+}: {
+  initial: FormData
+  isEdit: boolean
+  onSubmit: (form: FormData) => void
+  onClose: () => void
+  isPending: boolean
+  error: string | null
+}) {
+  const [form, setForm] = useState<FormData>(initial)
+  const [testStatus, setTestStatus] = useState<'idle' | 'loading' | 'ok' | 'error'>('idle')
+  const [testError, setTestError] = useState<string | null>(null)
+
+  function field(key: keyof FormData, value: string | number) {
+    setForm((prev) => ({ ...prev, [key]: value }))
+  }
+
+  async function handleTest() {
+    setTestStatus('loading')
+    setTestError(null)
+    try {
+      await testConnection({
+        imap_host: form.imap_host,
+        imap_port: form.imap_port,
+        imap_tls: form.imap_tls,
+        username: form.username,
+        password: form.password || '',
+      })
+      setTestStatus('ok')
+    } catch (e: unknown) {
+      setTestStatus('error')
+      setTestError(e instanceof Error ? e.message : 'Connection failed')
+    }
+  }
+
+  return (
+    <Flex direction="column" gap="3" mt="3">
+      <Box>
+        <Text size="2" weight="medium">Display Name</Text>
+        <TextField.Root mt="1" placeholder="My Gmail" value={form.display_name} onChange={(e) => field('display_name', e.target.value)} />
+      </Box>
+      <Box>
+        <Text size="2" weight="medium">Email / Username</Text>
+        <TextField.Root mt="1" placeholder="you@example.com" value={form.username} onChange={(e) => field('username', e.target.value)} />
+      </Box>
+      <Box>
+        <Text size="2" weight="medium">Password {isEdit && <Text size="1" color="gray">(leave blank to keep current)</Text>}</Text>
+        <TextField.Root mt="1" type="password" value={form.password} onChange={(e) => field('password', e.target.value)} />
+      </Box>
+
+      <Flex gap="3">
+        <Box style={{ flex: 1 }}>
+          <Text size="2" weight="medium">IMAP Host</Text>
+          <TextField.Root mt="1" placeholder="imap.gmail.com" value={form.imap_host} onChange={(e) => field('imap_host', e.target.value)} />
+        </Box>
+        <Box style={{ width: 80 }}>
+          <Text size="2" weight="medium">Port</Text>
+          <TextField.Root mt="1" type="number" value={String(form.imap_port)} onChange={(e) => field('imap_port', parseInt(e.target.value) || 993)} />
+        </Box>
+        <Box style={{ width: 110 }}>
+          <Text size="2" weight="medium">TLS</Text>
+          <Select.Root value={form.imap_tls} onValueChange={(v) => field('imap_tls', v)} size="2">
+            <Select.Trigger mt="1" style={{ width: '100%' }} />
+            <Select.Content>
+              <Select.Item value="tls">TLS</Select.Item>
+              <Select.Item value="starttls">STARTTLS</Select.Item>
+              <Select.Item value="none">None</Select.Item>
+            </Select.Content>
+          </Select.Root>
+        </Box>
+      </Flex>
+
+      <Flex gap="3">
+        <Box style={{ flex: 1 }}>
+          <Text size="2" weight="medium">SMTP Host</Text>
+          <TextField.Root mt="1" placeholder="smtp.gmail.com" value={form.smtp_host} onChange={(e) => field('smtp_host', e.target.value)} />
+        </Box>
+        <Box style={{ width: 80 }}>
+          <Text size="2" weight="medium">Port</Text>
+          <TextField.Root mt="1" type="number" value={String(form.smtp_port)} onChange={(e) => field('smtp_port', parseInt(e.target.value) || 587)} />
+        </Box>
+        <Box style={{ width: 110 }}>
+          <Text size="2" weight="medium">TLS</Text>
+          <Select.Root value={form.smtp_tls} onValueChange={(v) => field('smtp_tls', v)} size="2">
+            <Select.Trigger mt="1" style={{ width: '100%' }} />
+            <Select.Content>
+              <Select.Item value="tls">TLS</Select.Item>
+              <Select.Item value="starttls">STARTTLS</Select.Item>
+              <Select.Item value="none">None</Select.Item>
+            </Select.Content>
+          </Select.Root>
+        </Box>
+      </Flex>
+
+      {/* Connection test */}
+      <Flex align="center" gap="2">
+        <Button size="2" variant="soft" color="gray" onClick={handleTest} loading={testStatus === 'loading'}>
+          Test Connection
+        </Button>
+        {testStatus === 'ok' && <Badge color="green">Connected ✓</Badge>}
+        {testStatus === 'error' && <Text size="2" color="red">{testError}</Text>}
+      </Flex>
+
+      {error && <Text color="red" size="2">{error}</Text>}
+
+      <Flex justify="end" gap="2" mt="2">
+        <Button variant="soft" color="gray" onClick={onClose}>Cancel</Button>
+        <Button onClick={() => onSubmit(form)} loading={isPending}>
+          {isEdit ? 'Save Changes' : 'Add Account'}
+        </Button>
+      </Flex>
+    </Flex>
+  )
+}
+
 export default function AccountsPage() {
   const queryClient = useQueryClient()
-  const [dialogOpen, setDialogOpen] = useState(false)
-  const [form, setForm] = useState<CreateAccountRequest>(defaultForm)
+  const [addOpen, setAddOpen] = useState(false)
+  const [editAccount, setEditAccount] = useState<Account | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
 
   const { data: accounts, isLoading } = useQuery({
@@ -40,16 +155,24 @@ export default function AccountsPage() {
   })
 
   const createMutation = useMutation({
-    mutationFn: createAccount,
+    mutationFn: (req: CreateAccountRequest) => createAccount(req),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['accounts'] })
-      setDialogOpen(false)
-      setForm(defaultForm)
+      setAddOpen(false)
       setFormError(null)
     },
-    onError: (err: Error) => {
-      setFormError(err.message)
+    onError: (e: Error) => setFormError(e.message),
+  })
+
+  const updateMutation = useMutation({
+    mutationFn: ({ id, req }: { id: string; req: UpdateAccountRequest }) => updateAccount(id, req),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['accounts'] })
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      setEditAccount(null)
+      setFormError(null)
     },
+    onError: (e: Error) => setFormError(e.message),
   })
 
   const deleteMutation = useMutation({
@@ -59,19 +182,6 @@ export default function AccountsPage() {
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     },
   })
-
-  function handleCreate() {
-    setFormError(null)
-    if (!form.username || !form.password || !form.imap_host || !form.smtp_host) {
-      setFormError('All fields are required')
-      return
-    }
-    createMutation.mutate(form)
-  }
-
-  function field(key: keyof CreateAccountRequest, value: string | number) {
-    setForm((prev) => ({ ...prev, [key]: value }))
-  }
 
   if (isLoading) {
     return (
@@ -85,126 +195,9 @@ export default function AccountsPage() {
     <Box p="5" style={{ maxWidth: 640 }}>
       <Flex justify="between" align="center" mb="4">
         <Heading size="5">Mail Accounts</Heading>
-        <Dialog.Root open={dialogOpen} onOpenChange={setDialogOpen}>
-          <Dialog.Trigger>
-            <Button size="2">Add Account</Button>
-          </Dialog.Trigger>
-          <Dialog.Content style={{ maxWidth: 480 }}>
-            <Dialog.Title>Add Mail Account</Dialog.Title>
-            <Flex direction="column" gap="3" mt="3">
-              <Box>
-                <Text size="2" weight="medium">Display Name</Text>
-                <TextField.Root
-                  mt="1"
-                  placeholder="My Gmail"
-                  value={form.display_name}
-                  onChange={(e) => field('display_name', e.target.value)}
-                />
-              </Box>
-              <Box>
-                <Text size="2" weight="medium">Email / Username</Text>
-                <TextField.Root
-                  mt="1"
-                  placeholder="you@example.com"
-                  value={form.username}
-                  onChange={(e) => field('username', e.target.value)}
-                />
-              </Box>
-              <Box>
-                <Text size="2" weight="medium">Password</Text>
-                <TextField.Root
-                  mt="1"
-                  type="password"
-                  value={form.password}
-                  onChange={(e) => field('password', e.target.value)}
-                />
-              </Box>
-
-              <Flex gap="3">
-                <Box style={{ flex: 1 }}>
-                  <Text size="2" weight="medium">IMAP Host</Text>
-                  <TextField.Root
-                    mt="1"
-                    placeholder="imap.gmail.com"
-                    value={form.imap_host}
-                    onChange={(e) => field('imap_host', e.target.value)}
-                  />
-                </Box>
-                <Box style={{ width: 80 }}>
-                  <Text size="2" weight="medium">Port</Text>
-                  <TextField.Root
-                    mt="1"
-                    type="number"
-                    value={String(form.imap_port)}
-                    onChange={(e) => field('imap_port', parseInt(e.target.value) || 993)}
-                  />
-                </Box>
-                <Box style={{ width: 110 }}>
-                  <Text size="2" weight="medium">TLS</Text>
-                  <Select.Root
-                    value={form.imap_tls}
-                    onValueChange={(v) => field('imap_tls', v as 'tls' | 'starttls' | 'none')}
-                    size="2"
-                  >
-                    <Select.Trigger mt="1" style={{ width: '100%' }} />
-                    <Select.Content>
-                      <Select.Item value="tls">TLS</Select.Item>
-                      <Select.Item value="starttls">STARTTLS</Select.Item>
-                      <Select.Item value="none">None</Select.Item>
-                    </Select.Content>
-                  </Select.Root>
-                </Box>
-              </Flex>
-
-              <Flex gap="3">
-                <Box style={{ flex: 1 }}>
-                  <Text size="2" weight="medium">SMTP Host</Text>
-                  <TextField.Root
-                    mt="1"
-                    placeholder="smtp.gmail.com"
-                    value={form.smtp_host}
-                    onChange={(e) => field('smtp_host', e.target.value)}
-                  />
-                </Box>
-                <Box style={{ width: 80 }}>
-                  <Text size="2" weight="medium">Port</Text>
-                  <TextField.Root
-                    mt="1"
-                    type="number"
-                    value={String(form.smtp_port)}
-                    onChange={(e) => field('smtp_port', parseInt(e.target.value) || 587)}
-                  />
-                </Box>
-                <Box style={{ width: 110 }}>
-                  <Text size="2" weight="medium">TLS</Text>
-                  <Select.Root
-                    value={form.smtp_tls}
-                    onValueChange={(v) => field('smtp_tls', v as 'tls' | 'starttls' | 'none')}
-                    size="2"
-                  >
-                    <Select.Trigger mt="1" style={{ width: '100%' }} />
-                    <Select.Content>
-                      <Select.Item value="tls">TLS</Select.Item>
-                      <Select.Item value="starttls">STARTTLS</Select.Item>
-                      <Select.Item value="none">None</Select.Item>
-                    </Select.Content>
-                  </Select.Root>
-                </Box>
-              </Flex>
-
-              {formError && <Text color="red" size="2">{formError}</Text>}
-
-              <Flex justify="end" gap="2" mt="2">
-                <Dialog.Close>
-                  <Button variant="soft" color="gray">Cancel</Button>
-                </Dialog.Close>
-                <Button onClick={handleCreate} loading={createMutation.isPending}>
-                  Add Account
-                </Button>
-              </Flex>
-            </Flex>
-          </Dialog.Content>
-        </Dialog.Root>
+        <Button size="2" onClick={() => { setFormError(null); setAddOpen(true) }}>
+          Add Account
+        </Button>
       </Flex>
 
       <Flex direction="column" gap="3">
@@ -222,21 +215,67 @@ export default function AccountsPage() {
                   SMTP: {account.smtp_host}:{account.smtp_port} ({account.smtp_tls})
                 </Text>
               </Box>
-              <IconButton
-                color="red"
-                variant="ghost"
-                onClick={() => {
-                  if (confirm(`Remove account ${account.username}?`)) {
-                    deleteMutation.mutate(account.id)
-                  }
-                }}
-              >
-                🗑
-              </IconButton>
+              <Flex gap="2">
+                <IconButton variant="ghost" size="2" onClick={() => { setFormError(null); setEditAccount(account) }}>
+                  ✏️
+                </IconButton>
+                <IconButton
+                  color="red"
+                  variant="ghost"
+                  size="2"
+                  onClick={() => {
+                    if (confirm(`Remove account ${account.username}?`)) {
+                      deleteMutation.mutate(account.id)
+                    }
+                  }}
+                >
+                  🗑
+                </IconButton>
+              </Flex>
             </Flex>
           </Card>
         ))}
       </Flex>
+
+      {/* Add dialog */}
+      <Dialog.Root open={addOpen} onOpenChange={setAddOpen}>
+        <Dialog.Content style={{ maxWidth: 480 }}>
+          <Dialog.Title>Add Mail Account</Dialog.Title>
+          <AccountForm
+            initial={defaultForm}
+            isEdit={false}
+            onSubmit={(form) => createMutation.mutate(form)}
+            onClose={() => setAddOpen(false)}
+            isPending={createMutation.isPending}
+            error={formError}
+          />
+        </Dialog.Content>
+      </Dialog.Root>
+
+      {/* Edit dialog */}
+      {editAccount && (
+        <Dialog.Root open onOpenChange={(open) => !open && setEditAccount(null)}>
+          <Dialog.Content style={{ maxWidth: 480 }}>
+            <Dialog.Title>Edit Account</Dialog.Title>
+            <AccountForm
+              initial={{
+                ...editAccount,
+                password: '',
+              }}
+              isEdit
+              onSubmit={(form) =>
+                updateMutation.mutate({
+                  id: editAccount.id,
+                  req: { ...form, password: form.password || undefined },
+                })
+              }
+              onClose={() => setEditAccount(null)}
+              isPending={updateMutation.isPending}
+              error={formError}
+            />
+          </Dialog.Content>
+        </Dialog.Root>
+      )}
     </Box>
   )
 }

@@ -88,6 +88,86 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, account)
 }
 
+// PUT /api/accounts/:accountID
+func (h *AccountHandler) Update(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	accountID := chi.URLParam(r, "accountID")
+
+	var req db.UpdateAccountParams
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body", "BAD_REQUEST")
+		return
+	}
+	if err := req.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "BAD_REQUEST")
+		return
+	}
+
+	// If password provided, test connection and re-encrypt
+	if req.Password != "" {
+		if err := imappkg.TestConnection(
+			req.IMAPHost, portStr(req.IMAPPort), req.IMAPTLS,
+			req.Username, req.Password,
+		); err != nil {
+			writeError(w, http.StatusBadRequest, "IMAP connection failed: "+err.Error(), "IMAP_CONNECTION_FAILED")
+			return
+		}
+		encrypted, err := h.crypto.Encrypt([]byte(req.Password))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+		req.EncryptedSecret = encrypted
+	}
+
+	account, err := h.db.UpdateAccount(r.Context(), userID, accountID, req)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "account not found", "NOT_FOUND")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
+
+	// Restart IMAP sync for updated account
+	go func() {
+		full, err := h.db.GetAccountWithSecret(context.Background(), account.ID)
+		if err != nil {
+			return
+		}
+		h.manager.StopAccount(account.ID)
+		if err := h.manager.AddAccount(context.Background(), full, userID); err != nil {
+			_ = err
+		}
+	}()
+
+	writeJSON(w, http.StatusOK, account)
+}
+
+// POST /api/accounts/test-connection
+func (h *AccountHandler) TestConnection(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IMAPHost string `json:"imap_host"`
+		IMAPPort int    `json:"imap_port"`
+		IMAPTLS  string `json:"imap_tls"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body", "BAD_REQUEST")
+		return
+	}
+	if err := imappkg.TestConnection(
+		req.IMAPHost, portStr(req.IMAPPort), req.IMAPTLS,
+		req.Username, req.Password,
+	); err != nil {
+		writeError(w, http.StatusBadRequest, "connection failed: "+err.Error(), "CONNECTION_FAILED")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
 // DELETE /api/accounts/:accountID
 func (h *AccountHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)

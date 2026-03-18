@@ -79,8 +79,10 @@ func NewRouter(deps RouterDeps) http.Handler {
 			r.Get("/me", authH.Me)
 
 			// Accounts
+			r.Post("/accounts/test-connection", accountH.TestConnection)
 			r.Get("/accounts", accountH.List)
 			r.Post("/accounts", accountH.Create)
+			r.Put("/accounts/{accountID}", accountH.Update)
 			r.Delete("/accounts/{accountID}", accountH.Delete)
 
 			// Mailboxes
