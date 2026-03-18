@@ -3,8 +3,10 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -165,14 +167,29 @@ func (h *MessageHandler) AttachmentGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, ct, err := mimepkg.GetPart(raw, partID)
+	data, _, err := mimepkg.GetPart(raw, partID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "part not found", "NOT_FOUND")
 		return
 	}
 
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Content-Disposition", "attachment")
+	// Derive filename from parsed attachment metadata
+	filename := "attachment"
+	parsed, parseErr := mimepkg.Parse(raw)
+	if parseErr == nil {
+		for _, att := range parsed.Attachments {
+			if att.PartID == partID && att.Filename != "" {
+				filename = mimepkg.SanitizeFilename(att.Filename)
+				break
+			}
+		}
+	}
+
+	// Force safe Content-Type and prevent MIME sniffing
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
 	w.Write(data)
 }
@@ -207,7 +224,15 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only serve image/* inline — anything else is refused to prevent XSS via
+	// HTML/SVG content served in the same origin.
+	if !strings.HasPrefix(ct, "image/") {
+		writeError(w, http.StatusNotFound, "inline not found", "NOT_FOUND")
+		return
+	}
+
 	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	w.Write(data)

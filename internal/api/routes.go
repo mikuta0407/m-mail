@@ -35,6 +35,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	r.Use(chimiddleware.RealIP)
 	r.Use(chimiddleware.Logger)
 	r.Use(chimiddleware.Recoverer)
+	r.Use(apimiddleware.SecurityHeaders)
 
 	// gorilla/csrf requires PlaintextHTTPContextKey before CSRF middleware
 	// when running over plain HTTP (dev). Must be first.
