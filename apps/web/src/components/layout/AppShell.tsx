@@ -12,6 +12,7 @@ import type { DragEndEvent } from '@dnd-kit/core'
 import Sidebar from './Sidebar'
 import TopBar from './TopBar'
 import ToastContainer from './ToastContainer'
+import { ErrorBoundary } from './ErrorBoundary'
 import { useSSE } from '../../hooks/useSSE'
 import { useApp } from '../../store/AppContext'
 import { listNotificationPrefs } from '../../api/settings'
@@ -81,7 +82,9 @@ export default function AppShell() {
         <Flex style={{ flex: 1, overflow: 'hidden' }}>
           <Sidebar />
           <Box style={{ flex: 1, overflow: 'hidden' }}>
-            <Outlet />
+            <ErrorBoundary>
+              <Outlet />
+            </ErrorBoundary>
           </Box>
         </Flex>
         {compose.open && <ComposeModal />}

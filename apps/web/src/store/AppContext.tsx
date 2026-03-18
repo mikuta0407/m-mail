@@ -76,7 +76,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const addToast = useCallback((title: string, body: string) => {
     const id = String(++toastCounter)
-    setToasts((prev) => [...prev, { id, title, body }])
+    setToasts((prev) => {
+      // Cap at 5 toasts to prevent unbounded stacking
+      const trimmed = prev.length >= 5 ? prev.slice(prev.length - 4) : prev
+      return [...trimmed, { id, title, body }]
+    })
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id))
     }, 4000)

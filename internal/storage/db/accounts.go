@@ -46,8 +46,8 @@ func (p *CreateAccountParams) Validate() error {
 	if p.IMAPHost == "" || p.SMTPHost == "" || p.Username == "" || p.Password == "" {
 		return fmt.Errorf("imap_host, smtp_host, username, password are required")
 	}
-	if p.IMAPPort <= 0 || p.SMTPPort <= 0 {
-		return fmt.Errorf("imap_port and smtp_port must be positive")
+	if p.IMAPPort <= 0 || p.IMAPPort > 65535 || p.SMTPPort <= 0 || p.SMTPPort > 65535 {
+		return fmt.Errorf("imap_port and smtp_port must be between 1 and 65535")
 	}
 	validTLS := map[string]bool{"tls": true, "starttls": true, "none": true}
 	if !validTLS[p.IMAPTLS] || !validTLS[p.SMTPTLS] {
@@ -186,8 +186,8 @@ func (p *UpdateAccountParams) Validate() error {
 	if p.IMAPHost == "" || p.SMTPHost == "" || p.Username == "" {
 		return fmt.Errorf("imap_host, smtp_host, username are required")
 	}
-	if p.IMAPPort <= 0 || p.SMTPPort <= 0 {
-		return fmt.Errorf("imap_port and smtp_port must be positive")
+	if p.IMAPPort <= 0 || p.IMAPPort > 65535 || p.SMTPPort <= 0 || p.SMTPPort > 65535 {
+		return fmt.Errorf("imap_port and smtp_port must be between 1 and 65535")
 	}
 	validTLS := map[string]bool{"tls": true, "starttls": true, "none": true}
 	if !validTLS[p.IMAPTLS] || !validTLS[p.SMTPTLS] {

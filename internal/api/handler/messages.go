@@ -224,9 +224,21 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Only serve image/* inline — anything else is refused to prevent XSS via
-	// HTML/SVG content served in the same origin.
-	if !strings.HasPrefix(ct, "image/") {
+	// Only serve safe raster image types inline.
+	// image/svg+xml is explicitly excluded: SVG can contain JavaScript and
+	// would execute in the same origin, enabling XSS.
+	safeInlineTypes := map[string]bool{
+		"image/jpeg": true,
+		"image/jpg":  true,
+		"image/png":  true,
+		"image/gif":  true,
+		"image/webp": true,
+		"image/bmp":  true,
+	}
+	// Strip charset/parameter suffix before lookup
+	baseCT := strings.ToLower(strings.SplitN(ct, ";", 2)[0])
+	baseCT = strings.TrimSpace(baseCT)
+	if !safeInlineTypes[baseCT] {
 		writeError(w, http.StatusNotFound, "inline not found", "NOT_FOUND")
 		return
 	}
@@ -266,6 +278,12 @@ func (h *MessageHandler) Move(w http.ResponseWriter, r *http.Request) {
 	dstMailbox, err := h.db.GetMailboxByID(r.Context(), req.TargetMailboxID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "target mailbox not found", "NOT_FOUND")
+		return
+	}
+
+	// Ensure destination belongs to the same account as source (prevents cross-user moves)
+	if dstMailbox.AccountID != srcMailbox.AccountID {
+		writeError(w, http.StatusForbidden, "target mailbox not found", "NOT_FOUND")
 		return
 	}
 
