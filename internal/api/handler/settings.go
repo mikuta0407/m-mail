@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -61,7 +62,11 @@ func (h *SettingsHandler) NotificationUpdate(w http.ResponseWriter, r *http.Requ
 		mailbox, err := h.db.GetMailboxByID(r.Context(), mailboxID)
 		if err == nil {
 			if req.NotifyEnabled {
-				go h.manager.AddIDLEMailbox(context.Background(), mailbox.AccountID, mailboxID)
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					h.manager.AddIDLEMailbox(ctx, mailbox.AccountID, mailboxID)
+				}()
 			} else {
 				h.manager.RemoveIDLEMailbox(mailbox.AccountID, mailboxID)
 			}

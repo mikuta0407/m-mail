@@ -133,6 +133,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
 
   async function handleShowSource() {
     const res = await fetch(sourceURL(mailboxId, uid))
+    if (!res.ok) return
     const text = await res.text()
     setSourceText(text)
     setShowSource(true)

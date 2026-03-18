@@ -77,8 +77,12 @@ func (w *Worker) processOne(ctx context.Context, item db.OutboxItem) error {
 		slog.Warn("outbox: mark sent failed", "id", item.ID, "error", err)
 	}
 
-	// Append to Sent mailbox (best effort, async)
-	go w.appendToSent(context.Background(), account, item.MimeRaw)
+	// Append to Sent mailbox (best effort, async — 60s timeout to prevent goroutine leak)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		w.appendToSent(ctx, account, item.MimeRaw)
+	}()
 
 	return nil
 }

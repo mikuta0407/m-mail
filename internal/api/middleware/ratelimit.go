@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -25,9 +26,11 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 		limit:   limit,
 		window:  window,
 	}
-	// Periodic cleanup to avoid unbounded map growth
+	// Periodic cleanup to avoid unbounded map growth.
+	// Use time.NewTicker so the goroutine can be stopped on server shutdown.
+	ticker := time.NewTicker(5 * time.Minute)
 	go func() {
-		for range time.Tick(5 * time.Minute) {
+		for range ticker.C {
 			rl.mu.Lock()
 			now := time.Now()
 			for ip, b := range rl.clients {
@@ -61,9 +64,12 @@ func (rl *RateLimiter) Allow(ip string) bool {
 // Limit returns a middleware that applies this rate limiter.
 func (rl *RateLimiter) Limit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := r.RemoteAddr
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			ip = xff
+		// r.RemoteAddr is already set to the real client IP by chi's RealIP middleware.
+		// Strip the port so that connections from the same IP share one bucket.
+		ip, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			// Fallback: use RemoteAddr as-is (should not happen in normal operation)
+			ip = r.RemoteAddr
 		}
 		if !rl.Allow(ip) {
 			w.Header().Set("Content-Type", "application/json")

@@ -273,7 +273,8 @@ func (h *SendHandler) resolveMailboxForDraft(w http.ResponseWriter, r *http.Requ
 }
 
 func (h *SendHandler) deleteDraftAsync(mailboxID string, uid uint32) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	mailbox, err := h.db.GetMailboxByID(ctx, mailboxID)
 	if err != nil {
 		return
