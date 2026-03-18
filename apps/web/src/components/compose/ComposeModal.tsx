@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   Box,
@@ -13,6 +13,7 @@ import {
 } from '@radix-ui/themes'
 import { sendMessage } from '../../api/send'
 import { listAccounts } from '../../api/accounts'
+import { listSignatures } from '../../api/signatures'
 import { useApp } from '../../store/AppContext'
 import type { SendRequest } from '../../api/types'
 
@@ -31,6 +32,22 @@ export default function ComposeModal() {
     queryKey: ['accounts'],
     queryFn: listAccounts,
   })
+
+  const { data: signatures } = useQuery({
+    queryKey: ['signatures'],
+    queryFn: listSignatures,
+  })
+
+  // Append default signature once when signatures are loaded (new message only)
+  const sigAppended = useRef(false)
+  useEffect(() => {
+    if (sigAppended.current || compose.replyTo || !signatures) return
+    const defaultSig = signatures.find((s) => s.is_default)
+    if (defaultSig) {
+      setBodyText((prev) => prev + `\n\n-- \n${defaultSig.body}`)
+    }
+    sigAppended.current = true
+  }, [signatures]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const sendMutation = useMutation({
     mutationFn: (req: SendRequest) => sendMessage(req),

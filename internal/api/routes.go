@@ -61,6 +61,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	messageH := handler.NewMessageHandler(deps.DB, deps.Sessions, deps.Manager, deps.Broker)
 	sendH := handler.NewSendHandler(deps.DB, deps.Sessions, deps.Manager)
 	settingsH := handler.NewSettingsHandler(deps.DB, deps.Sessions, deps.Manager)
+	sigH := handler.NewSignatureHandler(deps.DB, deps.Sessions)
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	requireAuth := apimiddleware.RequireAuth(deps.Sessions)
 
@@ -102,6 +103,12 @@ func NewRouter(deps RouterDeps) http.Handler {
 			// Settings
 			r.Get("/settings/notifications", settingsH.NotificationList)
 			r.Put("/settings/notifications/{mailboxID}", settingsH.NotificationUpdate)
+
+			// Signatures
+			r.Get("/signatures", sigH.List)
+			r.Post("/signatures", sigH.Create)
+			r.Put("/signatures/{sigID}", sigH.Update)
+			r.Delete("/signatures/{sigID}", sigH.Delete)
 
 			// SSE
 			r.Get("/events", handler.SSEEventsHandler(deps.Sessions, deps.Broker))

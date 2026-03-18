@@ -2,6 +2,7 @@ import { createContext, useContext, useState, useCallback, type ReactNode } from
 import type { User } from '../api/types'
 
 export type LayoutMode = 'three-pane' | 'two-pane-switch' | 'two-pane-split'
+export type ColorScheme = 'light' | 'dark' | 'system'
 
 interface ComposeState {
   open: boolean
@@ -36,6 +37,8 @@ interface AppContextValue {
   removeToast: (id: string) => void
   layoutMode: LayoutMode
   setLayoutMode: (mode: LayoutMode) => void
+  colorScheme: ColorScheme
+  setColorScheme: (scheme: ColorScheme) => void
 }
 
 const AppContext = createContext<AppContextValue | null>(null)
@@ -50,11 +53,18 @@ function loadLayoutMode(): LayoutMode {
   return 'three-pane'
 }
 
+function loadColorScheme(): ColorScheme {
+  const saved = localStorage.getItem('colorScheme')
+  if (saved === 'light' || saved === 'dark' || saved === 'system') return saved
+  return 'system'
+}
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [compose, setCompose] = useState<ComposeState>({ open: false, accountId: '' })
   const [toasts, setToasts] = useState<Toast[]>([])
   const [layoutMode, setLayoutModeState] = useState<LayoutMode>(loadLayoutMode)
+  const [colorScheme, setColorSchemeState] = useState<ColorScheme>(loadColorScheme)
 
   const openCompose = useCallback((opts: Partial<Omit<ComposeState, 'open'>> = {}) => {
     setCompose({ open: true, accountId: opts.accountId ?? '', ...opts })
@@ -81,12 +91,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     localStorage.setItem('layoutMode', mode)
   }, [])
 
+  const setColorScheme = useCallback((scheme: ColorScheme) => {
+    setColorSchemeState(scheme)
+    localStorage.setItem('colorScheme', scheme)
+  }, [])
+
   return (
     <AppContext.Provider value={{
       user, setUser,
       compose, openCompose, closeCompose,
       toasts, addToast, removeToast,
       layoutMode, setLayoutMode,
+      colorScheme, setColorScheme,
     }}>
       {children}
     </AppContext.Provider>

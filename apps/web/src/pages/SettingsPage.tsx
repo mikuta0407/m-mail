@@ -1,7 +1,16 @@
+import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Box, Flex, Heading, Text, Switch, Separator, Spinner } from '@radix-ui/themes'
+import {
+  Box, Flex, Heading, Text, Switch, Separator, Spinner,
+  Button, Dialog, TextField, TextArea, IconButton, Badge,
+  SegmentedControl,
+} from '@radix-ui/themes'
 import { listNotificationPrefs, updateNotificationPref } from '../api/settings'
+import { listSignatures, createSignature, updateSignature, deleteSignature } from '../api/signatures'
+import type { Signature } from '../api/signatures'
 import type { NotificationPref } from '../api/types'
+import { useApp } from '../store/AppContext'
+import type { ColorScheme } from '../store/AppContext'
 
 async function requestDesktopPermission(): Promise<boolean> {
   if (!('Notification' in window)) return false
@@ -11,87 +20,238 @@ async function requestDesktopPermission(): Promise<boolean> {
   return result === 'granted'
 }
 
+// ── Signature editor dialog ──────────────────────────────────────────────────
+
+function SignatureDialog({
+  sig,
+  onClose,
+}: {
+  sig: Signature | null  // null = create new
+  onClose: () => void
+}) {
+  const queryClient = useQueryClient()
+  const [name, setName] = useState(sig?.name ?? '')
+  const [body, setBody] = useState(sig?.body ?? '')
+  const [isDefault, setIsDefault] = useState(sig?.is_default ?? false)
+  const [error, setError] = useState<string | null>(null)
+
+  const saveMutation = useMutation({
+    mutationFn: () =>
+      sig
+        ? updateSignature(sig.id, { name, body, is_default: isDefault })
+        : createSignature({ name, body, is_default: isDefault }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['signatures'] })
+      onClose()
+    },
+    onError: (e: Error) => setError(e.message),
+  })
+
+  return (
+    <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
+      <Dialog.Content style={{ maxWidth: 500 }}>
+        <Dialog.Title>{sig ? 'Edit Signature' : 'New Signature'}</Dialog.Title>
+        <Flex direction="column" gap="3" mt="3">
+          <Box>
+            <Text as="label" size="2" weight="medium">Name</Text>
+            <TextField.Root
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="My signature"
+              mt="1"
+            />
+          </Box>
+          <Box>
+            <Text as="label" size="2" weight="medium">Body</Text>
+            <TextArea
+              value={body}
+              onChange={(e) => setBody(e.target.value)}
+              placeholder="-- &#10;Your name"
+              rows={6}
+              mt="1"
+            />
+          </Box>
+          <Flex align="center" justify="between">
+            <Text size="2">Set as default</Text>
+            <Switch checked={isDefault} onCheckedChange={setIsDefault} />
+          </Flex>
+          {error && <Text size="2" color="red">{error}</Text>}
+          <Flex gap="2" justify="end">
+            <Dialog.Close>
+              <Button variant="soft" color="gray">Cancel</Button>
+            </Dialog.Close>
+            <Button onClick={() => saveMutation.mutate()} loading={saveMutation.isPending}>
+              Save
+            </Button>
+          </Flex>
+        </Flex>
+      </Dialog.Content>
+    </Dialog.Root>
+  )
+}
+
+// ── Main settings page ───────────────────────────────────────────────────────
+
 export default function SettingsPage() {
   const queryClient = useQueryClient()
+  const { colorScheme, setColorScheme } = useApp()
 
-  const { data: prefs, isLoading } = useQuery({
+  // Notifications
+  const { data: prefs, isLoading: prefsLoading } = useQuery({
     queryKey: ['notification-prefs'],
     queryFn: listNotificationPrefs,
   })
-
-  const updateMutation = useMutation({
-    mutationFn: ({
-      mailboxId,
-      pref,
-    }: {
-      mailboxId: string
-      pref: { notify_enabled: boolean; desktop_enabled: boolean }
-    }) => updateNotificationPref(mailboxId, pref),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['notification-prefs'] })
-    },
+  const updatePrefMutation = useMutation({
+    mutationFn: ({ mailboxId, pref }: { mailboxId: string; pref: { notify_enabled: boolean; desktop_enabled: boolean } }) =>
+      updateNotificationPref(mailboxId, pref),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['notification-prefs'] }),
   })
 
   async function handleDesktopToggle(pref: NotificationPref, checked: boolean) {
     if (checked) {
       const granted = await requestDesktopPermission()
-      if (!granted) return // user denied; don't save
+      if (!granted) return
     }
-    updateMutation.mutate({
-      mailboxId: pref.mailbox_id,
-      pref: { notify_enabled: pref.notify_enabled, desktop_enabled: checked },
-    })
+    updatePrefMutation.mutate({ mailboxId: pref.mailbox_id, pref: { notify_enabled: pref.notify_enabled, desktop_enabled: checked } })
   }
 
-  if (isLoading) {
-    return (
-      <Flex align="center" justify="center" style={{ height: '100%' }}>
-        <Spinner size="3" />
-      </Flex>
-    )
-  }
+  // Signatures
+  const { data: signatures = [], isLoading: sigsLoading } = useQuery({
+    queryKey: ['signatures'],
+    queryFn: listSignatures,
+  })
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => deleteSignature(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['signatures'] }),
+  })
+  const [editingSig, setEditingSig] = useState<Signature | null | 'new'>(null)
 
   return (
-    <Box p="5" style={{ maxWidth: 600 }}>
-      <Heading size="5" mb="4">Notification Settings</Heading>
+    <Box p="5" style={{ maxWidth: 640, overflowY: 'auto', height: '100%' }}>
 
-      {prefs?.map((pref: NotificationPref) => (
-        <Box key={pref.mailbox_id} mb="4">
-          <Text weight="medium" size="3">{pref.mailbox_name}</Text>
-          <Separator size="4" my="2" />
-          <Flex direction="column" gap="3">
-            <Flex justify="between" align="center">
-              <Box>
-                <Text size="2" weight="medium">New mail notifications</Text>
-                <Text size="1" color="gray">Get notified when new mail arrives in this mailbox</Text>
-              </Box>
-              <Switch
-                checked={pref.notify_enabled}
-                onCheckedChange={(checked) =>
-                  updateMutation.mutate({
-                    mailboxId: pref.mailbox_id,
-                    pref: { notify_enabled: checked, desktop_enabled: pref.desktop_enabled },
-                  })
-                }
-              />
-            </Flex>
-            <Flex justify="between" align="center">
-              <Box>
-                <Text size="2" weight="medium">Desktop notifications</Text>
-                <Text size="1" color="gray">Show browser desktop notifications (requires permission)</Text>
-              </Box>
-              <Switch
-                checked={pref.desktop_enabled}
-                disabled={!pref.notify_enabled}
-                onCheckedChange={(checked) => handleDesktopToggle(pref, checked)}
-              />
-            </Flex>
-          </Flex>
+      {/* ── Appearance ── */}
+      <Heading size="5" mb="3">Appearance</Heading>
+      <Flex align="center" justify="between" mb="2">
+        <Box>
+          <Text size="2" weight="medium">Color scheme</Text>
+          <Text size="1" color="gray">Choose light, dark, or follow system setting</Text>
         </Box>
-      ))}
+        <SegmentedControl.Root
+          value={colorScheme}
+          onValueChange={(v) => setColorScheme(v as ColorScheme)}
+          size="2"
+        >
+          <SegmentedControl.Item value="light">☀️ Light</SegmentedControl.Item>
+          <SegmentedControl.Item value="system">Auto</SegmentedControl.Item>
+          <SegmentedControl.Item value="dark">🌙 Dark</SegmentedControl.Item>
+        </SegmentedControl.Root>
+      </Flex>
 
-      {!prefs?.length && (
-        <Text color="gray">No mailboxes configured. Add a mail account first.</Text>
+      <Separator size="4" my="4" />
+
+      {/* ── Signatures ── */}
+      <Flex justify="between" align="center" mb="3">
+        <Heading size="5">Signatures</Heading>
+        <Button size="2" variant="soft" onClick={() => setEditingSig('new')}>
+          + New Signature
+        </Button>
+      </Flex>
+
+      {sigsLoading ? (
+        <Spinner size="2" />
+      ) : signatures.length === 0 ? (
+        <Text color="gray" size="2">No signatures yet.</Text>
+      ) : (
+        <Flex direction="column" gap="2" mb="4">
+          {signatures.map((sig) => (
+            <Box
+              key={sig.id}
+              style={{
+                border: '1px solid var(--gray-5)',
+                borderRadius: 'var(--radius-2)',
+                padding: 'var(--space-3)',
+              }}
+            >
+              <Flex justify="between" align="start">
+                <Flex align="center" gap="2">
+                  <Text size="2" weight="medium">{sig.name}</Text>
+                  {sig.is_default && <Badge color="blue" size="1">Default</Badge>}
+                </Flex>
+                <Flex gap="1">
+                  <IconButton variant="ghost" size="1" onClick={() => setEditingSig(sig)}>✏️</IconButton>
+                  <IconButton
+                    variant="ghost"
+                    size="1"
+                    color="red"
+                    onClick={() => deleteMutation.mutate(sig.id)}
+                  >
+                    🗑️
+                  </IconButton>
+                </Flex>
+              </Flex>
+              <Text
+                size="1"
+                color="gray"
+                style={{ whiteSpace: 'pre-wrap', marginTop: 'var(--space-1)', display: 'block' }}
+              >
+                {sig.body}
+              </Text>
+            </Box>
+          ))}
+        </Flex>
+      )}
+
+      <Separator size="4" my="4" />
+
+      {/* ── Notifications ── */}
+      <Heading size="5" mb="3">Notifications</Heading>
+      {prefsLoading ? (
+        <Spinner size="2" />
+      ) : (
+        <>
+          {prefs?.map((pref: NotificationPref) => (
+            <Box key={pref.mailbox_id} mb="4">
+              <Text weight="medium" size="3">{pref.mailbox_name}</Text>
+              <Separator size="4" my="2" />
+              <Flex direction="column" gap="3">
+                <Flex justify="between" align="center">
+                  <Box>
+                    <Text size="2" weight="medium">New mail notifications</Text>
+                    <Text size="1" color="gray">Get notified when new mail arrives</Text>
+                  </Box>
+                  <Switch
+                    checked={pref.notify_enabled}
+                    onCheckedChange={(checked) =>
+                      updatePrefMutation.mutate({ mailboxId: pref.mailbox_id, pref: { notify_enabled: checked, desktop_enabled: pref.desktop_enabled } })
+                    }
+                  />
+                </Flex>
+                <Flex justify="between" align="center">
+                  <Box>
+                    <Text size="2" weight="medium">Desktop notifications</Text>
+                    <Text size="1" color="gray">Browser desktop notifications (requires permission)</Text>
+                  </Box>
+                  <Switch
+                    checked={pref.desktop_enabled}
+                    disabled={!pref.notify_enabled}
+                    onCheckedChange={(checked) => handleDesktopToggle(pref, checked)}
+                  />
+                </Flex>
+              </Flex>
+            </Box>
+          ))}
+          {!prefs?.length && (
+            <Text color="gray">No mailboxes configured. Add a mail account first.</Text>
+          )}
+        </>
+      )}
+
+      {/* Signature editor dialog */}
+      {editingSig !== null && (
+        <SignatureDialog
+          sig={editingSig === 'new' ? null : editingSig}
+          onClose={() => setEditingSig(null)}
+        />
       )}
     </Box>
   )

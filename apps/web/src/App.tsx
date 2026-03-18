@@ -3,7 +3,7 @@ import { Routes, Route, Navigate, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Spinner, Flex } from '@radix-ui/themes'
 import { getMe } from './api/auth'
-import { AppProvider, useApp } from './store/AppContext'
+import { useApp } from './store/AppContext'
 import AppShell from './components/layout/AppShell'
 import LoginPage from './pages/LoginPage'
 import RegisterPage from './pages/RegisterPage'
@@ -53,25 +53,23 @@ function AuthGate({ children }: { children: React.ReactNode }) {
 
 export default function App() {
   return (
-    <AppProvider>
-      <Routes>
-        <Route path="/login" element={<LoginPage />} />
-        <Route path="/register" element={<RegisterPage />} />
-        <Route
-          path="/"
-          element={
-            <AuthGate>
-              <AppShell />
-            </AuthGate>
-          }
-        >
-          <Route index element={<Navigate to="/accounts" replace />} />
-          <Route path="mailbox/:accountId/:mailboxId" element={<MailboxPage />} />
-          <Route path="settings" element={<SettingsPage />} />
-          <Route path="accounts" element={<AccountsPage />} />
-        </Route>
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
-    </AppProvider>
+    <Routes>
+      <Route path="/login" element={<LoginPage />} />
+      <Route path="/register" element={<RegisterPage />} />
+      <Route
+        path="/"
+        element={
+          <AuthGate>
+            <AppShell />
+          </AuthGate>
+        }
+      >
+        <Route index element={<Navigate to="/accounts" replace />} />
+        <Route path="mailbox/:accountId/:mailboxId" element={<MailboxPage />} />
+        <Route path="settings" element={<SettingsPage />} />
+        <Route path="accounts" element={<AccountsPage />} />
+      </Route>
+      <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
   )
 }
