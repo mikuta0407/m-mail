@@ -1,14 +1,13 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect } from 'react'
 import { NavLink, useParams } from 'react-router-dom'
-import { Box, Flex, Text, Badge, Separator } from '@radix-ui/themes'
+import { Box, Flex, Text, Badge, Separator, ContextMenu } from '@radix-ui/themes'
 import {
-  DndContext,
   closestCenter,
   PointerSensor,
   useSensor,
   useSensors,
+  useDndMonitor,
 } from '@dnd-kit/core'
-import type { DragEndEvent } from '@dnd-kit/core'
 import {
   SortableContext,
   verticalListSortingStrategy,
@@ -16,9 +15,10 @@ import {
   arrayMove,
 } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { listAccounts } from '../../api/accounts'
 import { listMailboxes } from '../../api/mailboxes'
+import { syncMailbox, markAllRead } from '../../api/messages'
 import { useApp } from '../../store/AppContext'
 import type { Account, Mailbox } from '../../api/types'
 
@@ -100,7 +100,6 @@ function applyOrder(nodes: MailboxTreeNode[], order: string[]): MailboxTreeNode[
     const n = indexed.get(id)
     if (n) result.push(n)
   }
-  // append any nodes not in saved order
   for (const n of nodes) {
     if (!order.includes(n.mailbox.id)) result.push(n)
   }
@@ -141,16 +140,18 @@ function SortableMailboxItem({
   node,
   accountId,
   depth,
+  parentName,
 }: {
   node: MailboxTreeNode
   accountId: string
   depth: number
+  parentName: string
 }) {
   const { mailboxId: activeMailboxId } = useParams()
+  const queryClient = useQueryClient()
   const isActive = activeMailboxId === node.mailbox.id
   const hasChildren = node.children.length > 0
   const meta = getSpecialMeta(node.mailbox)
-  const childSensors = useSortableSensors()
 
   const [collapsed, setCollapsed] = useState(() =>
     hasChildren ? loadCollapsed(accountId, node.mailbox.name) : false
@@ -168,7 +169,10 @@ function SortableMailboxItem({
   )
 
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
-    useSortable({ id: node.mailbox.id })
+    useSortable({
+      id: node.mailbox.id,
+      data: { type: 'folder', accountId, parentName },
+    })
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -181,105 +185,143 @@ function SortableMailboxItem({
   )
   const orderedChildren = applyOrder(node.children, childOrder)
 
-  function handleChildDragEnd(event: DragEndEvent) {
-    const { active, over } = event
-    if (!over || active.id === over.id) return
-    const ids = orderedChildren.map((n) => n.mailbox.id)
-    const oldIndex = ids.indexOf(String(active.id))
-    const newIndex = ids.indexOf(String(over.id))
-    const next = arrayMove(ids, oldIndex, newIndex)
-    setChildOrder(next)
-    saveOrder(accountId, node.mailbox.name, next)
-  }
+  // Listen for child folder sort events dispatched from AppShell
+  useEffect(() => {
+    function onSort(e: Event) {
+      const detail = (e as CustomEvent).detail as {
+        activeId: string; overId: string; accountId: string; parentName: string
+      }
+      if (detail.accountId !== accountId || detail.parentName !== node.mailbox.name) return
+      setChildOrder((prev) => {
+        const ids = applyOrder(node.children, prev).map((n) => n.mailbox.id)
+        const oldIdx = ids.indexOf(detail.activeId)
+        const newIdx = ids.indexOf(detail.overId)
+        if (oldIdx === -1 || newIdx === -1) return prev
+        const next = arrayMove(ids, oldIdx, newIdx)
+        saveOrder(accountId, node.mailbox.name, next)
+        return next
+      })
+    }
+    window.addEventListener('m-mail:folder-sort', onSort)
+    return () => window.removeEventListener('m-mail:folder-sort', onSort)
+  }, [accountId, node.mailbox.name, node.children])
+
+  // Highlight this folder when a message is dragged over it
+  const [isDropOver, setIsDropOver] = useState(false)
+  useDndMonitor({
+    onDragOver({ over }) { setIsDropOver(over?.id === node.mailbox.id) },
+    onDragEnd() { setIsDropOver(false) },
+    onDragCancel() { setIsDropOver(false) },
+  })
+
+  // Mutations for context menu actions
+  const syncMutation = useMutation({
+    mutationFn: () => syncMailbox(node.mailbox.id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['messages', node.mailbox.id] })
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+    },
+  })
+
+  const markReadMutation = useMutation({
+    mutationFn: () => markAllRead(node.mailbox.id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['messages', node.mailbox.id] })
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+    },
+  })
 
   return (
-    <Box ref={setNodeRef} style={style}>
-      <NavLink to={`/mailbox/${accountId}/${node.mailbox.id}`} style={{ textDecoration: 'none' }}>
-        <Flex
-          align="center"
-          justify="between"
-          style={{
-            paddingLeft: `calc(var(--space-2) + ${depth * 14}px)`,
-            paddingRight: 'var(--space-2)',
-            paddingTop: 2,
-            paddingBottom: 2,
-            borderRadius: 'var(--radius-2)',
-            background: isActive ? 'var(--accent-3)' : 'transparent',
-            cursor: 'pointer',
-            userSelect: 'none',
-          }}
-        >
-          {/* drag handle + collapse toggle */}
-          <Flex align="center" gap="1" style={{ flex: 1, minWidth: 0 }}>
-            {/* drag handle */}
-            <Box
-              {...attributes}
-              {...listeners}
+    <ContextMenu.Root>
+      <Box ref={setNodeRef} style={style}>
+        <ContextMenu.Trigger>
+          <NavLink to={`/mailbox/${accountId}/${node.mailbox.id}`} style={{ textDecoration: 'none' }}>
+            <Flex
+              align="center"
+              justify="between"
               style={{
-                cursor: 'grab',
-                color: 'var(--gray-7)',
-                fontSize: 10,
-                flexShrink: 0,
-                paddingRight: 2,
+                paddingLeft: `calc(var(--space-2) + ${depth * 14}px)`,
+                paddingRight: 'var(--space-2)',
+                paddingTop: 2,
+                paddingBottom: 2,
+                borderRadius: 'var(--radius-2)',
+                background: isDropOver
+                  ? 'var(--accent-4)'
+                  : isActive
+                  ? 'var(--accent-3)'
+                  : 'transparent',
+                cursor: 'pointer',
+                userSelect: 'none',
+                outline: isDropOver ? '2px solid var(--accent-7)' : 'none',
               }}
             >
-              ⠿
-            </Box>
+              {/* drag handle + collapse toggle */}
+              <Flex align="center" gap="1" style={{ flex: 1, minWidth: 0 }}>
+                {/* drag handle */}
+                <Box
+                  {...attributes}
+                  {...listeners}
+                  style={{
+                    cursor: 'grab',
+                    color: 'var(--gray-7)',
+                    fontSize: 10,
+                    flexShrink: 0,
+                    paddingRight: 2,
+                  }}
+                >
+                  ⠿
+                </Box>
 
-            {/* collapse toggle (only for parents) */}
-            {hasChildren ? (
-              <Box
-                onClick={toggleCollapse}
-                style={{
-                  cursor: 'pointer',
-                  fontSize: 9,
-                  color: 'var(--gray-8)',
-                  flexShrink: 0,
-                  width: 12,
-                }}
-              >
-                {collapsed ? '▶' : '▼'}
-              </Box>
-            ) : (
-              <Box style={{ width: 12, flexShrink: 0 }} />
-            )}
+                {/* collapse toggle (only for parents) */}
+                {hasChildren ? (
+                  <Box
+                    onClick={toggleCollapse}
+                    style={{
+                      cursor: 'pointer',
+                      fontSize: 9,
+                      color: 'var(--gray-8)',
+                      flexShrink: 0,
+                      width: 12,
+                    }}
+                  >
+                    {collapsed ? '▶' : '▼'}
+                  </Box>
+                ) : (
+                  <Box style={{ width: 12, flexShrink: 0 }} />
+                )}
 
-            {/* icon */}
-            {meta && depth === 0 && (
-              <Text style={{ fontSize: 12, flexShrink: 0 }}>{meta.icon}</Text>
-            )}
+                {/* icon */}
+                {meta && depth === 0 && (
+                  <Text style={{ fontSize: 12, flexShrink: 0 }}>{meta.icon}</Text>
+                )}
 
-            {/* name */}
-            <Text
-              size="1"
-              weight={node.mailbox.unread_count > 0 ? 'bold' : 'regular'}
-              style={{
-                color: isActive ? 'var(--accent-11)' : 'var(--gray-12)',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {node.displayName}
-            </Text>
-          </Flex>
+                {/* name */}
+                <Text
+                  size="1"
+                  weight={node.mailbox.unread_count > 0 ? 'bold' : 'regular'}
+                  style={{
+                    color: isActive ? 'var(--accent-11)' : 'var(--gray-12)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {node.displayName}
+                </Text>
+              </Flex>
 
-          {/* unread badge */}
-          {node.mailbox.unread_count > 0 && (
-            <Badge color="blue" size="1" variant="soft" style={{ flexShrink: 0 }}>
-              {node.mailbox.unread_count}
-            </Badge>
-          )}
-        </Flex>
-      </NavLink>
+              {/* unread badge */}
+              {node.mailbox.unread_count > 0 && (
+                <Badge color="blue" size="1" variant="soft" style={{ flexShrink: 0 }}>
+                  {node.mailbox.unread_count}
+                </Badge>
+              )}
+            </Flex>
+          </NavLink>
+        </ContextMenu.Trigger>
 
-      {/* children */}
-      {hasChildren && !collapsed && (
-        <DndContext
-          sensors={childSensors}
-          collisionDetection={closestCenter}
-          onDragEnd={handleChildDragEnd}
-        >
+        {/* children */}
+        {hasChildren && !collapsed && (
           <SortableContext
             items={orderedChildren.map((n) => n.mailbox.id)}
             strategy={verticalListSortingStrategy}
@@ -290,25 +332,41 @@ function SortableMailboxItem({
                 node={child}
                 accountId={accountId}
                 depth={depth + 1}
+                parentName={node.mailbox.name}
               />
             ))}
           </SortableContext>
-        </DndContext>
-      )}
-    </Box>
+        )}
+      </Box>
+
+      <ContextMenu.Content>
+        <ContextMenu.Item
+          onClick={() => syncMutation.mutate()}
+          disabled={syncMutation.isPending}
+        >
+          {syncMutation.isPending ? 'Syncing…' : 'Resync folder'}
+        </ContextMenu.Item>
+        <ContextMenu.Item
+          onClick={() => markReadMutation.mutate()}
+          disabled={markReadMutation.isPending}
+        >
+          {markReadMutation.isPending ? 'Marking…' : 'Mark all as read'}
+        </ContextMenu.Item>
+      </ContextMenu.Content>
+    </ContextMenu.Root>
   )
-}
-
-// ── Sensor hook (extracted to avoid hook-in-callback violation) ───────────────
-
-function useSortableSensors() {
-  return useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }))
 }
 
 // ── Account section ───────────────────────────────────────────────────────────
 
+// useSensors must be called at component top level (not conditionally)
+function useSortableSensors() {
+  return useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }))
+}
+
 function AccountSection({ account }: { account: Account }) {
-  const sensors = useSortableSensors()
+  // sensors kept for future use (currently DndContext is in AppShell)
+  useSortableSensors()
 
   const { data: mailboxes } = useQuery({
     queryKey: ['mailboxes', account.id],
@@ -332,16 +390,30 @@ function AccountSection({ account }: { account: Account }) {
     (a, b) => (getSpecialMeta(a.mailbox)?.order ?? 99) - (getSpecialMeta(b.mailbox)?.order ?? 99)
   )
 
-  function handleDragEnd(event: DragEndEvent) {
-    const { active, over } = event
-    if (!over || active.id === over.id) return
-    const ids = ordered.map((n) => n.mailbox.id)
-    const oldIndex = ids.indexOf(String(active.id))
-    const newIndex = ids.indexOf(String(over.id))
-    const next = arrayMove(ids, oldIndex, newIndex)
-    setRootOrder(next)
-    saveOrder(account.id, '', next)
-  }
+  // Listen for root-level folder sort events dispatched from AppShell
+  useEffect(() => {
+    function onSort(e: Event) {
+      const detail = (e as CustomEvent).detail as {
+        activeId: string; overId: string; accountId: string; parentName: string
+      }
+      if (detail.accountId !== account.id || detail.parentName !== '') return
+      setRootOrder((prev) => {
+        const current = applyOrder(tree, prev)
+        const ids = current.map((n) => n.mailbox.id)
+        const oldIdx = ids.indexOf(detail.activeId)
+        const newIdx = ids.indexOf(detail.overId)
+        if (oldIdx === -1 || newIdx === -1) return prev
+        const next = arrayMove(ids, oldIdx, newIdx)
+        saveOrder(account.id, '', next)
+        return next
+      })
+    }
+    window.addEventListener('m-mail:folder-sort', onSort)
+    return () => window.removeEventListener('m-mail:folder-sort', onSort)
+  }, [account.id, tree])
+
+  // closestCenter imported for potential future use
+  void closestCenter
 
   return (
     <Box>
@@ -362,32 +434,29 @@ function AccountSection({ account }: { account: Account }) {
 
       {/* special folders (fixed order, not sortable) */}
       {sortedSpecials.map((node) => (
-        <DndContext key={node.mailbox.id} sensors={sensors} collisionDetection={closestCenter} onDragEnd={() => {}}>
-          <SortableContext items={[node.mailbox.id]} strategy={verticalListSortingStrategy}>
-            <SortableMailboxItem node={node} accountId={account.id} depth={0} />
-          </SortableContext>
-        </DndContext>
+        <SortableContext key={node.mailbox.id} items={[node.mailbox.id]} strategy={verticalListSortingStrategy}>
+          <SortableMailboxItem node={node} accountId={account.id} depth={0} parentName="" />
+        </SortableContext>
       ))}
 
       {/* user folders (sortable) */}
       {others.length > 0 && (
         <>
           {sortedSpecials.length > 0 && <Separator size="4" my="1" />}
-          <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-            <SortableContext
-              items={others.map((n) => n.mailbox.id)}
-              strategy={verticalListSortingStrategy}
-            >
-              {others.map((node) => (
-                <SortableMailboxItem
-                  key={node.mailbox.id}
-                  node={node}
-                  accountId={account.id}
-                  depth={0}
-                />
-              ))}
-            </SortableContext>
-          </DndContext>
+          <SortableContext
+            items={others.map((n) => n.mailbox.id)}
+            strategy={verticalListSortingStrategy}
+          >
+            {others.map((node) => (
+              <SortableMailboxItem
+                key={node.mailbox.id}
+                node={node}
+                accountId={account.id}
+                depth={0}
+                parentName=""
+              />
+            ))}
+          </SortableContext>
         </>
       )}
     </Box>
