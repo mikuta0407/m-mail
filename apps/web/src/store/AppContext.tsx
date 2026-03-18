@@ -15,19 +15,31 @@ interface ComposeState {
   draftUid?: number
 }
 
+export interface Toast {
+  id: string
+  title: string
+  body: string
+}
+
 interface AppContextValue {
   user: User | null
   setUser: (user: User | null) => void
   compose: ComposeState
   openCompose: (opts?: Partial<Omit<ComposeState, 'open'>>) => void
   closeCompose: () => void
+  toasts: Toast[]
+  addToast: (title: string, body: string) => void
+  removeToast: (id: string) => void
 }
 
 const AppContext = createContext<AppContextValue | null>(null)
 
+let toastCounter = 0
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [compose, setCompose] = useState<ComposeState>({ open: false, accountId: '' })
+  const [toasts, setToasts] = useState<Toast[]>([])
 
   const openCompose = useCallback((opts: Partial<Omit<ComposeState, 'open'>> = {}) => {
     setCompose({ open: true, accountId: opts.accountId ?? '', ...opts })
@@ -37,8 +49,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setCompose({ open: false, accountId: '' })
   }, [])
 
+  const addToast = useCallback((title: string, body: string) => {
+    const id = String(++toastCounter)
+    setToasts((prev) => [...prev, { id, title, body }])
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id))
+    }, 4000)
+  }, [])
+
+  const removeToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id))
+  }, [])
+
   return (
-    <AppContext.Provider value={{ user, setUser, compose, openCompose, closeCompose }}>
+    <AppContext.Provider value={{ user, setUser, compose, openCompose, closeCompose, toasts, addToast, removeToast }}>
       {children}
     </AppContext.Provider>
   )

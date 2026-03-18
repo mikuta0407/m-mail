@@ -3,6 +3,14 @@ import { Box, Flex, Heading, Text, Switch, Separator, Spinner } from '@radix-ui/
 import { listNotificationPrefs, updateNotificationPref } from '../api/settings'
 import type { NotificationPref } from '../api/types'
 
+async function requestDesktopPermission(): Promise<boolean> {
+  if (!('Notification' in window)) return false
+  if (Notification.permission === 'granted') return true
+  if (Notification.permission === 'denied') return false
+  const result = await Notification.requestPermission()
+  return result === 'granted'
+}
+
 export default function SettingsPage() {
   const queryClient = useQueryClient()
 
@@ -24,6 +32,17 @@ export default function SettingsPage() {
     },
   })
 
+  async function handleDesktopToggle(pref: NotificationPref, checked: boolean) {
+    if (checked) {
+      const granted = await requestDesktopPermission()
+      if (!granted) return // user denied; don't save
+    }
+    updateMutation.mutate({
+      mailboxId: pref.mailbox_id,
+      pref: { notify_enabled: pref.notify_enabled, desktop_enabled: checked },
+    })
+  }
+
   if (isLoading) {
     return (
       <Flex align="center" justify="center" style={{ height: '100%' }}>
@@ -44,7 +63,7 @@ export default function SettingsPage() {
             <Flex justify="between" align="center">
               <Box>
                 <Text size="2" weight="medium">New mail notifications</Text>
-                <Text size="1" color="gray">Get notified when new mail arrives</Text>
+                <Text size="1" color="gray">Get notified when new mail arrives in this mailbox</Text>
               </Box>
               <Switch
                 checked={pref.notify_enabled}
@@ -59,17 +78,12 @@ export default function SettingsPage() {
             <Flex justify="between" align="center">
               <Box>
                 <Text size="2" weight="medium">Desktop notifications</Text>
-                <Text size="1" color="gray">Show browser desktop notifications</Text>
+                <Text size="1" color="gray">Show browser desktop notifications (requires permission)</Text>
               </Box>
               <Switch
                 checked={pref.desktop_enabled}
                 disabled={!pref.notify_enabled}
-                onCheckedChange={(checked) =>
-                  updateMutation.mutate({
-                    mailboxId: pref.mailbox_id,
-                    pref: { notify_enabled: pref.notify_enabled, desktop_enabled: checked },
-                  })
-                }
+                onCheckedChange={(checked) => handleDesktopToggle(pref, checked)}
               />
             </Flex>
           </Flex>
@@ -77,7 +91,7 @@ export default function SettingsPage() {
       ))}
 
       {!prefs?.length && (
-        <Text color="gray">No mailboxes configured for notifications.</Text>
+        <Text color="gray">No mailboxes configured. Add a mail account first.</Text>
       )}
     </Box>
   )

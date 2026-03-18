@@ -1,9 +1,15 @@
 import { useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import { useApp } from '../store/AppContext'
+import type { NotificationPref } from '../api/types'
 
-interface SSEEvent {
-  type: string
-  data: unknown
+interface MailNewData {
+  account_id: string
+  mailbox_id: string
+  uid: number
+  subject: string
+  from: Array<{ name: string; address: string }>
+  date: string
 }
 
 interface FlagsUpdatedData {
@@ -12,15 +18,19 @@ interface FlagsUpdatedData {
   flags: string[]
 }
 
-interface NewMailData {
-  mailbox_id: string
-  uid: number
+interface SSEEvent {
+  type: string
+  data: unknown
 }
 
-export function useSSE(enabled: boolean) {
+export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
   const queryClient = useQueryClient()
+  const { addToast } = useApp()
   const esRef = useRef<EventSource | null>(null)
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Use a ref so the event handler always sees the latest prefs without reconnecting
+  const notifPrefsRef = useRef(notifPrefs)
+  notifPrefsRef.current = notifPrefs
 
   useEffect(() => {
     if (!enabled) return
@@ -40,6 +50,18 @@ export function useSSE(enabled: boolean) {
         }
       }
 
+      // Named event types from server
+      ;(['mail.new', 'unread.count', 'flags.updated', 'sync.status'] as const).forEach((type) => {
+        es.addEventListener(type, (e) => {
+          try {
+            const data = JSON.parse((e as MessageEvent).data)
+            handleEvent({ type, data })
+          } catch {
+            // ignore
+          }
+        })
+      })
+
       es.onerror = () => {
         es.close()
         esRef.current = null
@@ -57,16 +79,29 @@ export function useSSE(enabled: boolean) {
     function handleEvent(event: SSEEvent) {
       switch (event.type) {
         case 'mail.new': {
-          const data = event.data as NewMailData
-          // Invalidate message list for the affected mailbox
+          const data = event.data as MailNewData
+          // Invalidate message list and mailbox unread counts
           queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
-          // Invalidate mailbox list (unread count may change)
           queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+
+          // App-internal toast (always shown when mail.new arrives via SSE —
+          // backend already filters by notify_enabled)
+          const fromLabel =
+            data.from?.[0]?.name || data.from?.[0]?.address || 'New message'
+          addToast(fromLabel, data.subject || '(no subject)')
+
+          // Desktop notification if permission granted and desktop_enabled for this mailbox
+          const pref = notifPrefsRef.current.find((p) => p.mailbox_id === data.mailbox_id)
+          if (pref?.desktop_enabled && Notification.permission === 'granted') {
+            new Notification(fromLabel, {
+              body: data.subject || '(no subject)',
+              tag: `mail-${data.mailbox_id}-${data.uid}`,
+            })
+          }
           break
         }
         case 'flags.updated': {
           const data = event.data as FlagsUpdatedData
-          // Invalidate message list and detail
           queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
           queryClient.invalidateQueries({
             queryKey: ['message', data.mailbox_id, data.uid],
@@ -91,5 +126,5 @@ export function useSSE(enabled: boolean) {
       esRef.current?.close()
       esRef.current = null
     }
-  }, [enabled, queryClient])
+  }, [enabled, queryClient, addToast])
 }
