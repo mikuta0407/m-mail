@@ -17,9 +17,7 @@ type DB struct {
 // New opens a SQLite database, runs migrations, and returns a DB instance.
 // migrationsFS should be the embed.FS containing migration SQL files under "migrations/".
 func New(path string, migrationsFS fs.FS) (*DB, error) {
-	// WAL mode for better concurrent read performance; foreign keys on
-	dsn := fmt.Sprintf("%s?_journal=WAL&_foreign_keys=on", path)
-	sqlDB, err := sql.Open("sqlite", dsn)
+	sqlDB, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -31,7 +29,19 @@ func New(path string, migrationsFS fs.FS) (*DB, error) {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
+	// Apply PRAGMAs after connection — avoids DSN URI parsing issues with
+	// modernc.org/sqlite which requires a "file:" prefix for URI parameters.
+	if _, err := sqlDB.Exec(`
+		PRAGMA journal_mode=WAL;
+		PRAGMA foreign_keys=ON;
+		PRAGMA busy_timeout=5000;
+	`); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("apply pragmas: %w", err)
+	}
+
 	if err := runMigrations(sqlDB, migrationsFS); err != nil {
+		sqlDB.Close()
 		return nil, fmt.Errorf("migrations: %w", err)
 	}
 
