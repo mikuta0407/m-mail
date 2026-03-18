@@ -1,11 +1,13 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Flex, Box, Text, Badge, Spinner, IconButton, ContextMenu } from '@radix-ui/themes'
 import { useDraggable } from '@dnd-kit/core'
-import { listMessages, updateFlags, syncMailbox, rawURL } from '../../api/messages'
+import { listMessages, updateFlags, moveMessage, syncMailbox, rawURL, getMessage } from '../../api/messages'
+import { listMailboxes } from '../../api/mailboxes'
 import { useApp } from '../../store/AppContext'
-import type { MessageHeader } from '../../api/types'
+import type { MessageHeader, Mailbox } from '../../api/types'
 
 interface Props {
+  accountId: string
   mailboxId: string
   selectedUid: number | null
   onSelect: (uid: number) => void
@@ -24,14 +26,26 @@ function formatDate(dateStr: string): string {
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 }
 
+function isSentMailbox(mailboxes: Mailbox[], mailboxId: string): boolean {
+  const mb = mailboxes.find((m) => m.id === mailboxId)
+  if (!mb) return false
+  const nameLower = mb.name.split('/').pop()?.toLowerCase() ?? ''
+  if (nameLower === 'sent' || nameLower === 'sent items') return true
+  return mb.attributes?.some((a) => a.toLowerCase() === '\\sent') ?? false
+}
+
 function DraggableMessageRow({
   msg,
   mailboxId,
+  otherMailboxes,
+  isSent,
   selected,
   onClick,
 }: {
   msg: MessageHeader
   mailboxId: string
+  otherMailboxes: Mailbox[]
+  isSent: boolean
   selected: boolean
   onClick: () => void
 }) {
@@ -54,9 +68,37 @@ function DraggableMessageRow({
     },
   })
 
+  const moveMutation = useMutation({
+    mutationFn: (targetMailboxId: string) => moveMessage(mailboxId, msg.uid, targetMailboxId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+    },
+  })
+
   const isSeen = msg.seen
   const isFlagged = msg.flags?.includes('\\Flagged')
   const safeSubject = (msg.subject || 'message').replace(/[/\\:*?"<>|]/g, '_')
+
+  async function handleEditAsNew() {
+    try {
+      const detail = await getMessage(mailboxId, msg.uid)
+      openCompose({
+        accountId: '',
+        replyTo: {
+          messageId: '',
+          inReplyTo: '',
+          references: '',
+          subject: detail.subject || '',
+          to: detail.to?.map((a) => a.address) ?? [],
+          cc: detail.cc?.map((a) => a.address),
+          quoteText: detail.text_body || '',
+        },
+      })
+    } catch {
+      // silently ignore
+    }
+  }
 
   return (
     <ContextMenu.Root>
@@ -111,28 +153,46 @@ function DraggableMessageRow({
           Delete
         </ContextMenu.Item>
         <ContextMenu.Separator />
+
+        {/* Move to folder submenu */}
+        {otherMailboxes.length > 0 && (
+          <ContextMenu.Sub>
+            <ContextMenu.SubTrigger>Move to folder</ContextMenu.SubTrigger>
+            <ContextMenu.SubContent>
+              {otherMailboxes.map((mb) => (
+                <ContextMenu.Item key={mb.id} onClick={() => moveMutation.mutate(mb.id)}>
+                  {mb.name}
+                </ContextMenu.Item>
+              ))}
+            </ContextMenu.SubContent>
+          </ContextMenu.Sub>
+        )}
+
+        <ContextMenu.Separator />
         <ContextMenu.Item asChild>
           <a href={rawURL(mailboxId, msg.uid)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none', color: 'inherit' }}>
             Save as .eml
           </a>
         </ContextMenu.Item>
         <ContextMenu.Separator />
-        <ContextMenu.Item
-          onClick={() => {
-            openCompose({
-              accountId: '',
-              replyTo: undefined,
-            })
-          }}
-        >
-          New Message
-        </ContextMenu.Item>
+
+        {isSent ? (
+          <ContextMenu.Item onClick={handleEditAsNew}>
+            Edit as New Message
+          </ContextMenu.Item>
+        ) : (
+          <ContextMenu.Item
+            onClick={() => openCompose({ accountId: '' })}
+          >
+            New Message
+          </ContextMenu.Item>
+        )}
       </ContextMenu.Content>
     </ContextMenu.Root>
   )
 }
 
-export default function MessageList({ mailboxId, selectedUid, onSelect, page, onPageChange }: Props) {
+export default function MessageList({ accountId, mailboxId, selectedUid, onSelect, page, onPageChange }: Props) {
   const queryClient = useQueryClient()
 
   const { data, isLoading, isError } = useQuery({
@@ -140,6 +200,15 @@ export default function MessageList({ mailboxId, selectedUid, onSelect, page, on
     queryFn: () => listMessages(mailboxId, { page }),
     placeholderData: (prev) => prev,
   })
+
+  const { data: mailboxes = [] } = useQuery({
+    queryKey: ['mailboxes', accountId],
+    queryFn: () => listMailboxes(accountId),
+    enabled: !!accountId,
+  })
+
+  const otherMailboxes = mailboxes.filter((m) => m.id !== mailboxId)
+  const currentIsSent = isSentMailbox(mailboxes, mailboxId)
 
   const syncMutation = useMutation({
     mutationFn: () => syncMailbox(mailboxId),
@@ -224,6 +293,8 @@ export default function MessageList({ mailboxId, selectedUid, onSelect, page, on
               key={msg.uid}
               msg={msg}
               mailboxId={mailboxId}
+              otherMailboxes={otherMailboxes}
+              isSent={currentIsSent}
               selected={msg.uid === selectedUid}
               onClick={() => onSelect(msg.uid)}
             />

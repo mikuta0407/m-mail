@@ -59,6 +59,7 @@ export default function MailboxPage() {
       <Flex style={{ height: '100%', overflow: 'hidden' }}>
         <Box style={{ width: 300, minWidth: 300, borderRight: '1px solid var(--gray-4)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
           <MessageList
+            accountId={accountId}
             mailboxId={mailboxId}
             selectedUid={selectedUid}
             onSelect={handleSelect}
@@ -85,6 +86,7 @@ export default function MailboxPage() {
       <Box style={{ height: '100%', overflow: 'hidden' }}>
         {switchView === 'list' || selectedUid === null ? (
           <MessageList
+            accountId={accountId}
             mailboxId={mailboxId}
             selectedUid={selectedUid}
             onSelect={handleSelect}
@@ -119,6 +121,7 @@ export default function MailboxPage() {
     <Flex direction="column" style={{ height: '100%', overflow: 'hidden' }}>
       <Box style={{ height: '40%', minHeight: 120, borderBottom: '1px solid var(--gray-4)', overflow: 'hidden' }}>
         <MessageList
+          accountId={accountId}
           mailboxId={mailboxId}
           selectedUid={selectedUid}
           onSelect={handleSelect}
