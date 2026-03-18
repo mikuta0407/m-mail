@@ -4,9 +4,9 @@ ifneq (,$(wildcard .env))
   export
 endif
 
-.PHONY: dev-api dev-web build build-web migrate migrate-down test lint
+.PHONY: dev-api dev-web build build-web migrate migrate-down test lint docker-build docker-up docker-down
 
-# Run API server
+# Run API server (requires .env or environment variables set)
 dev-api:
 	go run ./cmd/api
 
@@ -22,7 +22,7 @@ build: build-web
 build-web:
 	cd apps/web && npm run build
 
-# Run DB migrations (up)
+# Run DB migrations (up) — only needed for manual use outside Docker
 migrate:
 	goose -dir db/migrations sqlite3 "$${DB_PATH:-./m-mail.db}" up
 
@@ -37,3 +37,15 @@ test:
 # Run linter (requires golangci-lint)
 lint:
 	golangci-lint run ./...
+
+# Build Docker image
+docker-build:
+	docker build -t m-mail:latest .
+
+# Start production stack via docker compose
+docker-up:
+	docker compose up -d
+
+# Stop production stack
+docker-down:
+	docker compose down
