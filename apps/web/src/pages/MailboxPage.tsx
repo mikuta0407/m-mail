@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { useParams } from 'react-router-dom'
 import { Flex, Box, Text, IconButton } from '@radix-ui/themes'
 import MessageList from '../components/mailbox/MessageList'
@@ -30,6 +30,33 @@ export default function MailboxPage() {
 
   // two-pane-switch: show list or detail
   const [switchView, setSwitchView] = useState<'list' | 'detail'>('list')
+
+  // two-pane-split: draggable divider position (percent of total height)
+  const [splitPercent, setSplitPercent] = useState(40)
+  const splitContainerRef = useRef<HTMLDivElement>(null)
+  const isDraggingSplit = useRef(false)
+
+  const onSplitMouseMove = useCallback((e: MouseEvent) => {
+    if (!isDraggingSplit.current || !splitContainerRef.current) return
+    const rect = splitContainerRef.current.getBoundingClientRect()
+    const pct = ((e.clientY - rect.top) / rect.height) * 100
+    setSplitPercent(Math.min(80, Math.max(15, pct)))
+  }, [])
+
+  const onSplitMouseUp = useCallback(() => {
+    isDraggingSplit.current = false
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+  }, [])
+
+  useEffect(() => {
+    window.addEventListener('mousemove', onSplitMouseMove)
+    window.addEventListener('mouseup', onSplitMouseUp)
+    return () => {
+      window.removeEventListener('mousemove', onSplitMouseMove)
+      window.removeEventListener('mouseup', onSplitMouseUp)
+    }
+  }, [onSplitMouseMove, onSplitMouseUp])
   useEffect(() => {
     // Reset to list view when changing folders
     setSwitchView('list')
@@ -116,10 +143,10 @@ export default function MailboxPage() {
     )
   }
 
-  // ── two-pane-split (top: list, bottom: detail) ────────────────────────────
+  // ── two-pane-split (top: list, bottom: detail, draggable divider) ─────────
   return (
-    <Flex direction="column" style={{ height: '100%', overflow: 'hidden' }}>
-      <Box style={{ height: '40%', minHeight: 120, borderBottom: '1px solid var(--gray-4)', overflow: 'hidden' }}>
+    <Flex ref={splitContainerRef} direction="column" style={{ height: '100%', overflow: 'hidden' }}>
+      <Box style={{ height: `${splitPercent}%`, minHeight: 80, overflow: 'hidden' }}>
         <MessageList
           accountId={accountId}
           mailboxId={mailboxId}
@@ -129,6 +156,24 @@ export default function MailboxPage() {
           onPageChange={handlePageChange}
         />
       </Box>
+      {/* Draggable divider */}
+      <Box
+        onMouseDown={(e) => {
+          e.preventDefault()
+          isDraggingSplit.current = true
+          document.body.style.cursor = 'row-resize'
+          document.body.style.userSelect = 'none'
+        }}
+        style={{
+          height: 5,
+          background: 'var(--gray-5)',
+          cursor: 'row-resize',
+          flexShrink: 0,
+          transition: 'background 0.1s',
+        }}
+        onMouseEnter={(e) => { (e.target as HTMLElement).style.background = 'var(--accent-6)' }}
+        onMouseLeave={(e) => { if (!isDraggingSplit.current) (e.target as HTMLElement).style.background = 'var(--gray-5)' }}
+      />
       <Box style={{ flex: 1, overflow: 'hidden' }}>
         {selectedUid !== null ? (
           <MessageView key={`${mailboxId}-${selectedUid}`} mailboxId={mailboxId} uid={selectedUid} accountId={accountId} />
