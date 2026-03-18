@@ -16,7 +16,7 @@ const SPECIAL_ORDER: Record<string, number> = {
 }
 
 function mailboxOrder(m: Mailbox): number {
-  for (const attr of m.attributes) {
+  for (const attr of m.attributes ?? []) {
     const key = attr.charAt(0).toUpperCase() + attr.slice(1)
     const order = SPECIAL_ORDER['\\' + key] ?? SPECIAL_ORDER[attr]
     if (order !== undefined) return order

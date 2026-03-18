@@ -186,7 +186,7 @@ func scanMailbox(row *sql.Row) (Mailbox, error) {
 	if lastSyncAt.Valid {
 		m.LastSyncAt = &lastSyncAt.Time
 	}
-	if err := json.Unmarshal([]byte(attrsJSON), &m.Attributes); err != nil {
+	if err := json.Unmarshal([]byte(attrsJSON), &m.Attributes); err != nil || m.Attributes == nil {
 		m.Attributes = []string{}
 	}
 	return m, nil
@@ -206,7 +206,7 @@ func scanMailboxRow(rows *sql.Rows) (Mailbox, error) {
 	if lastSyncAt.Valid {
 		m.LastSyncAt = &lastSyncAt.Time
 	}
-	if err := json.Unmarshal([]byte(attrsJSON), &m.Attributes); err != nil {
+	if err := json.Unmarshal([]byte(attrsJSON), &m.Attributes); err != nil || m.Attributes == nil {
 		m.Attributes = []string{}
 	}
 	return m, nil
