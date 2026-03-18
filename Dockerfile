@@ -26,8 +26,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /bin/m-mail 
 # ── Stage 3: minimal runtime image ───────────────────────────────────────────
 # Use alpine for wget-based healthchecks; add non-root user for security
 FROM alpine:3.20
-RUN addgroup -S mmail && adduser -S -G mmail mmail
+RUN addgroup -S mmail && adduser -S -G mmail mmail \
+    && mkdir -p /data && chown mmail:mmail /data
 COPY --from=builder /bin/m-mail /m-mail
 USER mmail
+WORKDIR /data
 EXPOSE 8080
 ENTRYPOINT ["/m-mail"]

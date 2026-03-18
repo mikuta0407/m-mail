@@ -6,6 +6,7 @@ import { getMe } from './api/auth'
 import { AppProvider, useApp } from './store/AppContext'
 import AppShell from './components/layout/AppShell'
 import LoginPage from './pages/LoginPage'
+import RegisterPage from './pages/RegisterPage'
 import MailboxPage from './pages/MailboxPage'
 import SettingsPage from './pages/SettingsPage'
 import AccountsPage from './pages/AccountsPage'
@@ -55,6 +56,7 @@ export default function App() {
     <AppProvider>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/register" element={<RegisterPage />} />
         <Route
           path="/"
           element={

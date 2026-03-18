@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, Link } from 'react-router-dom'
 import { Box, Card, Flex, Heading, Text, TextField, Button } from '@radix-ui/themes'
 import { login } from '../api/auth'
 import { useApp } from '../store/AppContext'
@@ -67,6 +67,10 @@ export default function LoginPage() {
               </Button>
             </Flex>
           </form>
+          <Text size="2" align="center" color="gray">
+            Don't have an account?{' '}
+            <Link to="/register" style={{ color: 'var(--accent-9)' }}>Create account</Link>
+          </Text>
         </Flex>
       </Card>
     </Flex>

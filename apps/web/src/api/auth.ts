@@ -16,3 +16,10 @@ export async function logout(): Promise<void> {
 export function getMe(): Promise<User> {
   return apiFetch('/api/me')
 }
+
+export function register(email: string, password: string): Promise<{ user: User }> {
+  return apiFetch('/api/register', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  })
+}
