@@ -211,6 +211,60 @@ func StoreFlags(ctx context.Context, client *Client, mailboxName string, uid uin
 	})
 }
 
+// MoveMessage moves a message from srcMailbox to dstMailbox using IMAP MOVE
+// (RFC 6851). Falls back to COPY + store \Deleted + EXPUNGE if unsupported.
+func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox string, uid uint32) error {
+	return client.Do(ctx, func(c *imapclient.Client) error {
+		if _, err := c.Select(srcMailbox, nil).Wait(); err != nil {
+			return fmt.Errorf("select src: %w", err)
+		}
+
+		var uidSet imap.UIDSet
+		uidSet.AddNum(imap.UID(uid))
+
+		// Try UID MOVE first
+		if _, err := c.Move(uidSet, dstMailbox).Wait(); err == nil {
+			return nil
+		}
+
+		// Fallback: COPY + \Deleted + EXPUNGE
+		if _, err := c.Copy(uidSet, dstMailbox).Wait(); err != nil {
+			return fmt.Errorf("copy: %w", err)
+		}
+		if err := c.Store(uidSet, &imap.StoreFlags{
+			Op:     imap.StoreFlagsAdd,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagDeleted},
+		}, nil).Close(); err != nil {
+			return fmt.Errorf("mark deleted: %w", err)
+		}
+		if err := c.Expunge().Close(); err != nil {
+			return fmt.Errorf("expunge: %w", err)
+		}
+		return nil
+	})
+}
+
+// MarkAllRead marks all messages in a mailbox as \Seen.
+func MarkAllRead(ctx context.Context, client *Client, mailboxName string) error {
+	return client.Do(ctx, func(c *imapclient.Client) error {
+		status, err := c.Select(mailboxName, nil).Wait()
+		if err != nil {
+			return fmt.Errorf("select: %w", err)
+		}
+		if status.NumMessages == 0 {
+			return nil
+		}
+		var seqSet imap.SeqSet
+		seqSet.AddRange(1, status.NumMessages)
+		return c.Store(seqSet, &imap.StoreFlags{
+			Op:     imap.StoreFlagsAdd,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagSeen},
+		}, nil).Close()
+	})
+}
+
 func convertIMAPAddresses(addrs []imap.Address) []Address {
 	out := make([]Address, 0, len(addrs))
 	for _, a := range addrs {

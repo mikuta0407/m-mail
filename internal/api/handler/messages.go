@@ -238,6 +238,81 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
+// POST /api/mailboxes/:mailboxID/messages/:uid/move
+func (h *MessageHandler) Move(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	mailboxID := chi.URLParam(r, "mailboxID")
+	uidStr := chi.URLParam(r, "uid")
+
+	uid, err := strconv.ParseUint(uidStr, 10, 32)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+		return
+	}
+
+	var req struct {
+		TargetMailboxID string `json:"target_mailbox_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TargetMailboxID == "" {
+		writeError(w, http.StatusBadRequest, "target_mailbox_id required", "BAD_REQUEST")
+		return
+	}
+
+	srcMailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
+	if !ok {
+		return
+	}
+
+	dstMailbox, err := h.db.GetMailboxByID(r.Context(), req.TargetMailboxID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "target mailbox not found", "NOT_FOUND")
+		return
+	}
+
+	if err := imappkg.MoveMessage(r.Context(), client, srcMailbox.Name, dstMailbox.Name, uint32(uid)); err != nil {
+		writeError(w, http.StatusInternalServerError, "move failed: "+err.Error(), "MOVE_ERROR")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// POST /api/mailboxes/:mailboxID/sync
+func (h *MessageHandler) Sync(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	mailboxID := chi.URLParam(r, "mailboxID")
+
+	mailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
+	if !ok {
+		return
+	}
+
+	// Re-fetch latest headers to update unread counts
+	if _, _, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, 1, 1); err != nil {
+		writeError(w, http.StatusInternalServerError, "sync failed: "+err.Error(), "SYNC_ERROR")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// POST /api/mailboxes/:mailboxID/mark-all-read
+func (h *MessageHandler) MarkAllRead(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	mailboxID := chi.URLParam(r, "mailboxID")
+
+	mailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
+	if !ok {
+		return
+	}
+
+	if err := imappkg.MarkAllRead(r.Context(), client, mailbox.Name); err != nil {
+		writeError(w, http.StatusInternalServerError, "mark all read failed: "+err.Error(), "MARK_ALL_READ_ERROR")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // GET /api/mailboxes/:mailboxID/messages/:uid/raw
 // Returns the raw RFC822 message. Used for eml download and source view.
 func (h *MessageHandler) RawGet(w http.ResponseWriter, r *http.Request) {

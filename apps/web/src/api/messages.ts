@@ -47,6 +47,21 @@ export function inlineURL(mailboxID: string, uid: number, cid: string): string {
   return `/api/mailboxes/${mailboxID}/messages/${uid}/inline/${encodeURIComponent(cid)}`
 }
 
+export function moveMessage(mailboxID: string, uid: number, targetMailboxID: string): Promise<void> {
+  return apiFetch(`/api/mailboxes/${mailboxID}/messages/${uid}/move`, {
+    method: 'POST',
+    body: JSON.stringify({ target_mailbox_id: targetMailboxID }),
+  })
+}
+
+export function syncMailbox(mailboxID: string): Promise<{ status: string }> {
+  return apiFetch(`/api/mailboxes/${mailboxID}/sync`, { method: 'POST' })
+}
+
+export function markAllRead(mailboxID: string): Promise<void> {
+  return apiFetch(`/api/mailboxes/${mailboxID}/mark-all-read`, { method: 'POST' })
+}
+
 export function rawURL(mailboxID: string, uid: number): string {
   return `/api/mailboxes/${mailboxID}/messages/${uid}/raw`
 }

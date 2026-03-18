@@ -1,6 +1,17 @@
-import { useQuery } from '@tanstack/react-query'
-import { Flex, Box, Text, Badge, Spinner } from '@radix-ui/themes'
-import { listMessages } from '../../api/messages'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { Flex, Box, Text, Badge, Spinner, IconButton, ContextMenu } from '@radix-ui/themes'
+import {
+  DndContext,
+  closestCenter,
+  PointerSensor,
+  useSensor,
+  useSensors,
+} from '@dnd-kit/core'
+import type { DragEndEvent } from '@dnd-kit/core'
+import { useDraggable } from '@dnd-kit/core'
+import { listMessages, updateFlags, moveMessage, syncMailbox, rawURL } from '../../api/messages'
+import { listAccounts } from '../../api/accounts'
+import { useApp } from '../../store/AppContext'
 import type { MessageHeader } from '../../api/types'
 
 interface Props {
@@ -18,66 +29,160 @@ function formatDate(dateStr: string): string {
     d.getFullYear() === now.getFullYear() &&
     d.getMonth() === now.getMonth() &&
     d.getDate() === now.getDate()
-  if (isToday) {
-    return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-  }
+  if (isToday) return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 }
 
-function MessageRow({
+function DraggableMessageRow({
   msg,
+  mailboxId,
   selected,
   onClick,
 }: {
   msg: MessageHeader
+  mailboxId: string
   selected: boolean
   onClick: () => void
 }) {
-  const fromName =
-    msg.from?.[0]?.name || msg.from?.[0]?.address || '(no sender)'
+  const queryClient = useQueryClient()
+  const { openCompose } = useApp()
+
+  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
+    id: `msg-${msg.uid}`,
+    data: { uid: msg.uid, mailboxId },
+  })
+
+  const fromName = msg.from?.[0]?.name || msg.from?.[0]?.address || '(no sender)'
+
+  const flagMutation = useMutation({
+    mutationFn: ({ add, remove }: { add?: string[]; remove?: string[] }) =>
+      updateFlags(mailboxId, msg.uid, { add, remove }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+      queryClient.invalidateQueries({ queryKey: ['message', mailboxId, msg.uid] })
+    },
+  })
+
+  const isSeen = msg.seen
+  const isFlagged = msg.flags?.includes('\\Flagged')
+  const safeSubject = (msg.subject || 'message').replace(/[/\\:*?"<>|]/g, '_')
 
   return (
-    <Flex
-      direction="column"
-      gap="1"
-      px="3"
-      py="2"
-      onClick={onClick}
-      style={{
-        cursor: 'pointer',
-        borderBottom: '1px solid var(--gray-4)',
-        background: selected ? 'var(--accent-2)' : msg.seen ? 'transparent' : 'var(--blue-1)',
-        borderLeft: selected ? '3px solid var(--accent-9)' : '3px solid transparent',
-      }}
-    >
-      <Flex justify="between" align="center">
-        <Text
-          size="2"
-          weight={msg.seen ? 'regular' : 'bold'}
-          style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 180 }}
+    <ContextMenu.Root>
+      <ContextMenu.Trigger>
+        <Flex
+          ref={setNodeRef}
+          {...attributes}
+          {...listeners}
+          direction="column"
+          gap="1"
+          px="3"
+          py="2"
+          onClick={onClick}
+          style={{
+            cursor: 'pointer',
+            borderBottom: '1px solid var(--gray-4)',
+            background: selected ? 'var(--accent-2)' : isSeen ? 'transparent' : 'var(--blue-1)',
+            borderLeft: selected ? '3px solid var(--accent-9)' : '3px solid transparent',
+            opacity: isDragging ? 0.4 : 1,
+          }}
         >
-          {fromName}
-        </Text>
-        <Text size="1" color="gray">{formatDate(msg.date)}</Text>
-      </Flex>
-      <Text
-        size="2"
-        weight={msg.seen ? 'regular' : 'medium'}
-        color={msg.seen ? 'gray' : undefined}
-        style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-      >
-        {msg.subject || '(no subject)'}
-      </Text>
-    </Flex>
+          <Flex justify="between" align="center">
+            <Text
+              size="2"
+              weight={isSeen ? 'regular' : 'bold'}
+              style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 180 }}
+            >
+              {fromName}
+            </Text>
+            <Text size="1" color="gray">{formatDate(msg.date)}</Text>
+          </Flex>
+          <Text
+            size="2"
+            weight={isSeen ? 'regular' : 'medium'}
+            color={isSeen ? 'gray' : undefined}
+            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+          >
+            {msg.subject || '(no subject)'}
+          </Text>
+        </Flex>
+      </ContextMenu.Trigger>
+
+      <ContextMenu.Content>
+        <ContextMenu.Item onClick={() => flagMutation.mutate(isSeen ? { add: ['\\Seen'] } : { remove: ['\\Seen'] })}>
+          {isSeen ? 'Mark as Unread' : 'Mark as Read'}
+        </ContextMenu.Item>
+        <ContextMenu.Item onClick={() => flagMutation.mutate(isFlagged ? { remove: ['\\Flagged'] } : { add: ['\\Flagged'] })}>
+          {isFlagged ? 'Unflag' : 'Flag'}
+        </ContextMenu.Item>
+        <ContextMenu.Separator />
+        <ContextMenu.Item onClick={() => flagMutation.mutate({ add: ['\\Deleted'] })}>
+          Delete
+        </ContextMenu.Item>
+        <ContextMenu.Separator />
+        <ContextMenu.Item asChild>
+          <a href={rawURL(mailboxId, msg.uid)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none', color: 'inherit' }}>
+            Save as .eml
+          </a>
+        </ContextMenu.Item>
+        <ContextMenu.Separator />
+        <ContextMenu.Item
+          onClick={() => {
+            openCompose({
+              accountId: '',
+              replyTo: undefined,
+            })
+          }}
+        >
+          New Message
+        </ContextMenu.Item>
+      </ContextMenu.Content>
+    </ContextMenu.Root>
   )
 }
 
 export default function MessageList({ mailboxId, selectedUid, onSelect, page, onPageChange }: Props) {
+  const queryClient = useQueryClient()
+
   const { data, isLoading, isError } = useQuery({
     queryKey: ['messages', mailboxId, page],
     queryFn: () => listMessages(mailboxId, { page }),
     placeholderData: (prev) => prev,
   })
+
+  // Load all accounts for D&D move targets
+  useQuery({ queryKey: ['accounts'], queryFn: listAccounts })
+
+  const syncMutation = useMutation({
+    mutationFn: () => syncMailbox(mailboxId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+    },
+  })
+
+  const moveMutation = useMutation({
+    mutationFn: ({ uid, targetMailboxId }: { uid: number; targetMailboxId: string }) =>
+      moveMessage(mailboxId, uid, targetMailboxId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+    },
+  })
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 8 } })
+  )
+
+  function handleDragEnd(event: DragEndEvent) {
+    const { active, over } = event
+    if (!over) return
+    const uid = active.data.current?.uid as number | undefined
+    const targetMailboxId = String(over.id)
+    if (uid && targetMailboxId && targetMailboxId !== mailboxId) {
+      moveMutation.mutate({ uid, targetMailboxId })
+    }
+  }
 
   if (isLoading) {
     return (
@@ -101,52 +206,67 @@ export default function MessageList({ mailboxId, selectedUid, onSelect, page, on
   const totalPages = Math.ceil(total / pageSize)
 
   return (
-    <Flex direction="column" style={{ height: '100%', overflow: 'hidden' }}>
-      <Flex
-        align="center"
-        justify="between"
-        px="3"
-        py="2"
-        style={{ borderBottom: '1px solid var(--gray-4)', flexShrink: 0 }}
-      >
-        <Text size="1" color="gray">{total} messages</Text>
-        {totalPages > 1 && (
+    <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+      <Flex direction="column" style={{ height: '100%', overflow: 'hidden' }}>
+        {/* Header with page info and refresh */}
+        <Flex
+          align="center"
+          justify="between"
+          px="3"
+          py="2"
+          style={{ borderBottom: '1px solid var(--gray-4)', flexShrink: 0 }}
+        >
+          <Text size="1" color="gray">{total} messages</Text>
           <Flex gap="2" align="center">
-            <Text size="1" color="gray">Page {page} of {totalPages}</Text>
-            <Badge
-              style={{ cursor: page > 1 ? 'pointer' : 'default' }}
-              color={page > 1 ? 'blue' : 'gray'}
-              onClick={() => page > 1 && onPageChange(page - 1)}
+            {totalPages > 1 && (
+              <>
+                <Text size="1" color="gray">Page {page} of {totalPages}</Text>
+                <Badge
+                  style={{ cursor: page > 1 ? 'pointer' : 'default' }}
+                  color={page > 1 ? 'blue' : 'gray'}
+                  onClick={() => page > 1 && onPageChange(page - 1)}
+                >
+                  ‹
+                </Badge>
+                <Badge
+                  style={{ cursor: page < totalPages ? 'pointer' : 'default' }}
+                  color={page < totalPages ? 'blue' : 'gray'}
+                  onClick={() => page < totalPages && onPageChange(page + 1)}
+                >
+                  ›
+                </Badge>
+              </>
+            )}
+            <IconButton
+              variant="ghost"
+              size="1"
+              onClick={() => syncMutation.mutate()}
+              title="Refresh"
+              loading={syncMutation.isPending}
             >
-              ‹
-            </Badge>
-            <Badge
-              style={{ cursor: page < totalPages ? 'pointer' : 'default' }}
-              color={page < totalPages ? 'blue' : 'gray'}
-              onClick={() => page < totalPages && onPageChange(page + 1)}
-            >
-              ›
-            </Badge>
+              🔄
+            </IconButton>
           </Flex>
-        )}
-      </Flex>
+        </Flex>
 
-      <Box style={{ flex: 1, overflowY: 'auto' }}>
-        {messages.length === 0 ? (
-          <Flex align="center" justify="center" style={{ height: '100%' }}>
-            <Text color="gray">No messages</Text>
-          </Flex>
-        ) : (
-          messages.map((msg) => (
-            <MessageRow
-              key={msg.uid}
-              msg={msg}
-              selected={msg.uid === selectedUid}
-              onClick={() => onSelect(msg.uid)}
-            />
-          ))
-        )}
-      </Box>
-    </Flex>
+        <Box style={{ flex: 1, overflowY: 'auto' }}>
+          {messages.length === 0 ? (
+            <Flex align="center" justify="center" style={{ height: '100%' }}>
+              <Text color="gray">No messages</Text>
+            </Flex>
+          ) : (
+            messages.map((msg) => (
+              <DraggableMessageRow
+                key={msg.uid}
+                msg={msg}
+                mailboxId={mailboxId}
+                selected={msg.uid === selectedUid}
+                onClick={() => onSelect(msg.uid)}
+              />
+            ))
+          )}
+        </Box>
+      </Flex>
+    </DndContext>
   )
 }
