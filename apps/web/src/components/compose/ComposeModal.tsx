@@ -11,11 +11,13 @@ import {
   Heading,
   Select,
 } from '@radix-ui/themes'
-import { sendMessage } from '../../api/send'
+import { sendMessage, createDraft, updateDraft, deleteDraft } from '../../api/send'
 import { listAccounts } from '../../api/accounts'
 import { listSignatures } from '../../api/signatures'
 import { useApp } from '../../store/AppContext'
 import type { SendRequest } from '../../api/types'
+
+const DRAFT_INTERVAL_MS = 30_000
 
 export default function ComposeModal() {
   const { compose, closeCompose } = useApp()
@@ -27,6 +29,21 @@ export default function ComposeModal() {
   const [subject, setSubject] = useState(compose.replyTo?.subject ?? '')
   const [bodyText, setBodyText] = useState(compose.replyTo?.quoteText ?? '')
   const [error, setError] = useState<string | null>(null)
+  const [draftStatus, setDraftStatus] = useState<string | null>(null)
+
+  // Draft ref: tracks the most recent auto-saved draft (mailboxId + uid).
+  // Initialized from compose state when editing an existing draft.
+  const draftRef = useRef<{ mailboxId: string; uid: number } | null>(
+    compose.draftMailboxId && compose.draftUid != null
+      ? { mailboxId: compose.draftMailboxId, uid: compose.draftUid }
+      : null
+  )
+
+  // Keep a ref to current form values to use inside interval (avoids stale closure)
+  const formRef = useRef({ accountId, to, cc, subject, bodyText })
+  useEffect(() => {
+    formRef.current = { accountId, to, cc, subject, bodyText }
+  })
 
   const { data: accounts } = useQuery({
     queryKey: ['accounts'],
@@ -48,6 +65,36 @@ export default function ComposeModal() {
     }
     sigAppended.current = true
   }, [signatures]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Auto-save draft every 30 seconds
+  useEffect(() => {
+    async function saveDraft() {
+      const { accountId, to, cc, subject, bodyText } = formRef.current
+      const req = {
+        account_id: accountId,
+        to: to.split(',').map((s) => s.trim()).filter(Boolean),
+        cc: cc.split(',').map((s) => s.trim()).filter(Boolean),
+        subject,
+        body_text: bodyText,
+      }
+      try {
+        let res
+        if (draftRef.current) {
+          res = await updateDraft(draftRef.current.mailboxId, draftRef.current.uid, req)
+        } else {
+          res = await createDraft(req)
+        }
+        draftRef.current = { mailboxId: res.mailbox_id, uid: res.uid }
+        setDraftStatus('Draft saved')
+        setTimeout(() => setDraftStatus(null), 2000)
+      } catch {
+        // silently ignore draft save failures
+      }
+    }
+
+    const interval = setInterval(saveDraft, DRAFT_INTERVAL_MS)
+    return () => clearInterval(interval)
+  }, []) // stable — reads from formRef and draftRef
 
   const sendMutation = useMutation({
     mutationFn: (req: SendRequest) => sendMessage(req),
@@ -79,9 +126,19 @@ export default function ComposeModal() {
       body_text: bodyText,
       in_reply_to: compose.replyTo?.inReplyTo,
       references: compose.replyTo?.references,
-      draft_mailbox_id: compose.draftMailboxId,
-      draft_uid: compose.draftUid,
+      // Include the auto-saved (or pre-existing) draft so the server can delete it
+      draft_mailbox_id: draftRef.current?.mailboxId ?? compose.draftMailboxId,
+      draft_uid: draftRef.current?.uid ?? compose.draftUid,
     })
+  }
+
+  function handleDiscard() {
+    // Delete the auto-saved draft if one was created
+    if (draftRef.current) {
+      deleteDraft(draftRef.current.mailboxId, draftRef.current.uid).catch(() => {})
+      draftRef.current = null
+    }
+    closeCompose()
   }
 
   return (
@@ -202,6 +259,7 @@ export default function ComposeModal() {
         />
 
         {error && <Text size="1" color="red">{error}</Text>}
+        {draftStatus && !error && <Text size="1" color="gray">{draftStatus}</Text>}
 
         <Flex justify="between" align="center" pt="2" style={{ borderTop: '1px solid var(--gray-4)' }}>
           <Button
@@ -211,7 +269,7 @@ export default function ComposeModal() {
           >
             Send
           </Button>
-          <IconButton variant="ghost" color="red" size="2" onClick={closeCompose}>
+          <IconButton variant="ghost" color="red" size="2" onClick={handleDiscard} title="Discard draft">
             🗑
           </IconButton>
         </Flex>
