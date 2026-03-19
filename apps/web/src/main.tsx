@@ -1,12 +1,14 @@
 import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { Theme } from '@radix-ui/themes'
+import type { ThemeProps } from '@radix-ui/themes'
 import '@radix-ui/themes/styles.css'
 import './index.css'
 import App from './App'
 import { AppProvider, useApp } from './store/AppContext'
+import { getAppConfig } from './api/config'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -23,6 +25,12 @@ function ThemedApp() {
     () => window.matchMedia('(prefers-color-scheme: dark)').matches
   )
 
+  const { data: appConfig } = useQuery({
+    queryKey: ['app-config'],
+    queryFn: getAppConfig,
+    staleTime: Infinity,
+  })
+
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     const handler = (e: MediaQueryListEvent) => setSystemDark(e.matches)
@@ -33,8 +41,10 @@ function ThemedApp() {
   const appearance =
     colorScheme === 'system' ? (systemDark ? 'dark' : 'light') : colorScheme
 
+  const accentColor = (appConfig?.accent_color ?? 'blue') as ThemeProps['accentColor']
+
   return (
-    <Theme accentColor="blue" grayColor="slate" radius="medium" appearance={appearance}>
+    <Theme accentColor={accentColor} grayColor="slate" radius="medium" appearance={appearance}>
       <BrowserRouter>
         <App />
       </BrowserRouter>

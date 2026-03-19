@@ -13,15 +13,19 @@ type Config struct {
 	SessionEncKey  []byte // 32 bytes (optional)
 	ListenAddr     string
 	LogLevel       string
-	Secure         bool // true in production (HTTPS); sets Secure flag on cookies
+	Secure         bool   // true in production (HTTPS); sets Secure flag on cookies
+	AppName        string // display name shown in the UI (default: m-mail)
+	AccentColor    string // Radix UI accent color token (default: blue)
 }
 
 func Load() (*Config, error) {
 	cfg := &Config{
-		DBPath:     getEnv("DB_PATH", "./m-mail.db"),
-		ListenAddr: getEnv("LISTEN_ADDR", ":8080"),
-		LogLevel:   getEnv("LOG_LEVEL", "info"),
-		Secure:     os.Getenv("SECURE") == "true",
+		DBPath:      getEnv("DB_PATH", "./m-mail.db"),
+		ListenAddr:  getEnv("LISTEN_ADDR", ":8080"),
+		LogLevel:    getEnv("LOG_LEVEL", "info"),
+		Secure:      os.Getenv("SECURE") == "true",
+		AppName:     getEnv("APP_NAME", "m-mail"),
+		AccentColor: getEnv("ACCENT_COLOR", "blue"),
 	}
 
 	secretHex := mustEnv("APP_SECRET_KEY")

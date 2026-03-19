@@ -70,14 +70,16 @@ func main() {
 	}
 
 	router := api.NewRouter(api.RouterDeps{
-		DB:         database,
-		Sessions:   sessions,
-		Crypto:     crypto,
-		Broker:     broker,
-		Manager:    manager,
-		CSRFKey:    cfg.SessionAuthKey[:32],
-		Secure:     cfg.Secure,
-		FrontendFS: distFS,
+		DB:          database,
+		Sessions:    sessions,
+		Crypto:      crypto,
+		Broker:      broker,
+		Manager:     manager,
+		CSRFKey:     cfg.SessionAuthKey[:32],
+		Secure:      cfg.Secure,
+		FrontendFS:  distFS,
+		AppName:     cfg.AppName,
+		AccentColor: cfg.AccentColor,
 	})
 
 	server := &http.Server{

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"time"
@@ -19,14 +20,16 @@ import (
 )
 
 type RouterDeps struct {
-	DB         *db.DB
-	Sessions   *auth.SessionStore
-	Crypto     *auth.Crypto
-	Broker     *notify.Broker
-	Manager    *imappkg.AccountManager
-	CSRFKey    []byte
-	Secure     bool
-	FrontendFS fs.FS
+	DB          *db.DB
+	Sessions    *auth.SessionStore
+	Crypto      *auth.Crypto
+	Broker      *notify.Broker
+	Manager     *imappkg.AccountManager
+	CSRFKey     []byte
+	Secure      bool
+	FrontendFS  fs.FS
+	AppName     string
+	AccentColor string
 }
 
 func NewRouter(deps RouterDeps) http.Handler {
@@ -68,6 +71,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	r.Route("/api", func(r chi.Router) {
 		// Public
 		r.Get("/csrf-token", handler.CSRFToken)
+		r.Get("/config", appConfigHandler(deps.AppName, deps.AccentColor))
 		r.With(loginLimiter.Limit).Post("/login", authH.Login)
 		r.With(loginLimiter.Limit).Post("/register", authH.Register) // TODO: remove before production
 
@@ -129,6 +133,13 @@ func NewRouter(deps RouterDeps) http.Handler {
 	r.Handle("/*", spaHandler(http.FS(deps.FrontendFS)))
 
 	return r
+}
+
+func appConfigHandler(appName, accentColor string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"app_name":%q,"accent_color":%q}`, appName, accentColor)
+	}
 }
 
 func healthz(database *db.DB) http.HandlerFunc {

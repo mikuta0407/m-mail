@@ -2,10 +2,17 @@ import { Flex, Text, Button, DropdownMenu, Avatar } from '@radix-ui/themes'
 import { useNavigate } from 'react-router-dom'
 import { logout } from '../../api/auth'
 import { useApp } from '../../store/AppContext'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { getAppConfig } from '../../api/config'
 
 export default function TopBar() {
   const { user, setUser } = useApp()
+  const { data: appConfig } = useQuery({
+    queryKey: ['app-config'],
+    queryFn: getAppConfig,
+    staleTime: Infinity,
+  })
+  const appName = appConfig?.app_name ?? 'm-mail'
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
@@ -30,7 +37,7 @@ export default function TopBar() {
         flexShrink: 0,
       }}
     >
-      <Text size="4" weight="bold" style={{ color: 'white' }}>m-mail</Text>
+      <Text size="4" weight="bold" style={{ color: 'white' }}>{appName}</Text>
 
       <Flex align="center" gap="2">
         <DropdownMenu.Root>
