@@ -1,3 +1,4 @@
+import { useState, useCallback } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Flex, Box, Text, Badge, Spinner, IconButton, ContextMenu } from '@radix-ui/themes'
 import { useDraggable } from '@dnd-kit/core'
@@ -5,6 +6,10 @@ import { listMessages, updateFlags, moveMessage, syncMailbox, rawURL, getMessage
 import { listMailboxes } from '../../api/mailboxes'
 import { useApp } from '../../store/AppContext'
 import type { MessageHeader, Mailbox } from '../../api/types'
+
+type SortField = 'date' | 'subject' | 'from'
+type SortDir = 'asc' | 'desc'
+type ListViewMode = 'card' | 'compact'
 
 interface Props {
   accountId: string
@@ -34,12 +39,35 @@ function isSentMailbox(mailboxes: Mailbox[], mailboxId: string): boolean {
   return mb.attributes?.some((a) => a.toLowerCase() === '\\sent') ?? false
 }
 
+function sortMessages(msgs: MessageHeader[], field: SortField, dir: SortDir): MessageHeader[] {
+  const sorted = [...msgs].sort((a, b) => {
+    let cmp = 0
+    if (field === 'date') {
+      cmp = new Date(a.date).getTime() - new Date(b.date).getTime()
+    } else if (field === 'subject') {
+      cmp = (a.subject || '').localeCompare(b.subject || '')
+    } else if (field === 'from') {
+      const aFrom = a.from?.[0]?.name || a.from?.[0]?.address || ''
+      const bFrom = b.from?.[0]?.name || b.from?.[0]?.address || ''
+      cmp = aFrom.localeCompare(bFrom)
+    }
+    return dir === 'asc' ? cmp : -cmp
+  })
+  return sorted
+}
+
+function loadPref<T>(key: string, defaultVal: T, valid: T[]): T {
+  const saved = localStorage.getItem(key) as T
+  return valid.includes(saved) ? saved : defaultVal
+}
+
 function DraggableMessageRow({
   msg,
   mailboxId,
   otherMailboxes,
   isSent,
   selected,
+  viewMode,
   onClick,
 }: {
   msg: MessageHeader
@@ -47,6 +75,7 @@ function DraggableMessageRow({
   otherMailboxes: Mailbox[]
   isSent: boolean
   selected: boolean
+  viewMode: ListViewMode
   onClick: () => void
 }) {
   const queryClient = useQueryClient()
@@ -100,45 +129,90 @@ function DraggableMessageRow({
     }
   }
 
+  const rowBg = selected ? 'var(--accent-2)' : isSeen ? 'transparent' : 'var(--blue-1)'
+  const rowBorderLeft = selected ? '3px solid var(--accent-9)' : '3px solid transparent'
+
   return (
     <ContextMenu.Root>
       <ContextMenu.Trigger>
-        <Flex
-          ref={setNodeRef}
-          {...attributes}
-          {...listeners}
-          direction="column"
-          gap="1"
-          px="3"
-          py="2"
-          onClick={onClick}
-          style={{
-            cursor: 'pointer',
-            borderBottom: '1px solid var(--gray-4)',
-            background: selected ? 'var(--accent-2)' : isSeen ? 'transparent' : 'var(--blue-1)',
-            borderLeft: selected ? '3px solid var(--accent-9)' : '3px solid transparent',
-            opacity: isDragging ? 0.4 : 1,
-          }}
-        >
-          <Flex justify="between" align="center">
+        {viewMode === 'compact' ? (
+          /* ── compact: 1-line layout ── */
+          <Flex
+            ref={setNodeRef}
+            {...attributes}
+            {...listeners}
+            align="center"
+            gap="2"
+            px="2"
+            style={{
+              cursor: 'pointer',
+              borderBottom: '1px solid var(--gray-4)',
+              background: rowBg,
+              borderLeft: rowBorderLeft,
+              opacity: isDragging ? 0.4 : 1,
+              height: 30,
+              minHeight: 30,
+            }}
+            onClick={onClick}
+          >
+            <Text size="1" style={{ color: isFlagged ? 'var(--amber-9)' : 'var(--gray-6)', flexShrink: 0 }}>★</Text>
             <Text
-              size="2"
+              size="1"
               weight={isSeen ? 'regular' : 'bold'}
-              style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 180 }}
+              style={{ width: 140, minWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 0 }}
             >
               {fromName}
             </Text>
-            <Text size="1" color="gray">{formatDate(msg.date)}</Text>
+            <Text
+              size="1"
+              weight={isSeen ? 'regular' : 'medium'}
+              style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: isSeen ? 'var(--gray-11)' : undefined }}
+            >
+              {msg.subject || '(no subject)'}
+            </Text>
+            <Text size="1" color="gray" style={{ flexShrink: 0, minWidth: 50, textAlign: 'right' }}>
+              {formatDate(msg.date)}
+            </Text>
           </Flex>
-          <Text
-            size="2"
-            weight={isSeen ? 'regular' : 'medium'}
-            color={isSeen ? 'gray' : undefined}
-            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+        ) : (
+          /* ── card: 2-line layout (default) ── */
+          <Flex
+            ref={setNodeRef}
+            {...attributes}
+            {...listeners}
+            direction="column"
+            gap="1"
+            px="3"
+            py="2"
+            onClick={onClick}
+            style={{
+              cursor: 'pointer',
+              borderBottom: '1px solid var(--gray-4)',
+              background: rowBg,
+              borderLeft: rowBorderLeft,
+              opacity: isDragging ? 0.4 : 1,
+            }}
           >
-            {msg.subject || '(no subject)'}
-          </Text>
-        </Flex>
+            <Flex justify="between" align="center">
+              <Text
+                size="2"
+                weight={isSeen ? 'regular' : 'bold'}
+                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 180 }}
+              >
+                {fromName}
+              </Text>
+              <Text size="1" color="gray">{formatDate(msg.date)}</Text>
+            </Flex>
+            <Text
+              size="2"
+              weight={isSeen ? 'regular' : 'medium'}
+              color={isSeen ? 'gray' : undefined}
+              style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            >
+              {msg.subject || '(no subject)'}
+            </Text>
+          </Flex>
+        )}
       </ContextMenu.Trigger>
 
       <ContextMenu.Content>
@@ -181,9 +255,7 @@ function DraggableMessageRow({
             Edit as New Message
           </ContextMenu.Item>
         ) : (
-          <ContextMenu.Item
-            onClick={() => openCompose({ accountId: '' })}
-          >
+          <ContextMenu.Item onClick={() => openCompose({ accountId: '' })}>
             New Message
           </ContextMenu.Item>
         )}
@@ -192,8 +264,73 @@ function DraggableMessageRow({
   )
 }
 
+// ── Sort header button ─────────────────────────────────────────────────────
+
+function SortButton({
+  label, field, current, dir, onClick,
+}: {
+  label: string
+  field: SortField
+  current: SortField
+  dir: SortDir
+  onClick: (f: SortField) => void
+}) {
+  const active = field === current
+  return (
+    <button
+      onClick={() => onClick(field)}
+      style={{
+        background: 'none',
+        border: 'none',
+        cursor: 'pointer',
+        padding: '0 4px',
+        fontSize: 11,
+        color: active ? 'var(--accent-11)' : 'var(--gray-11)',
+        fontWeight: active ? 600 : 400,
+        display: 'flex',
+        alignItems: 'center',
+        gap: 2,
+      }}
+    >
+      {label}
+      {active && <span>{dir === 'asc' ? '↑' : '↓'}</span>}
+    </button>
+  )
+}
+
+// ── Main component ─────────────────────────────────────────────────────────
+
 export default function MessageList({ accountId, mailboxId, selectedUid, onSelect, page, onPageChange }: Props) {
   const queryClient = useQueryClient()
+
+  const [sortField, setSortField] = useState<SortField>(() =>
+    loadPref<SortField>('msgSortField', 'date', ['date', 'subject', 'from'])
+  )
+  const [sortDir, setSortDir] = useState<SortDir>(() =>
+    loadPref<SortDir>('msgSortDir', 'desc', ['asc', 'desc'])
+  )
+  const [viewMode, setViewMode] = useState<ListViewMode>(() =>
+    loadPref<ListViewMode>('msgViewMode', 'card', ['card', 'compact'])
+  )
+
+  const handleSort = useCallback((field: SortField) => {
+    if (field === sortField) {
+      const next: SortDir = sortDir === 'asc' ? 'desc' : 'asc'
+      setSortDir(next)
+      localStorage.setItem('msgSortDir', next)
+    } else {
+      setSortField(field)
+      localStorage.setItem('msgSortField', field)
+      const next: SortDir = field === 'date' ? 'desc' : 'asc'
+      setSortDir(next)
+      localStorage.setItem('msgSortDir', next)
+    }
+  }, [sortField, sortDir])
+
+  const handleViewMode = useCallback((mode: ListViewMode) => {
+    setViewMode(mode)
+    localStorage.setItem('msgViewMode', mode)
+  }, [])
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ['messages', mailboxId, page],
@@ -238,26 +375,52 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     )
   }
 
-  const messages = data?.messages ?? []
+  const rawMessages = data?.messages ?? []
   const total = data?.total ?? 0
   const pageSize = data?.page_size ?? 50
   const totalPages = Math.ceil(total / pageSize)
+  const messages = sortMessages(rawMessages, sortField, sortDir)
 
   return (
     <Flex direction="column" style={{ height: '100%', overflow: 'hidden' }}>
-      {/* Header with page info and refresh */}
+      {/* ── Toolbar row ── */}
       <Flex
         align="center"
         justify="between"
-        px="3"
-        py="2"
-        style={{ borderBottom: '1px solid var(--gray-4)', flexShrink: 0 }}
+        px="2"
+        style={{ borderBottom: '1px solid var(--gray-4)', flexShrink: 0, height: 32 }}
       >
-        <Text size="1" color="gray">{total} messages</Text>
-        <Flex gap="2" align="center">
+        {/* Sort buttons */}
+        <Flex align="center" gap="1">
+          <Text size="1" color="gray" style={{ marginRight: 2 }}>Sort:</Text>
+          <SortButton label="Date"    field="date"    current={sortField} dir={sortDir} onClick={handleSort} />
+          <SortButton label="From"    field="from"    current={sortField} dir={sortDir} onClick={handleSort} />
+          <SortButton label="Subject" field="subject" current={sortField} dir={sortDir} onClick={handleSort} />
+        </Flex>
+
+        <Flex align="center" gap="1">
+          {/* View mode toggle */}
+          <IconButton
+            variant={viewMode === 'card' ? 'solid' : 'ghost'}
+            size="1"
+            onClick={() => handleViewMode('card')}
+            title="Card view"
+          >
+            ☰
+          </IconButton>
+          <IconButton
+            variant={viewMode === 'compact' ? 'solid' : 'ghost'}
+            size="1"
+            onClick={() => handleViewMode('compact')}
+            title="Compact view"
+          >
+            ≡
+          </IconButton>
+
+          {/* Pagination */}
           {totalPages > 1 && (
             <>
-              <Text size="1" color="gray">Page {page} of {totalPages}</Text>
+              <Text size="1" color="gray" style={{ marginLeft: 4 }}>{page}/{totalPages}</Text>
               <Badge
                 style={{ cursor: page > 1 ? 'pointer' : 'default' }}
                 color={page > 1 ? 'blue' : 'gray'}
@@ -274,6 +437,8 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
               </Badge>
             </>
           )}
+
+          <Text size="1" color="gray" style={{ marginLeft: 2 }}>{total}</Text>
           <IconButton
             variant="ghost"
             size="1"
@@ -300,6 +465,7 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
               otherMailboxes={otherMailboxes}
               isSent={currentIsSent}
               selected={msg.uid === selectedUid}
+              viewMode={viewMode}
               onClick={() => onSelect(msg.uid)}
             />
           ))
