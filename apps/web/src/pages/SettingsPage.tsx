@@ -100,7 +100,7 @@ const LAYOUT_OPTIONS: { mode: LayoutMode; label: string; description: string }[]
 
 export default function SettingsPage() {
   const queryClient = useQueryClient()
-  const { colorScheme, setColorScheme, layoutMode, setLayoutMode } = useApp()
+  const { colorScheme, setColorScheme, layoutMode, setLayoutMode, blockRemoteImages, setBlockRemoteImages } = useApp()
 
   // Notifications
   const { data: prefs, isLoading: prefsLoading } = useQuery({
@@ -170,6 +170,14 @@ export default function SettingsPage() {
             <SegmentedControl.Item key={mode} value={mode}>{label}</SegmentedControl.Item>
           ))}
         </SegmentedControl.Root>
+      </Flex>
+
+      <Flex align="center" justify="between" mb="2" mt="3">
+        <Box>
+          <Text size="2" weight="medium">Block remote images</Text>
+          <Text size="1" color="gray">Do not load external images in HTML emails until allowed</Text>
+        </Box>
+        <Switch checked={blockRemoteImages} onCheckedChange={setBlockRemoteImages} />
       </Flex>
 
       <Separator size="4" my="4" />

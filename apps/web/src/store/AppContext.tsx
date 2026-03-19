@@ -44,6 +44,9 @@ interface AppContextValue {
   toggleCheck: (mailboxId: string, uid: number) => void
   rangeCheck: (mailboxId: string, uids: number[]) => void
   clearChecked: (mailboxId: string) => void
+  // Privacy
+  blockRemoteImages: boolean
+  setBlockRemoteImages: (v: boolean) => void
 }
 
 const AppContext = createContext<AppContextValue | null>(null)
@@ -64,6 +67,10 @@ function loadColorScheme(): ColorScheme {
   return 'system'
 }
 
+function loadBlockRemoteImages(): boolean {
+  return localStorage.getItem('blockRemoteImages') === 'true'
+}
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [compose, setCompose] = useState<ComposeState>({ open: false, accountId: '' })
@@ -71,6 +78,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [layoutMode, setLayoutModeState] = useState<LayoutMode>(loadLayoutMode)
   const [colorScheme, setColorSchemeState] = useState<ColorScheme>(loadColorScheme)
   const [checkedUids, setCheckedUids] = useState<Map<string, Set<number>>>(new Map())
+  const [blockRemoteImages, setBlockRemoteImagesState] = useState<boolean>(loadBlockRemoteImages)
 
   const openCompose = useCallback((opts: Partial<Omit<ComposeState, 'open'>> = {}) => {
     setCompose({ open: true, accountId: opts.accountId ?? '', ...opts })
@@ -130,6 +138,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
+  const setBlockRemoteImages = useCallback((v: boolean) => {
+    setBlockRemoteImagesState(v)
+    localStorage.setItem('blockRemoteImages', String(v))
+  }, [])
+
   const clearChecked = useCallback((mailboxId: string) => {
     setCheckedUids((prev) => {
       const next = new Map(prev)
@@ -146,6 +159,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       layoutMode, setLayoutMode,
       colorScheme, setColorScheme,
       checkedUids, toggleCheck, rangeCheck, clearChecked,
+      blockRemoteImages, setBlockRemoteImages,
     }}>
       {children}
     </AppContext.Provider>

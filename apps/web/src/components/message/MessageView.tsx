@@ -59,11 +59,27 @@ function buildQuote(dateStr: string, from: EmailAddress[], text: string): string
   return `\n\n---\nOn ${dateLabel}, ${fromLabel} wrote:\n${quotedLines}`
 }
 
+function stripExternalImages(html: string): string {
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+  doc.querySelectorAll('img').forEach((img) => {
+    const src = img.getAttribute('src') ?? ''
+    if (src.startsWith('http://') || src.startsWith('https://') || src.startsWith('//')) {
+      img.removeAttribute('src')
+    }
+  })
+  return doc.documentElement.outerHTML
+}
+
 export default function MessageView({ mailboxId, uid, accountId }: Props) {
-  const { openCompose, user } = useApp()
+  const { openCompose, user, blockRemoteImages } = useApp()
   const queryClient = useQueryClient()
   const [showSource, setShowSource] = useState(false)
   const [sourceText, setSourceText] = useState('')
+  const [imagesAllowed, setImagesAllowed] = useState(false)
+
+  useEffect(() => {
+    setImagesAllowed(false)
+  }, [uid])
 
   const { data: msg, isLoading, isError } = useQuery({
     queryKey: ['message', mailboxId, uid],
@@ -246,11 +262,33 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
         )}
       </Box>
 
+      {/* Image blocking banner */}
+      {msg.html_body && blockRemoteImages && !imagesAllowed && (
+        <Flex
+          align="center"
+          gap="3"
+          px="4"
+          py="2"
+          style={{
+            flexShrink: 0,
+            background: 'var(--amber-3)',
+            borderBottom: '1px solid var(--amber-6)',
+          }}
+        >
+          <Text size="2" color="amber" style={{ flex: 1 }}>
+            Remote images are blocked.
+          </Text>
+          <Button size="1" variant="soft" color="amber" onClick={() => setImagesAllowed(true)}>
+            Load images
+          </Button>
+        </Flex>
+      )}
+
       {/* Body */}
       <Box style={{ flex: 1, overflowY: 'auto', padding: 'var(--space-4)' }}>
         {msg.html_body ? (
           <iframe
-            srcDoc={msg.html_body}
+            srcDoc={blockRemoteImages && !imagesAllowed ? stripExternalImages(msg.html_body) : msg.html_body}
             style={{ width: '100%', border: 'none', minHeight: 400, height: '100%' }}
             sandbox="allow-same-origin"
             title="message body"

@@ -153,6 +153,23 @@ function SortableMailboxItem({
   const hasChildren = node.children.length > 0
   const meta = getSpecialMeta(node.mailbox)
 
+  // Blue indicator: new mail since folder was last opened
+  const lastSeenKey = `lastSeen:${node.mailbox.id}`
+  const [lastSeenUnread, setLastSeenUnread] = useState<number>(() => {
+    const stored = localStorage.getItem(lastSeenKey)
+    return stored !== null ? parseInt(stored, 10) : node.mailbox.unread_count
+  })
+  const hasNewMail = node.mailbox.unread_count > lastSeenUnread
+
+  // When this folder is opened, update last-seen count
+  useEffect(() => {
+    if (isActive) {
+      const current = node.mailbox.unread_count
+      localStorage.setItem(lastSeenKey, String(current))
+      setLastSeenUnread(current)
+    }
+  }, [isActive, node.mailbox.unread_count, lastSeenKey])
+
   const [collapsed, setCollapsed] = useState(() =>
     hasChildren ? loadCollapsed(accountId, node.mailbox.name) : false
   )
@@ -300,7 +317,11 @@ function SortableMailboxItem({
                   size="1"
                   weight={node.mailbox.unread_count > 0 ? 'bold' : 'regular'}
                   style={{
-                    color: isActive ? 'var(--accent-11)' : 'var(--gray-12)',
+                    color: isActive
+                      ? 'var(--accent-11)'
+                      : hasNewMail
+                      ? 'var(--blue-11)'
+                      : 'var(--gray-12)',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
