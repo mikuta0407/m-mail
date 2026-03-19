@@ -3,6 +3,7 @@ package imap
 import (
 	"context"
 	"fmt"
+	"mime"
 	"strconv"
 	"strings"
 	"time"
@@ -101,7 +102,7 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 				Size: m.RFC822Size,
 			}
 			if m.Envelope != nil {
-				h.Subject = m.Envelope.Subject
+				h.Subject = decodeHeader(m.Envelope.Subject)
 				h.Date = m.Envelope.Date
 				h.From = convertIMAPAddresses(m.Envelope.From)
 				h.To = convertIMAPAddresses(m.Envelope.To)
@@ -265,6 +266,18 @@ func MarkAllRead(ctx context.Context, client *Client, mailboxName string) error 
 	})
 }
 
+// decodeHeader applies RFC 2047 word decoding to IMAP header strings.
+// go-imap/v2 may return raw encoded-words (e.g. =?UTF-8?B?...?=) depending
+// on the server implementation; this normalises them to UTF-8.
+func decodeHeader(s string) string {
+	dec := mime.WordDecoder{}
+	decoded, err := dec.DecodeHeader(s)
+	if err != nil {
+		return s
+	}
+	return decoded
+}
+
 func convertIMAPAddresses(addrs []imap.Address) []Address {
 	out := make([]Address, 0, len(addrs))
 	for _, a := range addrs {
@@ -272,7 +285,7 @@ func convertIMAPAddresses(addrs []imap.Address) []Address {
 		if a.Host != "" {
 			addr += "@" + a.Host
 		}
-		out = append(out, Address{Name: a.Name, Address: addr})
+		out = append(out, Address{Name: decodeHeader(a.Name), Address: addr})
 	}
 	return out
 }

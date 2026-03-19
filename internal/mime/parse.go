@@ -102,7 +102,15 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 			})
 
 		default:
-			filename := dispParams["filename"]
+			// Prefer RFC 5987 extended parameter (filename*) over filename.
+			// mime.ParseMediaType handles the charset/language prefix decoding.
+			filename := dispParams["filename*"]
+			if filename == "" {
+				filename = dispParams["filename"]
+			}
+			if filename == "" {
+				filename = ctParams["name*"]
+			}
 			if filename == "" {
 				filename = ctParams["name"]
 			}

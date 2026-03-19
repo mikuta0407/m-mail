@@ -227,12 +227,12 @@ func fetchAndPublishNew(
 			AccountID: cfg.Account.ID,
 			MailboxID: cfg.Mailbox.ID,
 			UID:       uint32(msg.UID),
-			Subject:   msg.Envelope.Subject,
+			Subject:   decodeHeader(msg.Envelope.Subject),
 			Date:      msg.Envelope.Date,
 		}
 		for _, addr := range msg.Envelope.From {
 			event.From = append(event.From, notify.Address{
-				Name:    addr.Name,
+				Name:    decodeHeader(addr.Name),
 				Address: addr.Mailbox + "@" + addr.Host,
 			})
 		}
