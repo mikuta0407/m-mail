@@ -34,22 +34,6 @@ function isSentMailbox(mailboxes: Mailbox[], mailboxId: string): boolean {
   return mb.attributes?.some((a) => a.toLowerCase() === '\\sent') ?? false
 }
 
-function sortMessages(msgs: MessageHeader[], field: SortField, dir: SortDir): MessageHeader[] {
-  const sorted = [...msgs].sort((a, b) => {
-    let cmp = 0
-    if (field === 'date') {
-      cmp = new Date(a.date).getTime() - new Date(b.date).getTime()
-    } else if (field === 'subject') {
-      cmp = (a.subject || '').localeCompare(b.subject || '')
-    } else if (field === 'from') {
-      const aFrom = a.from?.[0]?.name || a.from?.[0]?.address || ''
-      const bFrom = b.from?.[0]?.name || b.from?.[0]?.address || ''
-      cmp = aFrom.localeCompare(bFrom)
-    }
-    return dir === 'asc' ? cmp : -cmp
-  })
-  return sorted
-}
 
 function loadPref<T>(key: string, defaultVal: T, valid: T[]): T {
   const saved = localStorage.getItem(key) as T
