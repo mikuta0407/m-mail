@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { Routes, Route, Navigate, useNavigate } from 'react-router-dom'
+import { Routes, Route, Navigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Spinner, Flex } from '@radix-ui/themes'
 import { getMe } from './api/auth'
@@ -13,7 +13,6 @@ import AccountsPage from './pages/AccountsPage'
 
 function AuthGate({ children }: { children: React.ReactNode }) {
   const { user, setUser } = useApp()
-  const navigate = useNavigate()
 
   const { isPending, isError, data: meData } = useQuery({
     queryKey: ['me'],
@@ -21,21 +20,14 @@ function AuthGate({ children }: { children: React.ReactNode }) {
     retry: false,
   })
 
-  useEffect(() => {
-    if (isError) {
-      navigate('/login', { replace: true })
-    }
-  }, [isError, navigate])
-
+  // Sync meData into context so the rest of the app can access the user object.
   useEffect(() => {
     if (meData && !user) {
       setUser(meData)
     }
   }, [meData, user, setUser])
 
-  // Show spinner while the session check is in-flight (isPending covers the
-  // initial render before fetchStatus becomes 'fetching', preventing a flash
-  // redirect to /login on hard reload).
+  // Show spinner while the session check is in-flight.
   if (isPending) {
     return (
       <Flex align="center" justify="center" style={{ height: '100vh' }}>
@@ -44,7 +36,10 @@ function AuthGate({ children }: { children: React.ReactNode }) {
     )
   }
 
-  if (!user) {
+  // Use meData (query result) rather than user (context state) to gate access.
+  // user is set via useEffect which runs after render, so checking !user here
+  // would cause a spurious redirect to /login on every hard reload.
+  if (isError || !meData) {
     return <Navigate to="/login" replace />
   }
 
