@@ -1,5 +1,7 @@
 .env
 *.db
+/api
+/m-mail
 data/
 apps/web/node_modules/
 apps/web/dist/
