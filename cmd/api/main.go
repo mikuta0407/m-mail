@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	dbpkg "github.com/mikuta0407/m-mail/db"
 	"github.com/mikuta0407/m-mail/internal/api"
@@ -79,9 +80,28 @@ func main() {
 		FrontendFS: distFS,
 	})
 
-	slog.Info("starting server", "addr", cfg.ListenAddr)
-	if err := http.ListenAndServe(cfg.ListenAddr, router); err != nil {
-		slog.Error("server error", "error", err)
-		os.Exit(1)
+	server := &http.Server{
+		Addr:    cfg.ListenAddr,
+		Handler: router,
 	}
+
+	go func() {
+		slog.Info("starting server", "addr", cfg.ListenAddr)
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("server error", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	// Wait for SIGINT/SIGTERM.
+	<-ctx.Done()
+	stop() // unregister signal handler so a second signal kills the process
+
+	slog.Info("shutting down server")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		slog.Error("server shutdown error", "error", err)
+	}
+	slog.Info("server stopped")
 }
