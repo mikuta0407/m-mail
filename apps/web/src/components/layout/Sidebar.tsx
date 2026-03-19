@@ -17,7 +17,7 @@ import {
 import { CSS } from '@dnd-kit/utilities'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { listAccounts } from '../../api/accounts'
-import { listMailboxes } from '../../api/mailboxes'
+import { listMailboxes, refreshUnread } from '../../api/mailboxes'
 import { syncMailbox, markAllRead } from '../../api/messages'
 import { useApp } from '../../store/AppContext'
 import type { Account, Mailbox } from '../../api/types'
@@ -368,10 +368,19 @@ function AccountSection({ account }: { account: Account }) {
   // sensors kept for future use (currently DndContext is in AppShell)
   useSortableSensors()
 
+  const queryClient = useQueryClient()
   const { data: mailboxes } = useQuery({
     queryKey: ['mailboxes', account.id],
     queryFn: () => listMailboxes(account.id),
   })
+
+  // On mount, refresh unread counts from IMAP for all mailboxes of this account,
+  // then re-fetch mailboxes so sidebar badges and bold names update immediately.
+  useEffect(() => {
+    refreshUnread(account.id)
+      .then(() => queryClient.invalidateQueries({ queryKey: ['mailboxes', account.id] }))
+      .catch(() => {}) // silently ignore if account is not yet connected
+  }, [account.id, queryClient])
 
   const tree = mailboxes ? buildTree(mailboxes) : []
 

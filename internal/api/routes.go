@@ -57,7 +57,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 
 	authH := handler.NewAuthHandler(deps.DB, deps.Sessions)
 	accountH := handler.NewAccountHandler(deps.DB, deps.Sessions, deps.Crypto, deps.Manager)
-	mailboxH := handler.NewMailboxHandler(deps.DB, deps.Sessions)
+	mailboxH := handler.NewMailboxHandler(deps.DB, deps.Sessions, deps.Manager)
 	messageH := handler.NewMessageHandler(deps.DB, deps.Sessions, deps.Manager, deps.Broker)
 	sendH := handler.NewSendHandler(deps.DB, deps.Sessions, deps.Manager)
 	settingsH := handler.NewSettingsHandler(deps.DB, deps.Sessions, deps.Manager)
@@ -87,6 +87,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 
 			// Mailboxes
 			r.Get("/accounts/{accountID}/mailboxes", mailboxH.List)
+			r.Post("/accounts/{accountID}/mailboxes/refresh-unread", mailboxH.RefreshUnread)
 
 			// Messages
 			r.Get("/mailboxes/{mailboxID}/messages", messageH.List)
