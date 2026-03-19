@@ -426,6 +426,15 @@ func (h *MessageHandler) FlagsUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Update cached unread count when \Seen flag changes.
+	seenAdded := containsFlag(req.Add, `\Seen`)
+	seenRemoved := containsFlag(req.Remove, `\Seen`)
+	if seenAdded || seenRemoved {
+		if unseen, err := imappkg.FetchUnseenCount(r.Context(), client, mailbox.Name); err == nil {
+			_ = h.db.UpdateUnreadCount(r.Context(), mailboxID, unseen)
+		}
+	}
+
 	// Publish SSE event
 	h.broker.Publish(userID, notify.Event{
 		Type: notify.EventFlagsUpdate,
@@ -485,4 +494,13 @@ func stringsToFlags(ss []string) []imap.Flag {
 		flags[i] = imap.Flag(s)
 	}
 	return flags
+}
+
+func containsFlag(ss []string, flag string) bool {
+	for _, s := range ss {
+		if s == flag {
+			return true
+		}
+	}
+	return false
 }

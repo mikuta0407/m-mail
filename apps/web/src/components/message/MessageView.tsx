@@ -90,6 +90,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     mutationFn: () => updateFlags(mailboxId, uid, { add: ['\\Seen'] }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     },
   })
 
