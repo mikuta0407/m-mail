@@ -374,12 +374,17 @@ function AccountSection({ account }: { account: Account }) {
     queryFn: () => listMailboxes(account.id),
   })
 
-  // On mount, refresh unread counts from IMAP for all mailboxes of this account,
-  // then re-fetch mailboxes so sidebar badges and bold names update immediately.
+  // Poll IMAP STATUS for all mailboxes every 60 s so sidebar badges and bold
+  // folder names stay current without any manual sync.
   useEffect(() => {
-    refreshUnread(account.id)
-      .then(() => queryClient.invalidateQueries({ queryKey: ['mailboxes', account.id] }))
-      .catch(() => {}) // silently ignore if account is not yet connected
+    const doRefresh = () => {
+      refreshUnread(account.id)
+        .then(() => queryClient.invalidateQueries({ queryKey: ['mailboxes', account.id] }))
+        .catch(() => {})
+    }
+    doRefresh() // run immediately on mount
+    const timer = setInterval(doRefresh, 60_000)
+    return () => clearInterval(timer)
   }, [account.id, queryClient])
 
   const tree = mailboxes ? buildTree(mailboxes) : []

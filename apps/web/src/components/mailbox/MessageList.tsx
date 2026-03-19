@@ -360,7 +360,7 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     placeholderData: (prev) => prev,
     // Poll every 5 minutes so folders without IDLE also get fresh mail.
     // Disabled in background tabs to avoid unnecessary traffic.
-    refetchInterval: 5 * 60 * 1000,
+    refetchInterval: 60_000,
     refetchIntervalInBackground: false,
   })
 
