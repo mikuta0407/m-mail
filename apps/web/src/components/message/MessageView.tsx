@@ -35,6 +35,19 @@ function normalizeReSubject(subject: string): string {
   return `Re: ${stripped}`
 }
 
+/** Normalize Fwd: prefix: collapse multiple Fwd:/FW:/Fw: into a single "Fwd: " */
+function normalizeForwardSubject(subject: string): string {
+  const stripped = subject.replace(/^(Fwd?:\s*|FW:\s*)+/i, '').trim()
+  return `Fwd: ${stripped}`
+}
+
+/** Build forwarded text block */
+function buildForwardQuote(dateStr: string, from: EmailAddress[], subject: string, text: string): string {
+  const dateLabel = new Date(dateStr).toLocaleString()
+  const fromLabel = formatAddresses(from)
+  return `\n\n---------- Forwarded message ----------\nFrom: ${fromLabel}\nDate: ${dateLabel}\nSubject: ${subject}\n\n${text}`
+}
+
 /** Build quoted text for reply */
 function buildQuote(dateStr: string, from: EmailAddress[], text: string): string {
   const dateLabel = new Date(dateStr).toLocaleString()
@@ -103,6 +116,21 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     })
   }
 
+  function handleForward() {
+    if (!msg) return
+    openCompose({
+      accountId,
+      replyTo: {
+        messageId: '',
+        inReplyTo: '',
+        references: '',
+        subject: normalizeForwardSubject(msg.subject || ''),
+        to: [],
+        quoteText: buildForwardQuote(msg.date, msg.from, msg.subject || '', msg.text_body || ''),
+      },
+    })
+  }
+
   function handleReplyAll() {
     if (!msg) return
     const myEmail = user?.email ?? ''
@@ -167,6 +195,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
             </IconButton>
             <Button size="2" variant="soft" onClick={handleReply}>Reply</Button>
             <Button size="2" variant="soft" onClick={handleReplyAll}>Reply All</Button>
+            <Button size="2" variant="soft" onClick={handleForward}>Forward</Button>
             <a href={rawURL(mailboxId, uid)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none' }}>
               <Button size="2" variant="soft" color="gray" asChild>
                 <span>⬇ eml</span>
