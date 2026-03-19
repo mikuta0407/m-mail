@@ -82,6 +82,10 @@ export default function TopBar() {
               <Text size="2" color="gray">{user?.email}</Text>
             </DropdownMenu.Label>
             <DropdownMenu.Separator />
+            <DropdownMenu.Item onClick={() => navigate('/settings')}>
+              Settings
+            </DropdownMenu.Item>
+            <DropdownMenu.Separator />
             <DropdownMenu.Item color="red" onClick={handleLogout}>
               Sign out
             </DropdownMenu.Item>

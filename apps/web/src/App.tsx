@@ -15,11 +15,10 @@ function AuthGate({ children }: { children: React.ReactNode }) {
   const { user, setUser } = useApp()
   const navigate = useNavigate()
 
-  const { isLoading, isError } = useQuery({
+  const { isPending, isError, data: meData } = useQuery({
     queryKey: ['me'],
     queryFn: getMe,
     retry: false,
-    enabled: !user,
   })
 
   useEffect(() => {
@@ -28,15 +27,16 @@ function AuthGate({ children }: { children: React.ReactNode }) {
     }
   }, [isError, navigate])
 
-  // Sync query result into context
-  const { data: meData } = useQuery({ queryKey: ['me'], queryFn: getMe, retry: false })
   useEffect(() => {
     if (meData && !user) {
       setUser(meData)
     }
   }, [meData, user, setUser])
 
-  if (isLoading && !user) {
+  // Show spinner while the session check is in-flight (isPending covers the
+  // initial render before fetchStatus becomes 'fetching', preventing a flash
+  // redirect to /login on hard reload).
+  if (isPending) {
     return (
       <Flex align="center" justify="center" style={{ height: '100vh' }}>
         <Spinner size="3" />
@@ -44,7 +44,7 @@ function AuthGate({ children }: { children: React.ReactNode }) {
     )
   }
 
-  if (!user && !isLoading) {
+  if (!user) {
     return <Navigate to="/login" replace />
   }
 
