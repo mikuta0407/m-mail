@@ -58,7 +58,7 @@ function DraggableMessageRow({
   selected: boolean
   checked: boolean
   viewMode: ListViewMode
-  onClick: () => void
+  onClick: (e: React.MouseEvent) => void
   onCheck: (e: React.MouseEvent) => void
 }) {
   const queryClient = useQueryClient()
@@ -519,7 +519,13 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
               selected={msg.uid === selectedUid}
               checked={checkedSet.has(msg.uid)}
               viewMode={viewMode}
-              onClick={() => onSelect(msg.uid)}
+              onClick={(e) => {
+                if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                  handleCheck(msg.uid, e)
+                } else {
+                  onSelect(msg.uid)
+                }
+              }}
               onCheck={(e) => handleCheck(msg.uid, e)}
             />
           ))

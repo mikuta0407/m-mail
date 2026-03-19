@@ -338,6 +338,9 @@ func (h *MessageHandler) MarkAllRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// unread count is now 0 — persist immediately so the sidebar badge clears.
+	_ = h.db.UpdateUnreadCount(r.Context(), mailboxID, 0)
+
 	w.WriteHeader(http.StatusNoContent)
 }
 
