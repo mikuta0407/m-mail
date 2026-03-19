@@ -181,13 +181,17 @@ func runWithNOOP(
 				*knownCount = newCount
 			}
 
-			// Publish current unread count
+			// Persist and publish current unread count
 			if statusData.NumUnseen != nil {
+				count := int(*statusData.NumUnseen)
+				if dbErr := cfg.Database.UpdateUnreadCount(ctx, cfg.Mailbox.ID, count); dbErr != nil {
+					slog.Warn("imap: update unread count failed", "mailbox", cfg.Mailbox.ID, "error", dbErr)
+				}
 				cfg.Broker.Publish(cfg.UserID, notify.Event{
 					Type: notify.EventUnreadCount,
 					Data: notify.UnreadCountData{
 						MailboxID:   cfg.Mailbox.ID,
-						UnreadCount: *statusData.NumUnseen,
+						UnreadCount: uint32(count),
 					},
 				})
 			}
@@ -254,11 +258,16 @@ func fetchAndPublishUnread(ctx context.Context, cfg IDLEConfig, idleConn *imapcl
 		return fmt.Errorf("STATUS unseen: %w", err)
 	}
 	if statusData.NumUnseen != nil {
+		count := int(*statusData.NumUnseen)
+		// Persist to DB so ListMailboxes can return fresh unread counts.
+		if dbErr := cfg.Database.UpdateUnreadCount(ctx, cfg.Mailbox.ID, count); dbErr != nil {
+			slog.Warn("imap: update unread count failed", "mailbox", cfg.Mailbox.ID, "error", dbErr)
+		}
 		cfg.Broker.Publish(cfg.UserID, notify.Event{
 			Type: notify.EventUnreadCount,
 			Data: notify.UnreadCountData{
 				MailboxID:   cfg.Mailbox.ID,
-				UnreadCount: *statusData.NumUnseen,
+				UnreadCount: uint32(count),
 			},
 		})
 	}

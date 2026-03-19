@@ -293,7 +293,11 @@ func composeMIME(account db.Account, to, cc, bcc []string, subject, bodyText, bo
 	h.SetSubject(subject)
 	_ = h.GenerateMessageID() // ignore error; falls back gracefully
 
-	h.SetAddressList("From", []*mail.Address{{Name: account.DisplayName, Address: account.Username}})
+	senderName := account.SenderName
+	if senderName == "" {
+		senderName = account.DisplayName
+	}
+	h.SetAddressList("From", []*mail.Address{{Name: senderName, Address: account.Username}})
 	if len(to) > 0 {
 		h.SetAddressList("To", stringsToMailAddresses(to))
 	}

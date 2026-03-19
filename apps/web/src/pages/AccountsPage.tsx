@@ -12,6 +12,7 @@ type FormData = CreateAccountRequest & { id?: string }
 
 const defaultForm: FormData = {
   display_name: '',
+  sender_name: '',
   imap_host: '',
   imap_port: 993,
   imap_tls: 'tls',
@@ -66,8 +67,14 @@ function AccountForm({
   return (
     <Flex direction="column" gap="3" mt="3">
       <Box>
-        <Text size="2" weight="medium">Display Name</Text>
-        <TextField.Root mt="1" placeholder="My Gmail" value={form.display_name} onChange={(e) => field('display_name', e.target.value)} />
+        <Text size="2" weight="medium">Account Label</Text>
+        <Text size="1" color="gray">Shown only in this app (e.g. "Work Gmail")</Text>
+        <TextField.Root mt="1" placeholder="Work Gmail" value={form.display_name} onChange={(e) => field('display_name', e.target.value)} />
+      </Box>
+      <Box>
+        <Text size="2" weight="medium">Sender Name</Text>
+        <Text size="1" color="gray">Shown to recipients in From: (e.g. "John Doe")</Text>
+        <TextField.Root mt="1" placeholder="John Doe" value={form.sender_name} onChange={(e) => field('sender_name', e.target.value)} />
       </Box>
       <Box>
         <Text size="2" weight="medium">Email / Username</Text>
@@ -209,7 +216,10 @@ export default function AccountsPage() {
             <Flex justify="between" align="center">
               <Box>
                 <Text weight="medium">{account.display_name || account.username}</Text>
-                <Text size="2" color="gray" as="p">{account.username}</Text>
+                <Text size="2" color="gray" as="p">
+                  {account.username}
+                  {account.sender_name && ` · ${account.sender_name}`}
+                </Text>
                 <Text size="1" color="gray">
                   IMAP: {account.imap_host}:{account.imap_port} ({account.imap_tls}) &bull;{' '}
                   SMTP: {account.smtp_host}:{account.smtp_port} ({account.smtp_tls})

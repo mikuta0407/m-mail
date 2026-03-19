@@ -3,6 +3,7 @@ import type { Account } from './types'
 
 export interface CreateAccountRequest {
   display_name: string
+  sender_name: string
   imap_host: string
   imap_port: number
   imap_tls: 'tls' | 'starttls' | 'none'
@@ -26,6 +27,7 @@ export function createAccount(req: CreateAccountRequest): Promise<Account> {
 
 export interface UpdateAccountRequest {
   display_name: string
+  sender_name: string
   imap_host: string
   imap_port: number
   imap_tls: 'tls' | 'starttls' | 'none'

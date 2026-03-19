@@ -18,6 +18,7 @@ type Mailbox struct {
 	UIDValidity int64      `json:"uid_validity"`
 	LastUID     int64      `json:"last_uid"`
 	LastSyncAt  *time.Time `json:"last_sync_at,omitempty"`
+	UnreadCount int        `json:"unread_count"`
 }
 
 // MailboxUpsertParams holds the data needed to upsert a mailbox.
@@ -61,7 +62,7 @@ func (db *DB) UpdateUIDValidity(ctx context.Context, mailboxID string, uidValidi
 func (db *DB) ListMailboxes(ctx context.Context, accountID string) ([]Mailbox, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT id, account_id, name, delimiter, attributes,
-		       uid_validity, last_uid, last_sync_at
+		       uid_validity, last_uid, last_sync_at, unread_count
 		FROM mailboxes WHERE account_id = ? ORDER BY name ASC`,
 		accountID,
 	)
@@ -88,7 +89,7 @@ func (db *DB) ListMailboxes(ctx context.Context, accountID string) ([]Mailbox, e
 func (db *DB) GetMailboxByName(ctx context.Context, accountID, name string) (Mailbox, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT id, account_id, name, delimiter, attributes,
-		       uid_validity, last_uid, last_sync_at
+		       uid_validity, last_uid, last_sync_at, unread_count
 		FROM mailboxes WHERE account_id = ? AND name = ?`,
 		accountID, name,
 	)
@@ -103,7 +104,7 @@ func (db *DB) GetMailboxByName(ctx context.Context, accountID, name string) (Mai
 func (db *DB) GetMailboxByID(ctx context.Context, mailboxID string) (Mailbox, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT id, account_id, name, delimiter, attributes,
-		       uid_validity, last_uid, last_sync_at
+		       uid_validity, last_uid, last_sync_at, unread_count
 		FROM mailboxes WHERE id = ?`,
 		mailboxID,
 	)
@@ -178,7 +179,7 @@ func scanMailbox(row *sql.Row) (Mailbox, error) {
 	var lastSyncAt sql.NullTime
 	err := row.Scan(
 		&m.ID, &m.AccountID, &m.Name, &m.Delimiter, &attrsJSON,
-		&m.UIDValidity, &m.LastUID, &lastSyncAt,
+		&m.UIDValidity, &m.LastUID, &lastSyncAt, &m.UnreadCount,
 	)
 	if err != nil {
 		return Mailbox{}, fmt.Errorf("scan mailbox: %w", err)
@@ -198,7 +199,7 @@ func scanMailboxRow(rows *sql.Rows) (Mailbox, error) {
 	var lastSyncAt sql.NullTime
 	err := rows.Scan(
 		&m.ID, &m.AccountID, &m.Name, &m.Delimiter, &attrsJSON,
-		&m.UIDValidity, &m.LastUID, &lastSyncAt,
+		&m.UIDValidity, &m.LastUID, &lastSyncAt, &m.UnreadCount,
 	)
 	if err != nil {
 		return Mailbox{}, fmt.Errorf("scan mailbox row: %w", err)
@@ -210,4 +211,14 @@ func scanMailboxRow(rows *sql.Rows) (Mailbox, error) {
 		m.Attributes = []string{}
 	}
 	return m, nil
+}
+
+// UpdateUnreadCount stores the latest unseen count in the DB so the sidebar
+// can display unread badges without issuing a live IMAP STATUS command.
+func (db *DB) UpdateUnreadCount(ctx context.Context, mailboxID string, count int) error {
+	_, err := db.ExecContext(ctx,
+		`UPDATE mailboxes SET unread_count = ? WHERE id = ?`,
+		count, mailboxID,
+	)
+	return err
 }

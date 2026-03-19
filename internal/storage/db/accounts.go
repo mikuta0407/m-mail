@@ -12,6 +12,7 @@ type Account struct {
 	ID          string    `json:"id"`
 	UserID      string    `json:"user_id,omitempty"`
 	DisplayName string    `json:"display_name"`
+	SenderName  string    `json:"sender_name"`
 	IMAPHost    string    `json:"imap_host"`
 	IMAPPort    int       `json:"imap_port"`
 	IMAPTLS     string    `json:"imap_tls"`
@@ -31,6 +32,7 @@ type AccountWithSecret struct {
 
 type CreateAccountParams struct {
 	DisplayName     string `json:"display_name"`
+	SenderName      string `json:"sender_name"`
 	IMAPHost        string `json:"imap_host"`
 	IMAPPort        int    `json:"imap_port"`
 	IMAPTLS         string `json:"imap_tls"`
@@ -59,12 +61,12 @@ func (p *CreateAccountParams) Validate() error {
 func (db *DB) CreateAccount(ctx context.Context, userID string, p CreateAccountParams) (Account, error) {
 	row := db.QueryRowContext(ctx, `
 		INSERT INTO accounts
-		  (user_id, display_name, imap_host, imap_port, imap_tls,
+		  (user_id, display_name, sender_name, imap_host, imap_port, imap_tls,
 		   smtp_host, smtp_port, smtp_tls, username, secret_encrypted)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		RETURNING id, user_id, display_name, imap_host, imap_port, imap_tls,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		RETURNING id, user_id, display_name, sender_name, imap_host, imap_port, imap_tls,
 		          smtp_host, smtp_port, smtp_tls, username, created_at`,
-		userID, p.DisplayName, p.IMAPHost, p.IMAPPort, p.IMAPTLS,
+		userID, p.DisplayName, p.SenderName, p.IMAPHost, p.IMAPPort, p.IMAPTLS,
 		p.SMTPHost, p.SMTPPort, p.SMTPTLS, p.Username, p.EncryptedSecret,
 	)
 	return scanAccount(row)
@@ -72,7 +74,7 @@ func (db *DB) CreateAccount(ctx context.Context, userID string, p CreateAccountP
 
 func (db *DB) ListAccounts(ctx context.Context, userID string) ([]Account, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, user_id, display_name, imap_host, imap_port, imap_tls,
+		SELECT id, user_id, display_name, sender_name, imap_host, imap_port, imap_tls,
 		       smtp_host, smtp_port, smtp_tls, username, created_at
 		FROM accounts WHERE user_id = ? ORDER BY created_at ASC`,
 		userID,
@@ -86,7 +88,7 @@ func (db *DB) ListAccounts(ctx context.Context, userID string) ([]Account, error
 	for rows.Next() {
 		var a Account
 		if err := rows.Scan(
-			&a.ID, &a.UserID, &a.DisplayName,
+			&a.ID, &a.UserID, &a.DisplayName, &a.SenderName,
 			&a.IMAPHost, &a.IMAPPort, &a.IMAPTLS,
 			&a.SMTPHost, &a.SMTPPort, &a.SMTPTLS,
 			&a.Username, &a.CreatedAt,
@@ -103,7 +105,7 @@ func (db *DB) ListAccounts(ctx context.Context, userID string) ([]Account, error
 
 func (db *DB) GetAccount(ctx context.Context, userID, accountID string) (Account, error) {
 	row := db.QueryRowContext(ctx, `
-		SELECT id, user_id, display_name, imap_host, imap_port, imap_tls,
+		SELECT id, user_id, display_name, sender_name, imap_host, imap_port, imap_tls,
 		       smtp_host, smtp_port, smtp_tls, username, created_at
 		FROM accounts WHERE id = ? AND user_id = ?`,
 		accountID, userID,
@@ -117,14 +119,14 @@ func (db *DB) GetAccount(ctx context.Context, userID, accountID string) (Account
 
 func (db *DB) GetAccountWithSecret(ctx context.Context, accountID string) (AccountWithSecret, error) {
 	row := db.QueryRowContext(ctx, `
-		SELECT id, user_id, display_name, imap_host, imap_port, imap_tls,
+		SELECT id, user_id, display_name, sender_name, imap_host, imap_port, imap_tls,
 		       smtp_host, smtp_port, smtp_tls, username, created_at, secret_encrypted
 		FROM accounts WHERE id = ?`,
 		accountID,
 	)
 	var a AccountWithSecret
 	err := row.Scan(
-		&a.ID, &a.UserID, &a.DisplayName,
+		&a.ID, &a.UserID, &a.DisplayName, &a.SenderName,
 		&a.IMAPHost, &a.IMAPPort, &a.IMAPTLS,
 		&a.SMTPHost, &a.SMTPPort, &a.SMTPTLS,
 		&a.Username, &a.CreatedAt, &a.EncryptedSecret,
@@ -142,7 +144,7 @@ func (db *DB) GetAccountWithSecret(ctx context.Context, accountID string) (Accou
 // Used internally by AccountManager at startup — never expose to API responses.
 func (db *DB) ListAllAccountsWithSecret(ctx context.Context) ([]AccountWithSecret, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, user_id, display_name, imap_host, imap_port, imap_tls,
+		SELECT id, user_id, display_name, sender_name, imap_host, imap_port, imap_tls,
 		       smtp_host, smtp_port, smtp_tls, username, created_at, secret_encrypted
 		FROM accounts ORDER BY created_at ASC`,
 	)
@@ -155,7 +157,7 @@ func (db *DB) ListAllAccountsWithSecret(ctx context.Context) ([]AccountWithSecre
 	for rows.Next() {
 		var a AccountWithSecret
 		if err := rows.Scan(
-			&a.ID, &a.UserID, &a.DisplayName,
+			&a.ID, &a.UserID, &a.DisplayName, &a.SenderName,
 			&a.IMAPHost, &a.IMAPPort, &a.IMAPTLS,
 			&a.SMTPHost, &a.SMTPPort, &a.SMTPTLS,
 			&a.Username, &a.CreatedAt, &a.EncryptedSecret,
@@ -170,16 +172,17 @@ func (db *DB) ListAllAccountsWithSecret(ctx context.Context) ([]AccountWithSecre
 // UpdateAccountParams holds the fields that can be updated.
 // Password is optional — empty means keep existing encrypted secret.
 type UpdateAccountParams struct {
-	DisplayName string `json:"display_name"`
-	IMAPHost    string `json:"imap_host"`
-	IMAPPort    int    `json:"imap_port"`
-	IMAPTLS     string `json:"imap_tls"`
-	SMTPHost    string `json:"smtp_host"`
-	SMTPPort    int    `json:"smtp_port"`
-	SMTPTLS     string `json:"smtp_tls"`
-	Username    string `json:"username"`
-	Password    string `json:"password"`         // plaintext; empty = keep current
-	EncryptedSecret []byte `json:"-"`             // set by handler when Password is non-empty
+	DisplayName     string `json:"display_name"`
+	SenderName      string `json:"sender_name"`
+	IMAPHost        string `json:"imap_host"`
+	IMAPPort        int    `json:"imap_port"`
+	IMAPTLS         string `json:"imap_tls"`
+	SMTPHost        string `json:"smtp_host"`
+	SMTPPort        int    `json:"smtp_port"`
+	SMTPTLS         string `json:"smtp_tls"`
+	Username        string `json:"username"`
+	Password        string `json:"password"`   // plaintext; empty = keep current
+	EncryptedSecret []byte `json:"-"`           // set by handler when Password is non-empty
 }
 
 func (p *UpdateAccountParams) Validate() error {
@@ -201,27 +204,29 @@ func (db *DB) UpdateAccount(ctx context.Context, userID, accountID string, p Upd
 	if p.EncryptedSecret != nil {
 		row = db.QueryRowContext(ctx, `
 			UPDATE accounts SET
-			  display_name = ?, imap_host = ?, imap_port = ?, imap_tls = ?,
+			  display_name = ?, sender_name = ?,
+			  imap_host = ?, imap_port = ?, imap_tls = ?,
 			  smtp_host = ?, smtp_port = ?, smtp_tls = ?, username = ?,
 			  secret_encrypted = ?,
 			  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
 			WHERE id = ? AND user_id = ?
-			RETURNING id, user_id, display_name, imap_host, imap_port, imap_tls,
+			RETURNING id, user_id, display_name, sender_name, imap_host, imap_port, imap_tls,
 			          smtp_host, smtp_port, smtp_tls, username, created_at`,
-			p.DisplayName, p.IMAPHost, p.IMAPPort, p.IMAPTLS,
+			p.DisplayName, p.SenderName, p.IMAPHost, p.IMAPPort, p.IMAPTLS,
 			p.SMTPHost, p.SMTPPort, p.SMTPTLS, p.Username, p.EncryptedSecret,
 			accountID, userID,
 		)
 	} else {
 		row = db.QueryRowContext(ctx, `
 			UPDATE accounts SET
-			  display_name = ?, imap_host = ?, imap_port = ?, imap_tls = ?,
+			  display_name = ?, sender_name = ?,
+			  imap_host = ?, imap_port = ?, imap_tls = ?,
 			  smtp_host = ?, smtp_port = ?, smtp_tls = ?, username = ?,
 			  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
 			WHERE id = ? AND user_id = ?
-			RETURNING id, user_id, display_name, imap_host, imap_port, imap_tls,
+			RETURNING id, user_id, display_name, sender_name, imap_host, imap_port, imap_tls,
 			          smtp_host, smtp_port, smtp_tls, username, created_at`,
-			p.DisplayName, p.IMAPHost, p.IMAPPort, p.IMAPTLS,
+			p.DisplayName, p.SenderName, p.IMAPHost, p.IMAPPort, p.IMAPTLS,
 			p.SMTPHost, p.SMTPPort, p.SMTPTLS, p.Username,
 			accountID, userID,
 		)
@@ -251,7 +256,7 @@ func (db *DB) DeleteAccount(ctx context.Context, userID, accountID string) error
 func scanAccount(row *sql.Row) (Account, error) {
 	var a Account
 	err := row.Scan(
-		&a.ID, &a.UserID, &a.DisplayName,
+		&a.ID, &a.UserID, &a.DisplayName, &a.SenderName,
 		&a.IMAPHost, &a.IMAPPort, &a.IMAPTLS,
 		&a.SMTPHost, &a.SMTPPort, &a.SMTPTLS,
 		&a.Username, &a.CreatedAt,
@@ -261,3 +266,4 @@ func scanAccount(row *sql.Row) (Account, error) {
 	}
 	return a, nil
 }
+
