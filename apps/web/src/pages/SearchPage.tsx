@@ -1,0 +1,285 @@
+import { useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
+import {
+  Box, Flex, Text, Button, TextField, Heading, Spinner,
+  Badge, Separator,
+} from '@radix-ui/themes'
+import { listAccounts } from '../api/accounts'
+import { listMailboxes } from '../api/mailboxes'
+import { searchMessages } from '../api/search'
+import type { SearchResultItem } from '../api/search'
+
+function formatDate(dateStr: string): string {
+  const d = new Date(dateStr)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+export default function SearchPage() {
+  const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
+
+  // form state (initialized from URL params)
+  const [q, setQ] = useState(searchParams.get('q') ?? '')
+  const [from, setFrom] = useState(searchParams.get('from') ?? '')
+  const [subject, setSubject] = useState(searchParams.get('subject') ?? '')
+  const [to, setTo] = useState(searchParams.get('to') ?? '')
+  const [since, setSince] = useState(searchParams.get('since') ?? '')
+  const [before, setBefore] = useState(searchParams.get('before') ?? '')
+  const [accountId, setAccountId] = useState(searchParams.get('account_id') ?? '')
+  const [mailboxId, setMailboxId] = useState(searchParams.get('mailbox_id') ?? '')
+  const [showAdvanced, setShowAdvanced] = useState(
+    !!(searchParams.get('from') || searchParams.get('subject') || searchParams.get('to') || searchParams.get('since') || searchParams.get('before') || searchParams.get('mailbox_id'))
+  )
+
+  // submitted params (used to trigger query)
+  const [submitted, setSubmitted] = useState<Record<string, string> | null>(() => {
+    const p = Object.fromEntries(searchParams.entries())
+    return Object.keys(p).length > 1 ? p : null  // >1 because account_id alone is not enough
+  })
+
+  const { data: accounts = [] } = useQuery({
+    queryKey: ['accounts'],
+    queryFn: listAccounts,
+  })
+
+  // Set default accountId when accounts load
+  const effectiveAccountId = accountId || accounts[0]?.id || ''
+
+  const { data: mailboxes = [] } = useQuery({
+    queryKey: ['mailboxes', effectiveAccountId],
+    queryFn: () => listMailboxes(effectiveAccountId),
+    enabled: !!effectiveAccountId,
+  })
+
+  const hasQuery = submitted && (submitted.q || submitted.from || submitted.subject || submitted.to || submitted.since || submitted.before)
+
+  const { data: results, isLoading, isError } = useQuery({
+    queryKey: ['search', submitted],
+    queryFn: () => searchMessages({
+      accountId: submitted!.account_id,
+      mailboxId: submitted!.mailbox_id || undefined,
+      q: submitted!.q || undefined,
+      from: submitted!.from || undefined,
+      subject: submitted!.subject || undefined,
+      to: submitted!.to || undefined,
+      since: submitted!.since || undefined,
+      before: submitted!.before || undefined,
+    }),
+    enabled: !!hasQuery,
+  })
+
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    const aid = effectiveAccountId
+    if (!aid) return
+    const params: Record<string, string> = { account_id: aid }
+    if (q) params.q = q
+    if (from) params.from = from
+    if (subject) params.subject = subject
+    if (to) params.to = to
+    if (since) params.since = since
+    if (before) params.before = before
+    if (mailboxId) params.mailbox_id = mailboxId
+    setSearchParams(params)
+    setSubmitted(params)
+  }
+
+  function handleResultClick(item: SearchResultItem) {
+    navigate(`/mailbox/${item.account_id}/${item.mailbox_id}/${item.uid}`)
+  }
+
+  return (
+    <Box style={{ height: '100%', overflowY: 'auto' }}>
+      <Box p="5" style={{ maxWidth: 800, margin: '0 auto' }}>
+        <Heading size="5" mb="4">Search</Heading>
+
+        <form onSubmit={handleSubmit}>
+          <Flex direction="column" gap="3">
+            {/* Account selector (if multiple accounts) */}
+            {accounts.length > 1 && (
+              <Flex align="center" gap="2">
+                <Text size="2" color="gray" style={{ minWidth: 80 }}>Account</Text>
+                <select
+                  value={effectiveAccountId}
+                  onChange={(e) => { setAccountId(e.target.value); setMailboxId('') }}
+                  style={{ flex: 1, padding: '4px 8px', borderRadius: 'var(--radius-2)', border: '1px solid var(--gray-6)', background: 'var(--color-background)', color: 'var(--gray-12)', fontSize: 13 }}
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>{a.display_name || a.username}</option>
+                  ))}
+                </select>
+              </Flex>
+            )}
+
+            {/* Main query */}
+            <Flex gap="2">
+              <TextField.Root
+                style={{ flex: 1 }}
+                placeholder="Search mail..."
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                size="3"
+              />
+              <Button type="submit" size="3">Search</Button>
+              <Button
+                type="button"
+                variant="soft"
+                color="gray"
+                size="3"
+                onClick={() => setShowAdvanced((v) => !v)}
+              >
+                {showAdvanced ? 'Simple' : 'Advanced'}
+              </Button>
+            </Flex>
+
+            {/* Advanced options */}
+            {showAdvanced && (
+              <Box
+                style={{
+                  border: '1px solid var(--gray-4)',
+                  borderRadius: 'var(--radius-3)',
+                  padding: 'var(--space-3)',
+                }}
+              >
+                <Flex direction="column" gap="2">
+                  <Flex align="center" gap="2">
+                    <Text size="2" color="gray" style={{ minWidth: 80 }}>From</Text>
+                    <TextField.Root
+                      style={{ flex: 1 }}
+                      placeholder="sender@example.com"
+                      value={from}
+                      onChange={(e) => setFrom(e.target.value)}
+                    />
+                  </Flex>
+                  <Flex align="center" gap="2">
+                    <Text size="2" color="gray" style={{ minWidth: 80 }}>To</Text>
+                    <TextField.Root
+                      style={{ flex: 1 }}
+                      placeholder="recipient@example.com"
+                      value={to}
+                      onChange={(e) => setTo(e.target.value)}
+                    />
+                  </Flex>
+                  <Flex align="center" gap="2">
+                    <Text size="2" color="gray" style={{ minWidth: 80 }}>Subject</Text>
+                    <TextField.Root
+                      style={{ flex: 1 }}
+                      placeholder="Subject contains..."
+                      value={subject}
+                      onChange={(e) => setSubject(e.target.value)}
+                    />
+                  </Flex>
+                  <Flex align="center" gap="2">
+                    <Text size="2" color="gray" style={{ minWidth: 80 }}>Folder</Text>
+                    <select
+                      value={mailboxId}
+                      onChange={(e) => setMailboxId(e.target.value)}
+                      style={{ flex: 1, padding: '4px 8px', borderRadius: 'var(--radius-2)', border: '1px solid var(--gray-6)', background: 'var(--color-background)', color: 'var(--gray-12)', fontSize: 13 }}
+                    >
+                      <option value="">All folders</option>
+                      {mailboxes.map((mb) => (
+                        <option key={mb.id} value={mb.id}>{mb.name}</option>
+                      ))}
+                    </select>
+                  </Flex>
+                  <Flex align="center" gap="2">
+                    <Text size="2" color="gray" style={{ minWidth: 80 }}>Date from</Text>
+                    <input
+                      type="date"
+                      value={since}
+                      onChange={(e) => setSince(e.target.value)}
+                      style={{ flex: 1, padding: '4px 8px', borderRadius: 'var(--radius-2)', border: '1px solid var(--gray-6)', background: 'var(--color-background)', color: 'var(--gray-12)', fontSize: 13 }}
+                    />
+                    <Text size="2" color="gray">to</Text>
+                    <input
+                      type="date"
+                      value={before}
+                      onChange={(e) => setBefore(e.target.value)}
+                      style={{ flex: 1, padding: '4px 8px', borderRadius: 'var(--radius-2)', border: '1px solid var(--gray-6)', background: 'var(--color-background)', color: 'var(--gray-12)', fontSize: 13 }}
+                    />
+                  </Flex>
+                </Flex>
+              </Box>
+            )}
+          </Flex>
+        </form>
+
+        <Separator size="4" my="4" />
+
+        {/* Results */}
+        {isLoading && (
+          <Flex justify="center" py="6">
+            <Spinner size="3" />
+          </Flex>
+        )}
+        {isError && (
+          <Text color="red" size="2">Search failed. Please try again.</Text>
+        )}
+        {results && (
+          <>
+            <Text size="2" color="gray" mb="3" style={{ display: 'block' }}>
+              {results.total} result{results.total !== 1 ? 's' : ''}
+            </Text>
+            {results.results.length === 0 ? (
+              <Text color="gray" size="2">No messages found.</Text>
+            ) : (
+              <Flex direction="column" gap="0">
+                {results.results.map((item) => (
+                  <ResultRow key={`${item.mailbox_id}-${item.uid}`} item={item} onClick={handleResultClick} />
+                ))}
+              </Flex>
+            )}
+          </>
+        )}
+      </Box>
+    </Box>
+  )
+}
+
+function ResultRow({ item, onClick }: { item: SearchResultItem; onClick: (item: SearchResultItem) => void }) {
+  const [hovered, setHovered] = useState(false)
+
+  return (
+    <Box
+      onClick={() => onClick(item)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      style={{
+        padding: 'var(--space-3) var(--space-2)',
+        borderBottom: '1px solid var(--gray-4)',
+        cursor: 'pointer',
+        borderRadius: 'var(--radius-2)',
+        background: hovered ? 'var(--gray-2)' : 'transparent',
+      }}
+    >
+      <Flex justify="between" align="start" gap="2">
+        <Flex direction="column" gap="1" style={{ flex: 1, minWidth: 0 }}>
+          <Flex align="center" gap="2">
+            {!item.seen && <Box style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--accent-9)', flexShrink: 0 }} />}
+            <Text
+              size="2"
+              weight={item.seen ? 'regular' : 'bold'}
+              style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            >
+              {item.from[0]?.name || item.from[0]?.address || '(unknown)'}
+            </Text>
+            <Badge color="gray" size="1" variant="soft" style={{ flexShrink: 0 }}>
+              {item.mailbox_name.split('/').pop()}
+            </Badge>
+          </Flex>
+          <Text
+            size="2"
+            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--gray-12)' }}
+          >
+            {item.subject || '(no subject)'}
+          </Text>
+        </Flex>
+        <Text size="1" color="gray" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+          {formatDate(item.date)}
+        </Text>
+      </Flex>
+    </Box>
+  )
+}

@@ -554,6 +554,22 @@ export default function Sidebar() {
       <Separator size="4" />
 
       <Flex direction="column" gap="1">
+        <NavLink to="/search" style={{ textDecoration: 'none' }}>
+          {({ isActive }) => (
+            <Box
+              style={{
+                borderRadius: 'var(--radius-2)',
+                background: isActive ? 'var(--accent-3)' : 'transparent',
+                padding: '2px var(--space-2)',
+                cursor: 'pointer',
+              }}
+            >
+              <Text size="1" style={{ color: isActive ? 'var(--accent-11)' : 'var(--gray-11)' }}>
+                🔍 Search
+              </Text>
+            </Box>
+          )}
+        </NavLink>
         <NavLink to="/accounts" style={{ textDecoration: 'none' }}>
           {({ isActive }) => (
             <Box

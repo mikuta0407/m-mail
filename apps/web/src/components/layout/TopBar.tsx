@@ -40,6 +40,14 @@ export default function TopBar() {
       <Text size="4" weight="bold" style={{ color: 'white' }}>{appName}</Text>
 
       <Flex align="center" gap="2">
+        <Button
+          variant="ghost"
+          style={{ cursor: 'pointer', color: 'white' }}
+          onClick={() => navigate('/search')}
+          title="Search"
+        >
+          🔍
+        </Button>
         <DropdownMenu.Root>
           <DropdownMenu.Trigger>
             <Button variant="ghost" style={{ cursor: 'pointer' }}>

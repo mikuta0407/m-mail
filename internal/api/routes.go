@@ -65,6 +65,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	sendH := handler.NewSendHandler(deps.DB, deps.Sessions, deps.Manager)
 	settingsH := handler.NewSettingsHandler(deps.DB, deps.Sessions, deps.Manager)
 	sigH := handler.NewSignatureHandler(deps.DB, deps.Sessions)
+	searchH := handler.NewSearchHandler(deps.DB, deps.Sessions, deps.Manager)
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	requireAuth := apimiddleware.RequireAuth(deps.Sessions)
 
@@ -120,6 +121,9 @@ func NewRouter(deps RouterDeps) http.Handler {
 			r.Post("/signatures", sigH.Create)
 			r.Put("/signatures/{sigID}", sigH.Update)
 			r.Delete("/signatures/{sigID}", sigH.Delete)
+
+			// Search
+			r.Get("/search", searchH.Search)
 
 			// SSE
 			r.Get("/events", handler.SSEEventsHandler(deps.Sessions, deps.Broker))

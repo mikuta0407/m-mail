@@ -1,0 +1,142 @@
+package handler
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/mikuta0407/m-mail/internal/auth"
+	imappkg "github.com/mikuta0407/m-mail/internal/imap"
+	"github.com/mikuta0407/m-mail/internal/storage/db"
+)
+
+type SearchHandler struct {
+	db       *db.DB
+	sessions *auth.SessionStore
+	manager  *imappkg.AccountManager
+}
+
+func NewSearchHandler(database *db.DB, sessions *auth.SessionStore, manager *imappkg.AccountManager) *SearchHandler {
+	return &SearchHandler{db: database, sessions: sessions, manager: manager}
+}
+
+type searchResultItem struct {
+	MailboxID   string            `json:"mailbox_id"`
+	MailboxName string            `json:"mailbox_name"`
+	AccountID   string            `json:"account_id"`
+	UID         uint32            `json:"uid"`
+	Subject     string            `json:"subject"`
+	From        []imappkg.Address `json:"from"`
+	To          []imappkg.Address `json:"to"`
+	Date        time.Time         `json:"date"`
+	Flags       []string          `json:"flags"`
+	Size        int64             `json:"size"`
+	Seen        bool              `json:"seen"`
+}
+
+// Search handles GET /api/search
+// Query params: account_id, mailbox_id (optional), q, from, subject, to, since, before (RFC3339 dates)
+func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+
+	accountID := r.URL.Query().Get("account_id")
+	if accountID == "" {
+		writeError(w, http.StatusBadRequest, "account_id is required", "BAD_REQUEST")
+		return
+	}
+
+	// Verify user owns this account
+	if _, err := h.db.GetAccount(r.Context(), userID, accountID); err != nil {
+		writeError(w, http.StatusNotFound, "account not found", "NOT_FOUND")
+		return
+	}
+
+	crit := imappkg.SearchCriteria{
+		Query:   r.URL.Query().Get("q"),
+		From:    r.URL.Query().Get("from"),
+		Subject: r.URL.Query().Get("subject"),
+		To:      r.URL.Query().Get("to"),
+	}
+
+	if s := r.URL.Query().Get("since"); s != "" {
+		if t, err := time.Parse(time.DateOnly, s); err == nil {
+			crit.Since = t
+		}
+	}
+	if b := r.URL.Query().Get("before"); b != "" {
+		if t, err := time.Parse(time.DateOnly, b); err == nil {
+			// Add one day so "before 2024-01-10" means up to end of Jan 9
+			crit.Before = t.AddDate(0, 0, 1)
+		}
+	}
+
+	// At least one criterion required
+	if crit.Query == "" && crit.From == "" && crit.Subject == "" && crit.To == "" && crit.Since.IsZero() && crit.Before.IsZero() {
+		writeError(w, http.StatusBadRequest, "at least one search criterion is required", "BAD_REQUEST")
+		return
+	}
+
+	client := h.manager.GetOpClient(accountID)
+	if client == nil {
+		writeError(w, http.StatusServiceUnavailable, "account not connected", "ACCOUNT_NOT_CONNECTED")
+		return
+	}
+
+	specificMailboxID := r.URL.Query().Get("mailbox_id")
+
+	var mailboxes []db.Mailbox
+	if specificMailboxID != "" {
+		mb, err := h.db.GetMailboxByID(r.Context(), specificMailboxID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "mailbox not found", "NOT_FOUND")
+			return
+		}
+		if mb.AccountID != accountID {
+			writeError(w, http.StatusForbidden, "forbidden", "FORBIDDEN")
+			return
+		}
+		mailboxes = []db.Mailbox{mb}
+	} else {
+		var err error
+		mailboxes, err = h.db.ListMailboxes(r.Context(), accountID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+	}
+
+	var results []searchResultItem
+	for _, mb := range mailboxes {
+		headers, err := imappkg.SearchMessages(r.Context(), client, mb.Name, crit)
+		if err != nil {
+			// Skip mailboxes that fail (e.g. not selectable)
+			continue
+		}
+		for _, h := range headers {
+			results = append(results, searchResultItem{
+				MailboxID:   mb.ID,
+				MailboxName: mb.Name,
+				AccountID:   accountID,
+				UID:         h.UID,
+				Subject:     h.Subject,
+				From:        h.From,
+				To:          h.To,
+				Date:        h.Date,
+				Flags:       h.Flags,
+				Size:        h.Size,
+				Seen:        h.Seen,
+			})
+		}
+	}
+
+	// Sort all results by date desc
+	for i := 1; i < len(results); i++ {
+		for j := i; j > 0 && results[j].Date.After(results[j-1].Date); j-- {
+			results[j], results[j-1] = results[j-1], results[j]
+		}
+	}
+
+	if results == nil {
+		results = []searchResultItem{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results, "total": len(results)})
+}

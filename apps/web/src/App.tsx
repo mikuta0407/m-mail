@@ -10,6 +10,7 @@ import RegisterPage from './pages/RegisterPage'
 import MailboxPage from './pages/MailboxPage'
 import SettingsPage from './pages/SettingsPage'
 import AccountsPage from './pages/AccountsPage'
+import SearchPage from './pages/SearchPage'
 
 function AuthGate({ children }: { children: React.ReactNode }) {
   const { user, setUser } = useApp()
@@ -64,6 +65,7 @@ export default function App() {
         <Route path="mailbox/:accountId/:mailboxId/:uid" element={<MailboxPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="accounts" element={<AccountsPage />} />
+        <Route path="search" element={<SearchPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
