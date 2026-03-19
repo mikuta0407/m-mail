@@ -1,18 +1,16 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { useParams } from 'react-router-dom'
+import { useParams, useNavigate } from 'react-router-dom'
 import { Flex, Box, Text, IconButton } from '@radix-ui/themes'
 import MessageList from '../components/mailbox/MessageList'
 import MessageView from '../components/message/MessageView'
 import { useApp } from '../store/AppContext'
 
 export default function MailboxPage() {
-  const { accountId = '', mailboxId = '' } = useParams()
+  const { accountId = '', mailboxId = '', uid: uidParam } = useParams()
+  const navigate = useNavigate()
   const { layoutMode } = useApp()
 
-  // Per-mailbox selected UID: preserved when paging within same mailbox,
-  // cleared only when switching to a different mailbox.
-  const [selectedUids, setSelectedUids] = useState<Record<string, number | null>>({})
-  const selectedUid = selectedUids[mailboxId] ?? null
+  const selectedUid = uidParam ? parseInt(uidParam, 10) : null
 
   // Per-mailbox page: reset to 1 when switching to a different mailbox.
   const [pages, setPages] = useState<Record<string, number>>({})
@@ -22,14 +20,10 @@ export default function MailboxPage() {
   const prevMailboxId = useRef(mailboxId)
   useEffect(() => {
     if (prevMailboxId.current !== mailboxId) {
-      // Reset page when switching folders (bug fix J-3)
       setPages((prev) => ({ ...prev, [mailboxId]: 1 }))
       prevMailboxId.current = mailboxId
     }
   }, [mailboxId])
-
-  // two-pane-switch: show list or detail
-  const [switchView, setSwitchView] = useState<'list' | 'detail'>('list')
 
   // two-pane-split: draggable divider position (percent of total height)
   const [splitPercent, setSplitPercent] = useState(40)
@@ -57,18 +51,16 @@ export default function MailboxPage() {
       window.removeEventListener('mouseup', onSplitMouseUp)
     }
   }, [onSplitMouseMove, onSplitMouseUp])
-  useEffect(() => {
-    // Reset to list view when changing folders
-    setSwitchView('list')
-  }, [mailboxId])
 
   function handleSelect(uid: number) {
-    setSelectedUids((prev) => ({ ...prev, [mailboxId]: uid }))
-    if (layoutMode === 'two-pane-switch') setSwitchView('detail')
+    navigate(`/mailbox/${accountId}/${mailboxId}/${uid}`)
+  }
+
+  function handleBack() {
+    navigate(`/mailbox/${accountId}/${mailboxId}`)
   }
 
   function handlePageChange(p: number) {
-    // Bug fix J-2: do NOT clear selectedUid when paging (same mailbox)
     setPages((prev) => ({ ...prev, [mailboxId]: p }))
   }
 
@@ -111,7 +103,7 @@ export default function MailboxPage() {
   if (layoutMode === 'two-pane-switch') {
     return (
       <Box style={{ height: '100%', overflow: 'hidden' }}>
-        {switchView === 'list' || selectedUid === null ? (
+        {selectedUid === null ? (
           <MessageList
             accountId={accountId}
             mailboxId={mailboxId}
@@ -127,7 +119,7 @@ export default function MailboxPage() {
               <IconButton
                 variant="ghost"
                 size="1"
-                onClick={() => setSwitchView('list')}
+                onClick={handleBack}
                 title="Back to list"
               >
                 ←

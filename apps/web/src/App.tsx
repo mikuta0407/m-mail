@@ -66,6 +66,7 @@ export default function App() {
       >
         <Route index element={<Navigate to="/accounts" replace />} />
         <Route path="mailbox/:accountId/:mailboxId" element={<MailboxPage />} />
+        <Route path="mailbox/:accountId/:mailboxId/:uid" element={<MailboxPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="accounts" element={<AccountsPage />} />
       </Route>
