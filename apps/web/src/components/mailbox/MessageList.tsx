@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Flex, Box, Text, Badge, Spinner, IconButton, ContextMenu } from '@radix-ui/themes'
 import { useDraggable } from '@dnd-kit/core'
@@ -67,19 +67,24 @@ function DraggableMessageRow({
   otherMailboxes,
   isSent,
   selected,
+  checked,
   viewMode,
   onClick,
+  onCheck,
 }: {
   msg: MessageHeader
   mailboxId: string
   otherMailboxes: Mailbox[]
   isSent: boolean
   selected: boolean
+  checked: boolean
   viewMode: ListViewMode
   onClick: () => void
+  onCheck: (e: React.MouseEvent) => void
 }) {
   const queryClient = useQueryClient()
   const { openCompose } = useApp()
+  const [hovered, setHovered] = useState(false)
 
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: `msg-${msg.uid}`,
@@ -132,6 +137,23 @@ function DraggableMessageRow({
   const rowBg = selected ? 'var(--accent-2)' : isSeen ? 'transparent' : 'var(--blue-1)'
   const rowBorderLeft = selected ? '3px solid var(--accent-9)' : '3px solid transparent'
 
+  const checkboxEl = (
+    <input
+      type="checkbox"
+      checked={checked}
+      onChange={() => {}}
+      onClick={(e) => { e.stopPropagation(); onCheck(e) }}
+      style={{
+        opacity: checked || hovered ? 1 : 0,
+        cursor: 'pointer',
+        width: 14,
+        height: 14,
+        flexShrink: 0,
+        accentColor: 'var(--accent-9)',
+      }}
+    />
+  )
+
   return (
     <ContextMenu.Root>
       <ContextMenu.Trigger>
@@ -147,14 +169,17 @@ function DraggableMessageRow({
             style={{
               cursor: 'pointer',
               borderBottom: '1px solid var(--gray-4)',
-              background: rowBg,
+              background: checked ? 'var(--accent-3)' : rowBg,
               borderLeft: rowBorderLeft,
               opacity: isDragging ? 0.4 : 1,
               height: 30,
               minHeight: 30,
             }}
             onClick={onClick}
+            onMouseEnter={() => setHovered(true)}
+            onMouseLeave={() => setHovered(false)}
           >
+            {checkboxEl}
             <Text size="1" style={{ color: isFlagged ? 'var(--amber-9)' : 'var(--gray-6)', flexShrink: 0 }}>★</Text>
             <Text
               size="1"
@@ -180,37 +205,42 @@ function DraggableMessageRow({
             ref={setNodeRef}
             {...attributes}
             {...listeners}
-            direction="column"
-            gap="1"
-            px="3"
+            align="center"
+            gap="2"
+            px="2"
             py="2"
             onClick={onClick}
             style={{
               cursor: 'pointer',
               borderBottom: '1px solid var(--gray-4)',
-              background: rowBg,
+              background: checked ? 'var(--accent-3)' : rowBg,
               borderLeft: rowBorderLeft,
               opacity: isDragging ? 0.4 : 1,
             }}
+            onMouseEnter={() => setHovered(true)}
+            onMouseLeave={() => setHovered(false)}
           >
-            <Flex justify="between" align="center">
+            {checkboxEl}
+            <Flex direction="column" gap="1" style={{ flex: 1, minWidth: 0 }}>
+              <Flex justify="between" align="center">
+                <Text
+                  size="2"
+                  weight={isSeen ? 'regular' : 'bold'}
+                  style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 180 }}
+                >
+                  {fromName}
+                </Text>
+                <Text size="1" color="gray">{formatDate(msg.date)}</Text>
+              </Flex>
               <Text
                 size="2"
-                weight={isSeen ? 'regular' : 'bold'}
-                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 180 }}
+                weight={isSeen ? 'regular' : 'medium'}
+                color={isSeen ? 'gray' : undefined}
+                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
               >
-                {fromName}
+                {msg.subject || '(no subject)'}
               </Text>
-              <Text size="1" color="gray">{formatDate(msg.date)}</Text>
             </Flex>
-            <Text
-              size="2"
-              weight={isSeen ? 'regular' : 'medium'}
-              color={isSeen ? 'gray' : undefined}
-              style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-            >
-              {msg.subject || '(no subject)'}
-            </Text>
           </Flex>
         )}
       </ContextMenu.Trigger>
@@ -302,6 +332,8 @@ function SortButton({
 
 export default function MessageList({ accountId, mailboxId, selectedUid, onSelect, page, onPageChange }: Props) {
   const queryClient = useQueryClient()
+  const { checkedUids, toggleCheck, rangeCheck, clearChecked } = useApp()
+  const lastCheckedUid = useRef<number | null>(null)
 
   const [sortField, setSortField] = useState<SortField>(() =>
     loadPref<SortField>('msgSortField', 'date', ['date', 'subject', 'from'])
@@ -331,6 +363,8 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     setViewMode(mode)
     localStorage.setItem('msgViewMode', mode)
   }, [])
+
+  const messagesRef = useRef<MessageHeader[]>([])
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ['messages', mailboxId, page],
@@ -380,6 +414,24 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
   const pageSize = data?.page_size ?? 50
   const totalPages = Math.ceil(total / pageSize)
   const messages = sortMessages(rawMessages, sortField, sortDir)
+  messagesRef.current = messages
+
+  const checkedSet = checkedUids.get(mailboxId) ?? new Set<number>()
+
+  function handleCheck(uid: number, e: React.MouseEvent) {
+    if (e.shiftKey && lastCheckedUid.current !== null) {
+      const msgs = messagesRef.current
+      const idx1 = msgs.findIndex((m) => m.uid === lastCheckedUid.current)
+      const idx2 = msgs.findIndex((m) => m.uid === uid)
+      if (idx1 !== -1 && idx2 !== -1) {
+        const [lo, hi] = idx1 < idx2 ? [idx1, idx2] : [idx2, idx1]
+        rangeCheck(mailboxId, msgs.slice(lo, hi + 1).map((m) => m.uid))
+      }
+    } else {
+      toggleCheck(mailboxId, uid)
+    }
+    lastCheckedUid.current = uid
+  }
 
   return (
     <Flex direction="column" style={{ height: '100%', overflow: 'hidden' }}>
@@ -390,12 +442,26 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
         px="2"
         style={{ borderBottom: '1px solid var(--gray-4)', flexShrink: 0, height: 32 }}
       >
-        {/* Sort buttons */}
+        {/* Sort buttons / selection count */}
         <Flex align="center" gap="1">
-          <Text size="1" color="gray" style={{ marginRight: 2 }}>Sort:</Text>
-          <SortButton label="Date"    field="date"    current={sortField} dir={sortDir} onClick={handleSort} />
-          <SortButton label="From"    field="from"    current={sortField} dir={sortDir} onClick={handleSort} />
-          <SortButton label="Subject" field="subject" current={sortField} dir={sortDir} onClick={handleSort} />
+          {checkedSet.size > 0 ? (
+            <>
+              <Text size="1" color="blue" weight="medium">{checkedSet.size} selected</Text>
+              <button
+                onClick={() => clearChecked(mailboxId)}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '0 4px', fontSize: 11, color: 'var(--gray-10)' }}
+              >
+                ✕ Clear
+              </button>
+            </>
+          ) : (
+            <>
+              <Text size="1" color="gray" style={{ marginRight: 2 }}>Sort:</Text>
+              <SortButton label="Date"    field="date"    current={sortField} dir={sortDir} onClick={handleSort} />
+              <SortButton label="From"    field="from"    current={sortField} dir={sortDir} onClick={handleSort} />
+              <SortButton label="Subject" field="subject" current={sortField} dir={sortDir} onClick={handleSort} />
+            </>
+          )}
         </Flex>
 
         <Flex align="center" gap="1">
@@ -465,8 +531,10 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
               otherMailboxes={otherMailboxes}
               isSent={currentIsSent}
               selected={msg.uid === selectedUid}
+              checked={checkedSet.has(msg.uid)}
               viewMode={viewMode}
               onClick={() => onSelect(msg.uid)}
+              onCheck={(e) => handleCheck(msg.uid, e)}
             />
           ))
         )}

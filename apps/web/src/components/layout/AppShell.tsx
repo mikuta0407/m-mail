@@ -20,7 +20,7 @@ import { moveMessage } from '../../api/messages'
 import ComposeModal from '../compose/ComposeModal'
 
 export default function AppShell() {
-  const { user, compose } = useApp()
+  const { user, compose, checkedUids, clearChecked } = useApp()
   const queryClient = useQueryClient()
 
   const { data: notifPrefs = [] } = useQuery({
@@ -36,11 +36,12 @@ export default function AppShell() {
   )
 
   const moveMutation = useMutation({
-    mutationFn: ({ uid, sourceMailboxId, targetMailboxId }: { uid: number; sourceMailboxId: string; targetMailboxId: string }) =>
-      moveMessage(sourceMailboxId, uid, targetMailboxId),
+    mutationFn: ({ uids, sourceMailboxId, targetMailboxId }: { uids: number[]; sourceMailboxId: string; targetMailboxId: string }) =>
+      Promise.all(uids.map((uid) => moveMessage(sourceMailboxId, uid, targetMailboxId))),
     onSuccess: (_, vars) => {
       queryClient.invalidateQueries({ queryKey: ['messages', vars.sourceMailboxId] })
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      clearChecked(vars.sourceMailboxId)
     },
   })
 
@@ -70,7 +71,12 @@ export default function AppShell() {
       const targetMailboxId = String(over.id)
       // Only move if dropped on a different mailbox (not another message)
       if (targetMailboxId && targetMailboxId !== sourceMailboxId && !targetMailboxId.startsWith('msg-')) {
-        moveMutation.mutate({ uid, sourceMailboxId, targetMailboxId })
+        const checked = checkedUids.get(sourceMailboxId)
+        // If the dragged message is part of a multi-selection, move all checked
+        const uids = checked && checked.has(uid) && checked.size > 1
+          ? Array.from(checked)
+          : [uid]
+        moveMutation.mutate({ uids, sourceMailboxId, targetMailboxId })
       }
     }
   }

@@ -39,6 +39,11 @@ interface AppContextValue {
   setLayoutMode: (mode: LayoutMode) => void
   colorScheme: ColorScheme
   setColorScheme: (scheme: ColorScheme) => void
+  // Multi-select: mailboxId → Set of checked UIDs
+  checkedUids: Map<string, Set<number>>
+  toggleCheck: (mailboxId: string, uid: number) => void
+  rangeCheck: (mailboxId: string, uids: number[]) => void
+  clearChecked: (mailboxId: string) => void
 }
 
 const AppContext = createContext<AppContextValue | null>(null)
@@ -65,6 +70,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([])
   const [layoutMode, setLayoutModeState] = useState<LayoutMode>(loadLayoutMode)
   const [colorScheme, setColorSchemeState] = useState<ColorScheme>(loadColorScheme)
+  const [checkedUids, setCheckedUids] = useState<Map<string, Set<number>>>(new Map())
 
   const openCompose = useCallback((opts: Partial<Omit<ComposeState, 'open'>> = {}) => {
     setCompose({ open: true, accountId: opts.accountId ?? '', ...opts })
@@ -100,6 +106,38 @@ export function AppProvider({ children }: { children: ReactNode }) {
     localStorage.setItem('colorScheme', scheme)
   }, [])
 
+  const toggleCheck = useCallback((mailboxId: string, uid: number) => {
+    setCheckedUids((prev) => {
+      const next = new Map(prev)
+      const set = new Set(next.get(mailboxId) ?? [])
+      if (set.has(uid)) {
+        set.delete(uid)
+      } else {
+        set.add(uid)
+      }
+      next.set(mailboxId, set)
+      return next
+    })
+  }, [])
+
+  const rangeCheck = useCallback((mailboxId: string, uids: number[]) => {
+    setCheckedUids((prev) => {
+      const next = new Map(prev)
+      const set = new Set(next.get(mailboxId) ?? [])
+      for (const uid of uids) set.add(uid)
+      next.set(mailboxId, set)
+      return next
+    })
+  }, [])
+
+  const clearChecked = useCallback((mailboxId: string) => {
+    setCheckedUids((prev) => {
+      const next = new Map(prev)
+      next.delete(mailboxId)
+      return next
+    })
+  }, [])
+
   return (
     <AppContext.Provider value={{
       user, setUser,
@@ -107,6 +145,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts, addToast, removeToast,
       layoutMode, setLayoutMode,
       colorScheme, setColorScheme,
+      checkedUids, toggleCheck, rangeCheck, clearChecked,
     }}>
       {children}
     </AppContext.Provider>
