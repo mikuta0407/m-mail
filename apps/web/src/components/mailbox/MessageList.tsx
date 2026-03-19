@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from 'react'
+import { useState, useCallback, useRef, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Flex, Box, Text, Badge, Spinner, IconButton, ContextMenu } from '@radix-ui/themes'
 import { useDraggable } from '@dnd-kit/core'
@@ -334,6 +334,15 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
   const queryClient = useQueryClient()
   const { checkedUids, toggleCheck, rangeCheck, clearChecked } = useApp()
   const lastCheckedUid = useRef<number | null>(null)
+  const prevMailboxIdRef = useRef(mailboxId)
+
+  useEffect(() => {
+    if (prevMailboxIdRef.current !== mailboxId) {
+      clearChecked(prevMailboxIdRef.current)
+      lastCheckedUid.current = null
+      prevMailboxIdRef.current = mailboxId
+    }
+  }, [mailboxId, clearChecked])
 
   const [sortField, setSortField] = useState<SortField>(() =>
     loadPref<SortField>('msgSortField', 'date', ['date', 'subject', 'from'])
