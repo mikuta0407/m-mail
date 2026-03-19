@@ -27,8 +27,9 @@ function formatDate(dateStr: string): string {
     d.getFullYear() === now.getFullYear() &&
     d.getMonth() === now.getMonth() &&
     d.getDate() === now.getDate()
-  if (isToday) return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  const timeStr = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+  if (isToday) return timeStr
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + timeStr
 }
 
 function isSentMailbox(mailboxes: Mailbox[], mailboxId: string): boolean {
@@ -376,8 +377,8 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
   const messagesRef = useRef<MessageHeader[]>([])
 
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['messages', mailboxId, page],
-    queryFn: () => listMessages(mailboxId, { page }),
+    queryKey: ['messages', mailboxId, page, sortField, sortDir],
+    queryFn: () => listMessages(mailboxId, { page, sort: sortField, dir: sortDir }),
     placeholderData: (prev) => prev,
     // Poll every 5 minutes so folders without IDLE also get fresh mail.
     // Disabled in background tabs to avoid unnecessary traffic.
@@ -418,13 +419,11 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     )
   }
 
-  const rawMessages = data?.messages ?? []
+  const messages = data?.messages ?? []
   const total = data?.total ?? 0
   const pageSize = data?.page_size ?? 50
   const totalPages = Math.ceil(total / pageSize)
-  const messages = sortMessages(rawMessages, sortField, sortDir)
   messagesRef.current = messages
-
   const checkedSet = checkedUids.get(mailboxId) ?? new Set<number>()
 
   function handleCheck(uid: number, e: React.MouseEvent) {

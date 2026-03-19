@@ -10,6 +10,8 @@ export interface ListMessagesParams {
   page?: number
   limit?: number
   q?: string
+  sort?: 'date' | 'from' | 'subject'
+  dir?: 'asc' | 'desc'
 }
 
 export function listMessages(
@@ -20,6 +22,8 @@ export function listMessages(
   if (params.page != null) query.set('page', String(params.page))
   if (params.limit != null) query.set('limit', String(params.limit))
   if (params.q) query.set('q', params.q)
+  if (params.sort) query.set('sort', params.sort)
+  if (params.dir) query.set('dir', params.dir)
   const qs = query.toString()
   return apiFetch(`/api/mailboxes/${mailboxID}/messages${qs ? `?${qs}` : ''}`)
 }

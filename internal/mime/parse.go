@@ -8,8 +8,9 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/emersion/go-message/charset" // registers charset decoders (Shift_JIS, EUC-JP, ISO-2022-JP, etc.)
+	_ "github.com/emersion/go-message/charset" // registers charset decoders for go-message
 	"github.com/emersion/go-message/mail"
+	"golang.org/x/net/html/charset"
 )
 
 // Address is an email address with optional display name.
@@ -220,7 +221,7 @@ func parseContentDisposition(raw string) (string, map[string]string) {
 }
 
 func decodeRFC2047(s string) string {
-	dec := mime.WordDecoder{}
+	dec := mime.WordDecoder{CharsetReader: charset.NewReaderLabel}
 	decoded, err := dec.DecodeHeader(s)
 	if err != nil {
 		return s

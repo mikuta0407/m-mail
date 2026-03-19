@@ -5,6 +5,11 @@ import MessageList from '../components/mailbox/MessageList'
 import MessageView from '../components/message/MessageView'
 import { useApp } from '../store/AppContext'
 
+function loadListWidth(): number {
+  const saved = parseFloat(localStorage.getItem('threePane.listWidth') ?? '')
+  return isNaN(saved) ? 25 : Math.min(50, Math.max(15, saved))
+}
+
 export default function MailboxPage() {
   const { accountId = '', mailboxId = '', uid: uidParam } = useParams()
   const navigate = useNavigate()
@@ -25,6 +30,26 @@ export default function MailboxPage() {
     }
   }, [mailboxId])
 
+  // three-pane: draggable vertical divider (percent of total width)
+  const [listWidthPct, setListWidthPct] = useState(loadListWidth)
+  const threePaneRef = useRef<HTMLDivElement>(null)
+  const isDraggingVert = useRef(false)
+
+  const onVertMouseMove = useCallback((e: MouseEvent) => {
+    if (!isDraggingVert.current || !threePaneRef.current) return
+    const rect = threePaneRef.current.getBoundingClientRect()
+    const pct = ((e.clientX - rect.left) / rect.width) * 100
+    const clamped = Math.min(50, Math.max(15, pct))
+    setListWidthPct(clamped)
+    localStorage.setItem('threePane.listWidth', String(clamped))
+  }, [])
+
+  const onVertMouseUp = useCallback(() => {
+    isDraggingVert.current = false
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+  }, [])
+
   // two-pane-split: draggable divider position (percent of total height)
   const [splitPercent, setSplitPercent] = useState(40)
   const splitContainerRef = useRef<HTMLDivElement>(null)
@@ -44,13 +69,17 @@ export default function MailboxPage() {
   }, [])
 
   useEffect(() => {
+    window.addEventListener('mousemove', onVertMouseMove)
+    window.addEventListener('mouseup', onVertMouseUp)
     window.addEventListener('mousemove', onSplitMouseMove)
     window.addEventListener('mouseup', onSplitMouseUp)
     return () => {
+      window.removeEventListener('mousemove', onVertMouseMove)
+      window.removeEventListener('mouseup', onVertMouseUp)
       window.removeEventListener('mousemove', onSplitMouseMove)
       window.removeEventListener('mouseup', onSplitMouseUp)
     }
-  }, [onSplitMouseMove, onSplitMouseUp])
+  }, [onVertMouseMove, onVertMouseUp, onSplitMouseMove, onSplitMouseUp])
 
   function handleSelect(uid: number) {
     navigate(`/mailbox/${accountId}/${mailboxId}/${uid}`)
@@ -75,8 +104,8 @@ export default function MailboxPage() {
   // ── three-pane (default) ──────────────────────────────────────────────────
   if (layoutMode === 'three-pane') {
     return (
-      <Flex style={{ height: '100%', overflow: 'hidden' }}>
-        <Box style={{ width: 300, minWidth: 300, borderRight: '1px solid var(--gray-4)', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+      <Flex ref={threePaneRef} style={{ height: '100%', overflow: 'hidden' }}>
+        <Box style={{ width: `${listWidthPct}%`, minWidth: 180, overflow: 'hidden', display: 'flex', flexDirection: 'column', flexShrink: 0 }}>
           <MessageList
             accountId={accountId}
             mailboxId={mailboxId}
@@ -86,6 +115,24 @@ export default function MailboxPage() {
             onPageChange={handlePageChange}
           />
         </Box>
+        {/* Draggable vertical divider */}
+        <Box
+          onMouseDown={(e) => {
+            e.preventDefault()
+            isDraggingVert.current = true
+            document.body.style.cursor = 'col-resize'
+            document.body.style.userSelect = 'none'
+          }}
+          style={{
+            width: 5,
+            background: 'var(--gray-5)',
+            cursor: 'col-resize',
+            flexShrink: 0,
+            transition: 'background 0.1s',
+          }}
+          onMouseEnter={(e) => { (e.target as HTMLElement).style.background = 'var(--accent-6)' }}
+          onMouseLeave={(e) => { if (!isDraggingVert.current) (e.target as HTMLElement).style.background = 'var(--gray-5)' }}
+        />
         <Box style={{ flex: 1, overflow: 'hidden' }}>
           {selectedUid !== null ? (
             <MessageView key={`${mailboxId}-${selectedUid}`} mailboxId={mailboxId} uid={selectedUid} accountId={accountId} />

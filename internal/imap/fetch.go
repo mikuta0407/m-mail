@@ -10,6 +10,7 @@ import (
 
 	imap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+	"golang.org/x/net/html/charset"
 )
 
 // Address is an email address with optional display name.
@@ -30,10 +31,18 @@ type MessageHeader struct {
 	Seen    bool      `json:"seen"`
 }
 
-// FetchHeaders retrieves a paginated list of message headers from a mailbox,
-// sorted newest-first (descending UID). page is 1-based.
-// Returns the slice of headers and the total message count.
-func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page, pageSize int) ([]MessageHeader, int, error) {
+// FetchHeaders retrieves a paginated list of message headers from a mailbox.
+// sortField: "date" | "from" | "subject" (default "date")
+// sortDir:   "asc"  | "desc"             (default "desc")
+// page is 1-based. Returns the slice of headers and the total message count.
+func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page, pageSize int, sortField, sortDir string) ([]MessageHeader, int, error) {
+	if sortField == "" {
+		sortField = "date"
+	}
+	if sortDir == "" {
+		sortDir = "desc"
+	}
+
 	var headers []MessageHeader
 	var total int
 
@@ -53,7 +62,65 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 			return nil
 		}
 
-		// allUIDs is ascending; paginate from the tail for newest-first
+		// For from/subject sorts, fetch all envelopes first to sort globally.
+		// For date sort, UID order ≈ date order so we can skip this.
+		var sortedUIDs []imap.UID
+		if sortField == "date" {
+			// UID ascending == date ascending (approximately)
+			if sortDir == "desc" {
+				// reverse: newest first
+				sortedUIDs = make([]imap.UID, len(allUIDs))
+				for i, uid := range allUIDs {
+					sortedUIDs[len(allUIDs)-1-i] = uid
+				}
+			} else {
+				sortedUIDs = allUIDs
+			}
+		} else {
+			// Fetch ENVELOPE for all UIDs to sort globally
+			var allSet imap.UIDSet
+			for _, uid := range allUIDs {
+				allSet.AddNum(uid)
+			}
+			allMsgs, err := c.Fetch(allSet, &imap.FetchOptions{
+				UID:      true,
+				Envelope: true,
+			}).Collect()
+			if err != nil {
+				return fmt.Errorf("uid fetch envelopes: %w", err)
+			}
+
+			entries := make([]envEntry, 0, len(allMsgs))
+			for _, m := range allMsgs {
+				var key string
+				if m.Envelope != nil {
+					switch sortField {
+					case "from":
+						if len(m.Envelope.From) > 0 {
+							a := m.Envelope.From[0]
+							if a.Name != "" {
+								key = strings.ToLower(decodeHeader(a.Name))
+							} else {
+								key = strings.ToLower(a.Mailbox + "@" + a.Host)
+							}
+						}
+					case "subject":
+						key = strings.ToLower(decodeHeader(m.Envelope.Subject))
+					}
+				}
+				entries = append(entries, envEntry{uid: m.UID, key: key})
+			}
+
+			// Stable sort by key
+			sortEntries(entries, sortDir)
+
+			sortedUIDs = make([]imap.UID, len(entries))
+			for i, e := range entries {
+				sortedUIDs[i] = e.uid
+			}
+		}
+
+		// Paginate the sorted UID list
 		start := (page - 1) * pageSize
 		if start >= total {
 			return nil
@@ -62,21 +129,14 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 		if end > total {
 			end = total
 		}
-
-		pageUIDs := make([]imap.UID, 0, end-start)
-		for i := total - 1 - start; i >= total-end && i >= 0; i-- {
-			pageUIDs = append(pageUIDs, allUIDs[i])
-		}
-		if len(pageUIDs) == 0 {
-			return nil
-		}
+		pageUIDs := sortedUIDs[start:end]
 
 		var uidSet imap.UIDSet
 		for _, uid := range pageUIDs {
 			uidSet.AddNum(uid)
 		}
 
-		// Passing a UIDSet to Fetch makes it issue a UID FETCH command
+		// Fetch full data for the page
 		msgs, err := c.Fetch(uidSet, &imap.FetchOptions{
 			UID:        true,
 			Flags:      true,
@@ -131,6 +191,45 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 		headers = []MessageHeader{}
 	}
 	return headers, total, err
+}
+
+type envEntry struct {
+	uid imap.UID
+	key string
+}
+
+func sortEntries(entries []envEntry, dir string) {
+	n := len(entries)
+	// simple insertion sort (stable, sufficient for typical mailbox sizes)
+	for i := 1; i < n; i++ {
+		for j := i; j > 0; j-- {
+			cmp := strings.Compare(entries[j].key, entries[j-1].key)
+			if dir == "asc" && cmp < 0 {
+				entries[j], entries[j-1] = entries[j-1], entries[j]
+			} else if dir == "desc" && cmp > 0 {
+				entries[j], entries[j-1] = entries[j-1], entries[j]
+			} else {
+				break
+			}
+		}
+	}
+}
+
+// FetchUnseenCount issues a STATUS command to retrieve the number of unseen
+// messages in the given mailbox. Returns -1 on error.
+func FetchUnseenCount(ctx context.Context, client *Client, mailboxName string) (int, error) {
+	var count int
+	err := client.Do(ctx, func(c *imapclient.Client) error {
+		data, err := c.Status(mailboxName, &imap.StatusOptions{NumUnseen: true}).Wait()
+		if err != nil {
+			return err
+		}
+		if data.NumUnseen != nil {
+			count = int(*data.NumUnseen)
+		}
+		return nil
+	})
+	return count, err
 }
 
 // FetchRaw fetches the full raw RFC822 bytes for a single message by UID.
@@ -270,7 +369,7 @@ func MarkAllRead(ctx context.Context, client *Client, mailboxName string) error 
 // go-imap/v2 may return raw encoded-words (e.g. =?UTF-8?B?...?=) depending
 // on the server implementation; this normalises them to UTF-8.
 func decodeHeader(s string) string {
-	dec := mime.WordDecoder{}
+	dec := mime.WordDecoder{CharsetReader: charset.NewReaderLabel}
 	decoded, err := dec.DecodeHeader(s)
 	if err != nil {
 		return s

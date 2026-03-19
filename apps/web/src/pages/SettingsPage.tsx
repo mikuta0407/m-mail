@@ -131,6 +131,7 @@ export default function SettingsPage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['signatures'] }),
   })
   const [editingSig, setEditingSig] = useState<Signature | null | 'new'>(null)
+  const [notifOpen, setNotifOpen] = useState(false)
 
   return (
     <Box p="5" style={{ maxWidth: 640, overflowY: 'auto', height: '100%' }}>
@@ -228,55 +229,67 @@ export default function SettingsPage() {
       <Separator size="4" my="4" />
 
       {/* ── Notifications ── */}
-      <Heading size="5" mb="2">Notifications</Heading>
-      <Text size="2" color="gray" as="p" mb="3">
-        Enable notifications per folder to receive alerts when new mail arrives.
-        Folders with notifications enabled are monitored in real-time via IMAP IDLE.
-      </Text>
-      {typeof Notification !== 'undefined' && Notification.permission === 'denied' && (
-        <Callout.Root color="red" mb="3" size="1">
-          <Callout.Text>
-            Desktop notification permission was denied. Please allow notifications for this site in your browser settings.
-          </Callout.Text>
-        </Callout.Root>
-      )}
-      {prefsLoading ? (
-        <Spinner size="2" />
-      ) : (
+      <Flex align="center" justify="between" mb={notifOpen ? '2' : '0'}>
+        <Heading size="5">Notifications</Heading>
+        <button
+          onClick={() => setNotifOpen((v) => !v)}
+          style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 13, color: 'var(--gray-10)', padding: '0 4px' }}
+        >
+          {notifOpen ? '▼' : '▶'}
+        </button>
+      </Flex>
+      {notifOpen && (
         <>
-          {prefs?.map((pref: NotificationPref) => (
-            <Box key={pref.mailbox_id} mb="4">
-              <Text weight="medium" size="3">{pref.mailbox_name}</Text>
-              <Separator size="4" my="2" />
-              <Flex direction="column" gap="3">
-                <Flex justify="between" align="center">
-                  <Box>
-                    <Text size="2" weight="medium">New mail notifications</Text>
-                    <Text size="1" color="gray">Get notified when new mail arrives</Text>
-                  </Box>
-                  <Switch
-                    checked={pref.notify_enabled}
-                    onCheckedChange={(checked) =>
-                      updatePrefMutation.mutate({ mailboxId: pref.mailbox_id, pref: { notify_enabled: checked, desktop_enabled: pref.desktop_enabled } })
-                    }
-                  />
-                </Flex>
-                <Flex justify="between" align="center">
-                  <Box>
-                    <Text size="2" weight="medium">Desktop notifications</Text>
-                    <Text size="1" color="gray">Browser desktop notifications (requires permission)</Text>
-                  </Box>
-                  <Switch
-                    checked={pref.desktop_enabled}
-                    disabled={!pref.notify_enabled}
-                    onCheckedChange={(checked) => handleDesktopToggle(pref, checked)}
-                  />
-                </Flex>
-              </Flex>
-            </Box>
-          ))}
-          {!prefs?.length && (
-            <Text color="gray">No mailboxes configured. Add a mail account first.</Text>
+          <Text size="2" color="gray" as="p" mb="3">
+            Enable notifications per folder to receive alerts when new mail arrives.
+            Folders with notifications enabled are monitored in real-time via IMAP IDLE.
+          </Text>
+          {typeof Notification !== 'undefined' && Notification.permission === 'denied' && (
+            <Callout.Root color="red" mb="3" size="1">
+              <Callout.Text>
+                Desktop notification permission was denied. Please allow notifications for this site in your browser settings.
+              </Callout.Text>
+            </Callout.Root>
+          )}
+          {prefsLoading ? (
+            <Spinner size="2" />
+          ) : (
+            <>
+              {prefs?.map((pref: NotificationPref) => (
+                <Box key={pref.mailbox_id} mb="4">
+                  <Text weight="medium" size="3">{pref.mailbox_name}</Text>
+                  <Separator size="4" my="2" />
+                  <Flex direction="column" gap="3">
+                    <Flex justify="between" align="center">
+                      <Box>
+                        <Text size="2" weight="medium">New mail notifications</Text>
+                        <Text size="1" color="gray">Get notified when new mail arrives</Text>
+                      </Box>
+                      <Switch
+                        checked={pref.notify_enabled}
+                        onCheckedChange={(checked) =>
+                          updatePrefMutation.mutate({ mailboxId: pref.mailbox_id, pref: { notify_enabled: checked, desktop_enabled: pref.desktop_enabled } })
+                        }
+                      />
+                    </Flex>
+                    <Flex justify="between" align="center">
+                      <Box>
+                        <Text size="2" weight="medium">Desktop notifications</Text>
+                        <Text size="1" color="gray">Browser desktop notifications (requires permission)</Text>
+                      </Box>
+                      <Switch
+                        checked={pref.desktop_enabled}
+                        disabled={!pref.notify_enabled}
+                        onCheckedChange={(checked) => handleDesktopToggle(pref, checked)}
+                      />
+                    </Flex>
+                  </Flex>
+                </Box>
+              ))}
+              {!prefs?.length && (
+                <Text color="gray">No mailboxes configured. Add a mail account first.</Text>
+              )}
+            </>
           )}
         </>
       )}

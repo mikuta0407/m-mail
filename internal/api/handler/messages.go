@@ -73,12 +73,19 @@ func (h *MessageHandler) List(w http.ResponseWriter, r *http.Request) {
 	if page < 1 {
 		page = 1
 	}
+	sortField := r.URL.Query().Get("sort")
+	sortDir := r.URL.Query().Get("dir")
 	const pageSize = 50
 
-	headers, total, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, page, pageSize)
+	headers, total, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, page, pageSize, sortField, sortDir)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "fetch failed: "+err.Error(), "FETCH_ERROR")
 		return
+	}
+
+	// Update cached unread count so the sidebar badge stays current.
+	if unseen, err := imappkg.FetchUnseenCount(r.Context(), client, mailbox.Name); err == nil {
+		_ = h.db.UpdateUnreadCount(r.Context(), mailboxID, unseen)
 	}
 
 	writeJSON(w, http.StatusOK, messageListResponse{
@@ -305,10 +312,13 @@ func (h *MessageHandler) Sync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Re-fetch latest headers to update unread counts
-	if _, _, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, 1, 1); err != nil {
+	// Re-fetch latest headers and update unread count.
+	if _, _, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, 1, 1, "date", "desc"); err != nil {
 		writeError(w, http.StatusInternalServerError, "sync failed: "+err.Error(), "SYNC_ERROR")
 		return
+	}
+	if unseen, err := imappkg.FetchUnseenCount(r.Context(), client, mailbox.Name); err == nil {
+		_ = h.db.UpdateUnreadCount(r.Context(), mailboxID, unseen)
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
