@@ -3,14 +3,14 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Box, Flex, Heading, Text, Switch, Separator, Spinner,
   Button, Dialog, TextField, TextArea, IconButton, Badge,
-  SegmentedControl,
+  SegmentedControl, Callout,
 } from '@radix-ui/themes'
 import { listNotificationPrefs, updateNotificationPref } from '../api/settings'
 import { listSignatures, createSignature, updateSignature, deleteSignature } from '../api/signatures'
 import type { Signature } from '../api/signatures'
 import type { NotificationPref } from '../api/types'
 import { useApp } from '../store/AppContext'
-import type { ColorScheme } from '../store/AppContext'
+import type { ColorScheme, LayoutMode } from '../store/AppContext'
 
 async function requestDesktopPermission(): Promise<boolean> {
   if (!('Notification' in window)) return false
@@ -92,9 +92,15 @@ function SignatureDialog({
 
 // ── Main settings page ───────────────────────────────────────────────────────
 
+const LAYOUT_OPTIONS: { mode: LayoutMode; label: string; description: string }[] = [
+  { mode: 'three-pane',      label: '3-pane',        description: 'Folder / List / Message side by side' },
+  { mode: 'two-pane-switch', label: '2-pane switch',  description: 'List and message switch views' },
+  { mode: 'two-pane-split',  label: '2-pane split',   description: 'List on top, message below' },
+]
+
 export default function SettingsPage() {
   const queryClient = useQueryClient()
-  const { colorScheme, setColorScheme } = useApp()
+  const { colorScheme, setColorScheme, layoutMode, setLayoutMode } = useApp()
 
   // Notifications
   const { data: prefs, isLoading: prefsLoading } = useQuery({
@@ -141,9 +147,27 @@ export default function SettingsPage() {
           onValueChange={(v) => setColorScheme(v as ColorScheme)}
           size="2"
         >
-          <SegmentedControl.Item value="light">☀️ Light</SegmentedControl.Item>
+          <SegmentedControl.Item value="light">Light</SegmentedControl.Item>
           <SegmentedControl.Item value="system">Auto</SegmentedControl.Item>
-          <SegmentedControl.Item value="dark">🌙 Dark</SegmentedControl.Item>
+          <SegmentedControl.Item value="dark">Dark</SegmentedControl.Item>
+        </SegmentedControl.Root>
+      </Flex>
+
+      <Flex align="center" justify="between" mb="2" mt="3">
+        <Box>
+          <Text size="2" weight="medium">Layout mode</Text>
+          <Text size="1" color="gray">
+            {LAYOUT_OPTIONS.find((o) => o.mode === layoutMode)?.description}
+          </Text>
+        </Box>
+        <SegmentedControl.Root
+          value={layoutMode}
+          onValueChange={(v) => setLayoutMode(v as LayoutMode)}
+          size="2"
+        >
+          {LAYOUT_OPTIONS.map(({ mode, label }) => (
+            <SegmentedControl.Item key={mode} value={mode}>{label}</SegmentedControl.Item>
+          ))}
         </SegmentedControl.Root>
       </Flex>
 
@@ -204,7 +228,18 @@ export default function SettingsPage() {
       <Separator size="4" my="4" />
 
       {/* ── Notifications ── */}
-      <Heading size="5" mb="3">Notifications</Heading>
+      <Heading size="5" mb="2">Notifications</Heading>
+      <Text size="2" color="gray" as="p" mb="3">
+        Enable notifications per folder to receive alerts when new mail arrives.
+        Folders with notifications enabled are monitored in real-time via IMAP IDLE.
+      </Text>
+      {typeof Notification !== 'undefined' && Notification.permission === 'denied' && (
+        <Callout.Root color="red" mb="3" size="1">
+          <Callout.Text>
+            Desktop notification permission was denied. Please allow notifications for this site in your browser settings.
+          </Callout.Text>
+        </Callout.Root>
+      )}
       {prefsLoading ? (
         <Spinner size="2" />
       ) : (

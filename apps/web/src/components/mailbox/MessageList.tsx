@@ -199,6 +199,10 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     queryKey: ['messages', mailboxId, page],
     queryFn: () => listMessages(mailboxId, { page }),
     placeholderData: (prev) => prev,
+    // Poll every 5 minutes so folders without IDLE also get fresh mail.
+    // Disabled in background tabs to avoid unnecessary traffic.
+    refetchInterval: 5 * 60 * 1000,
+    refetchIntervalInBackground: false,
   })
 
   const { data: mailboxes = [] } = useQuery({
