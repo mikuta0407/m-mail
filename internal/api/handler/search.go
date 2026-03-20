@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/mikuta0407/m-mail/internal/auth"
@@ -51,10 +52,10 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	}
 
 	crit := imappkg.SearchCriteria{
-		Query:   r.URL.Query().Get("q"),
-		From:    r.URL.Query().Get("from"),
-		Subject: r.URL.Query().Get("subject"),
-		To:      r.URL.Query().Get("to"),
+		Query:   strings.TrimSpace(r.URL.Query().Get("q")),
+		From:    strings.TrimSpace(r.URL.Query().Get("from")),
+		Subject: strings.TrimSpace(r.URL.Query().Get("subject")),
+		To:      strings.TrimSpace(r.URL.Query().Get("to")),
 	}
 
 	if s := r.URL.Query().Get("since"); s != "" {

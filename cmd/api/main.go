@@ -69,7 +69,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	router := api.NewRouter(api.RouterDeps{
+	router, routerCleanup := api.NewRouter(api.RouterDeps{
 		DB:          database,
 		Sessions:    sessions,
 		Crypto:      crypto,
@@ -98,6 +98,8 @@ func main() {
 	// Wait for SIGINT/SIGTERM.
 	<-ctx.Done()
 	stop() // unregister signal handler so a second signal kills the process
+
+	routerCleanup() // stop rate-limiter background goroutine
 
 	slog.Info("shutting down server")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

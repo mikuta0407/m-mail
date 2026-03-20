@@ -32,7 +32,9 @@ type RouterDeps struct {
 	AccentColor string
 }
 
-func NewRouter(deps RouterDeps) http.Handler {
+// NewRouter builds the HTTP router and returns the handler plus a cleanup
+// function that must be called on shutdown to stop background goroutines.
+func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
 	r.Use(chimiddleware.RealIP)
@@ -67,6 +69,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	sigH := handler.NewSignatureHandler(deps.DB, deps.Sessions)
 	searchH := handler.NewSearchHandler(deps.DB, deps.Sessions, deps.Manager)
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
+	cleanup := func() { loginLimiter.Stop() }
 	requireAuth := apimiddleware.RequireAuth(deps.Sessions)
 
 	r.Route("/api", func(r chi.Router) {
@@ -136,7 +139,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	// SPA — must be last
 	r.Handle("/*", spaHandler(http.FS(deps.FrontendFS)))
 
-	return r
+	return r, cleanup
 }
 
 func appConfigHandler(appName, accentColor string) http.HandlerFunc {

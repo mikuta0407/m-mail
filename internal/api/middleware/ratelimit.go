@@ -18,6 +18,8 @@ type RateLimiter struct {
 	clients map[string]*bucket
 	limit   int
 	window  time.Duration
+	ticker  *time.Ticker
+	done    chan struct{}
 }
 
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
@@ -25,23 +27,34 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 		clients: make(map[string]*bucket),
 		limit:   limit,
 		window:  window,
+		ticker:  time.NewTicker(5 * time.Minute),
+		done:    make(chan struct{}),
 	}
 	// Periodic cleanup to avoid unbounded map growth.
-	// Use time.NewTicker so the goroutine can be stopped on server shutdown.
-	ticker := time.NewTicker(5 * time.Minute)
 	go func() {
-		for range ticker.C {
-			rl.mu.Lock()
-			now := time.Now()
-			for ip, b := range rl.clients {
-				if now.After(b.windowEnd) {
-					delete(rl.clients, ip)
+		for {
+			select {
+			case <-rl.ticker.C:
+				rl.mu.Lock()
+				now := time.Now()
+				for ip, b := range rl.clients {
+					if now.After(b.windowEnd) {
+						delete(rl.clients, ip)
+					}
 				}
+				rl.mu.Unlock()
+			case <-rl.done:
+				return
 			}
-			rl.mu.Unlock()
 		}
 	}()
 	return rl
+}
+
+// Stop terminates the background cleanup goroutine.
+func (rl *RateLimiter) Stop() {
+	rl.ticker.Stop()
+	close(rl.done)
 }
 
 func (rl *RateLimiter) Allow(ip string) bool {

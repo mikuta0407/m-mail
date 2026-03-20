@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -74,13 +75,16 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Start IMAP sync for the new account in the background
+	// Start IMAP sync for the new account in the background.
+	// Use a 2-minute timeout so the goroutine does not run indefinitely.
 	go func() {
-		full, err := h.db.GetAccountWithSecret(context.Background(), account.ID)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		full, err := h.db.GetAccountWithSecret(ctx, account.ID)
 		if err != nil {
 			return
 		}
-		if err := h.manager.AddAccount(context.Background(), full, userID); err != nil {
+		if err := h.manager.AddAccount(ctx, full, userID); err != nil {
 			_ = err // logged by manager
 		}
 	}()

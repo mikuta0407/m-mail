@@ -96,7 +96,7 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 
 	// Delete draft asynchronously if specified
 	if req.DraftMailboxID != "" && req.DraftUID > 0 {
-		go h.deleteDraftAsync(req.DraftMailboxID, req.DraftUID)
+		go h.deleteDraftAsync(userID, req.DraftMailboxID, req.DraftUID)
 	}
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -272,11 +272,15 @@ func (h *SendHandler) resolveMailboxForDraft(w http.ResponseWriter, r *http.Requ
 	return mailbox, client, true
 }
 
-func (h *SendHandler) deleteDraftAsync(mailboxID string, uid uint32) {
+func (h *SendHandler) deleteDraftAsync(userID, mailboxID string, uid uint32) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	mailbox, err := h.db.GetMailboxByID(ctx, mailboxID)
 	if err != nil {
+		return
+	}
+	// Verify the requesting user owns the account that owns this mailbox.
+	if _, err := h.db.GetAccount(ctx, userID, mailbox.AccountID); err != nil {
 		return
 	}
 	client := h.manager.GetOpClient(mailbox.AccountID)
