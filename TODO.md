@@ -22,14 +22,13 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
   - Show reconnect/sync progress after account updates.
 - [ ] Improve search and sorting scalability.
   - Revisit global `from`/`subject` sorting, which currently requires fetching all envelopes for the mailbox.
+
 ## P1: Security And Operations
 
 - [ ] Decide whether first-user bootstrap registration is enough for production.
   - Current behavior allows only the first user to self-register.
   - Consider a one-time bootstrap token, CLI command, or invite-only flow before multi-user deployments.
-- [ ] Add stronger browser security headers.
-  - Evaluate a Content-Security-Policy compatible with sanitized email iframes and the SPA.
-  - Keep `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy` covered by tests or review notes.
+- [ ] Evaluate a Content-Security-Policy compatible with sanitized email iframes and the SPA.
 - [ ] Review HTML email rendering isolation.
   - Confirm iframe sandbox flags are minimal.
   - Add tests for sanitizer policy and remote image handling.
@@ -42,6 +41,7 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
 - [ ] Add SMTP/outbox tests around retries, failure transitions, and Sent append best-effort behavior.
 - [ ] Add frontend tests for auth gating, mailbox URL navigation, compose flows, and settings persistence.
 - [ ] Add an end-to-end smoke script or checklist using a disposable IMAP/SMTP test server.
+
 ## P2: Documentation Cleanup
 
 - [ ] Keep README and this TODO file in sync after each completion pass.
@@ -75,3 +75,4 @@ The following areas are implemented enough that they are no longer tracked as op
 - Documented local browser preferences as local-only for the MVP.
 - Documented the current Vite chunk-size warning as accepted for the MVP.
 - Replaced full-recipient outbox success logging with recipient counts and documented logging expectations.
+- Added regression coverage for `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy` security headers.
