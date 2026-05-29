@@ -10,7 +10,7 @@ import (
 
 // SearchCriteria holds the search parameters.
 type SearchCriteria struct {
-	Query   string    // TEXT search (headers + body)
+	Query   string // TEXT search (headers + body)
 	From    string
 	Subject string
 	To      string
@@ -18,9 +18,15 @@ type SearchCriteria struct {
 	Before  time.Time // zero = no limit
 }
 
-// SearchMessages searches a mailbox using IMAP SEARCH and returns up to 200 matching headers newest-first.
-func SearchMessages(ctx context.Context, client *Client, mailboxName string, crit SearchCriteria) ([]MessageHeader, error) {
+type SearchOptions struct {
+	Offset int
+	Limit  int
+}
+
+// SearchMessages searches a mailbox using IMAP SEARCH and returns matching headers newest-first.
+func SearchMessages(ctx context.Context, client *Client, mailboxName string, crit SearchCriteria, opts SearchOptions) ([]MessageHeader, int, error) {
 	var headers []MessageHeader
+	var total int
 
 	err := client.Do(ctx, func(c *imapclient.Client) error {
 		if _, err := c.Select(mailboxName, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
@@ -53,20 +59,29 @@ func SearchMessages(ctx context.Context, client *Client, mailboxName string, cri
 		}
 
 		allUIDs := searchData.AllUIDs()
+		total = len(allUIDs)
 		if len(allUIDs) == 0 {
 			return nil
 		}
 
 		// Newest first: reverse UID order (UIDs are approximately date-ordered).
-		// Cap at 200 results.
-		const maxResults = 200
 		reversed := make([]imap.UID, len(allUIDs))
 		for i, uid := range allUIDs {
 			reversed[len(allUIDs)-1-i] = uid
 		}
-		if len(reversed) > maxResults {
-			reversed = reversed[:maxResults]
+
+		start := opts.Offset
+		if start < 0 {
+			start = 0
 		}
+		if start >= len(reversed) {
+			return nil
+		}
+		end := len(reversed)
+		if opts.Limit > 0 && start+opts.Limit < end {
+			end = start + opts.Limit
+		}
+		reversed = reversed[start:end]
 
 		var uidSet imap.UIDSet
 		for _, uid := range reversed {
@@ -123,5 +138,5 @@ func SearchMessages(ctx context.Context, client *Client, mailboxName string, cri
 	if headers == nil {
 		headers = []MessageHeader{}
 	}
-	return headers, err
+	return headers, total, err
 }

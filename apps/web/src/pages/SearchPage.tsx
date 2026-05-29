@@ -10,6 +10,8 @@ import { listMailboxes } from '../api/mailboxes'
 import { searchMessages } from '../api/search'
 import type { SearchResultItem } from '../api/search'
 
+const SEARCH_PAGE_SIZE = 50
+
 function formatDate(dateStr: string): string {
   const d = new Date(dateStr)
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -66,6 +68,8 @@ export default function SearchPage() {
       to: submitted!.to || undefined,
       since: submitted!.since || undefined,
       before: submitted!.before || undefined,
+      offset: Number(submitted!.offset ?? 0),
+      limit: Number(submitted!.limit ?? SEARCH_PAGE_SIZE),
     }),
     enabled: !!hasQuery,
   })
@@ -82,8 +86,17 @@ export default function SearchPage() {
     if (since) params.since = since
     if (before) params.before = before
     if (mailboxId) params.mailbox_id = mailboxId
+    params.offset = '0'
+    params.limit = String(SEARCH_PAGE_SIZE)
     setSearchParams(params)
     setSubmitted(params)
+  }
+
+  function handlePage(offset: number) {
+    if (!submitted) return
+    const next = { ...submitted, offset: String(Math.max(0, offset)), limit: String(SEARCH_PAGE_SIZE) }
+    setSearchParams(next)
+    setSubmitted(next)
   }
 
   function handleResultClick(item: SearchResultItem) {
@@ -219,9 +232,33 @@ export default function SearchPage() {
         )}
         {results && (
           <>
-            <Text size="2" color="gray" mb="3" style={{ display: 'block' }}>
-              {results.total} result{results.total !== 1 ? 's' : ''}
-            </Text>
+            <Flex align="center" justify="between" mb="3">
+              <Text size="2" color="gray" style={{ display: 'block' }}>
+                {results.total === 0
+                  ? '0 results'
+                  : `Showing ${results.offset + 1}-${results.offset + results.results.length} of ${results.total}`}
+              </Text>
+              <Flex gap="2">
+                <Button
+                  size="1"
+                  variant="soft"
+                  color="gray"
+                  disabled={results.offset === 0}
+                  onClick={() => handlePage(results.offset - SEARCH_PAGE_SIZE)}
+                >
+                  Previous
+                </Button>
+                <Button
+                  size="1"
+                  variant="soft"
+                  color="gray"
+                  disabled={!results.has_more}
+                  onClick={() => handlePage(results.offset + results.limit)}
+                >
+                  Next
+                </Button>
+              </Flex>
+            </Flex>
             {results.results.length === 0 ? (
               <Text color="gray" size="2">No messages found.</Text>
             ) : (

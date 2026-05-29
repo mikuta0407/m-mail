@@ -10,6 +10,8 @@ export interface SearchParams {
   to?: string
   since?: string   // YYYY-MM-DD
   before?: string  // YYYY-MM-DD
+  offset?: number
+  limit?: number
 }
 
 export interface SearchResultItem {
@@ -29,6 +31,9 @@ export interface SearchResultItem {
 export interface SearchResponse {
   results: SearchResultItem[]
   total: number
+  offset: number
+  limit: number
+  has_more: boolean
 }
 
 export function searchMessages(params: SearchParams): Promise<SearchResponse> {
@@ -41,5 +46,7 @@ export function searchMessages(params: SearchParams): Promise<SearchResponse> {
   if (params.to) q.set('to', params.to)
   if (params.since) q.set('since', params.since)
   if (params.before) q.set('before', params.before)
+  if (params.offset != null) q.set('offset', String(params.offset))
+  if (params.limit != null) q.set('limit', String(params.limit))
   return apiFetch(`/api/search?${q.toString()}`)
 }

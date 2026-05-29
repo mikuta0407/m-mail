@@ -21,7 +21,6 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
 - [ ] Harden account editing and deletion flows.
   - Show reconnect/sync progress after account updates.
 - [ ] Improve search and sorting scalability.
-  - Add pagination for `/api/search` results instead of returning a capped set only.
   - Revisit global `from`/`subject` sorting, which currently requires fetching all envelopes for the mailbox.
 - [ ] Decide whether any local browser preferences should become server-side settings.
   - README documents the current localStorage behavior.
@@ -81,3 +80,4 @@ The following areas are implemented enough that they are no longer tracked as op
 - Visible account deletion errors in the Accounts page.
 - MIME regression tests for ISO-2022-JP headers/body and RFC 2047 attachment filenames.
 - Documented default signature behavior for compose/reply/forward.
+- Paginated `/api/search` results with frontend Previous/Next controls.

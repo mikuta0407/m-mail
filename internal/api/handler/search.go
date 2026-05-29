@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,8 +35,13 @@ type searchResultItem struct {
 	Seen        bool              `json:"seen"`
 }
 
+const (
+	defaultSearchLimit = 50
+	maxSearchLimit     = 100
+)
+
 // Search handles GET /api/search
-// Query params: account_id, mailbox_id (optional), q, from, subject, to, since, before (RFC3339 dates)
+// Query params: account_id, mailbox_id (optional), q, from, subject, to, since, before (YYYY-MM-DD), offset, limit
 func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 
@@ -43,6 +49,15 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	if accountID == "" {
 		writeError(w, http.StatusBadRequest, "account_id is required", "BAD_REQUEST")
 		return
+	}
+
+	offset := parseNonNegativeInt(r.URL.Query().Get("offset"), 0)
+	limit := parseNonNegativeInt(r.URL.Query().Get("limit"), defaultSearchLimit)
+	if limit <= 0 {
+		limit = defaultSearchLimit
+	}
+	if limit > maxSearchLimit {
+		limit = maxSearchLimit
 	}
 
 	// Verify user owns this account
@@ -106,12 +121,15 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var results []searchResultItem
+	total := 0
+	candidateLimit := offset + limit
 	for _, mb := range mailboxes {
-		headers, err := imappkg.SearchMessages(r.Context(), client, mb.Name, crit)
+		headers, mailboxTotal, err := imappkg.SearchMessages(r.Context(), client, mb.Name, crit, imappkg.SearchOptions{Limit: candidateLimit})
 		if err != nil {
 			// Skip mailboxes that fail (e.g. not selectable)
 			continue
 		}
+		total += mailboxTotal
 		for _, h := range headers {
 			results = append(results, searchResultItem{
 				MailboxID:   mb.ID,
@@ -139,5 +157,31 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	if results == nil {
 		results = []searchResultItem{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"results": results, "total": len(results)})
+	if offset < len(results) {
+		end := offset + limit
+		if end > len(results) {
+			end = len(results)
+		}
+		results = results[offset:end]
+	} else {
+		results = []searchResultItem{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"results":  results,
+		"total":    total,
+		"offset":   offset,
+		"limit":    limit,
+		"has_more": offset+len(results) < total,
+	})
+}
+
+func parseNonNegativeInt(raw string, fallback int) int {
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return fallback
+	}
+	return n
 }
