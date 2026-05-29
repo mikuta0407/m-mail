@@ -174,6 +174,11 @@ These settings are intentionally stored in `localStorage` and are local to each 
 - Remote image blocking preference
 - Message list sort and density mode
 
+## Compose Behavior
+
+- Default signatures are inserted automatically for new messages only.
+- Replies and forwards preserve the quoted content without auto-inserting the default signature; users can add signatures manually if needed.
+
 ## Non-Goals For The Current MVP
 
 - OAuth2 provider login

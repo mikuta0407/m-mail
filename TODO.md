@@ -17,7 +17,6 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
 ## P1: Product Finish
 
 - [ ] Finish compose and draft UX.
-  - Decide whether default signatures should apply to replies/forwards and document the behavior.
   - Surface outbox failure states after a queued send fails asynchronously.
 - [ ] Harden account editing and deletion flows.
   - Show reconnect/sync progress after account updates.
@@ -81,3 +80,4 @@ The following areas are implemented enough that they are no longer tracked as op
 - SMTP connection validation during account add/edit and account-test API.
 - Visible account deletion errors in the Accounts page.
 - MIME regression tests for ISO-2022-JP headers/body and RFC 2047 attachment filenames.
+- Documented default signature behavior for compose/reply/forward.
