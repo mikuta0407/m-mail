@@ -11,13 +11,13 @@ As of 2026-05-29:
 - Go tests pass with `go test ./...`.
 - Frontend production build passes with `cd apps/web && npm run build`.
 - The application builds as a single binary with the frontend embedded into `static/dist`.
-- Core MVP functionality is implemented, but production hardening and several correctness fixes remain.
+- Core MVP functionality is implemented, but provider smoke testing and production hardening remain.
 
 ## Implemented Features
 
 - Cookie session auth with CSRF protection and login rate limiting
-- Temporary user registration endpoint for local/MVP setup
-- Multi-account IMAP/SMTP CRUD with IMAP connection testing
+- First-user bootstrap registration endpoint for local setup
+- Multi-account IMAP/SMTP CRUD with IMAP and SMTP connection testing
 - SQLite database with embedded goose migrations
 - Encrypted IMAP/SMTP secrets using AES-256-GCM
 - IMAP mailbox discovery and cached unread counts
@@ -37,8 +37,7 @@ As of 2026-05-29:
 
 ## Known Not-Ready Areas
 
-- `/api/register` is intentionally temporary and must be removed, protected, or replaced before exposing the app.
-- Some mailbox DB queries need cleanup around the newer `unread_count` column; see [TODO.md](TODO.md).
+- `/api/register` only creates the first user. Run bootstrap setup before public exposure, or replace it with a stricter admin/invite flow.
 - External IMAP/SMTP compatibility has not been fully smoke-tested across providers.
 - Security and operational hardening are incomplete.
 
@@ -68,7 +67,7 @@ Open `http://localhost:8080`.
 
 ### 3. Create the first user
 
-The current registration endpoint is temporary and intended for local setup only:
+The registration endpoint is a first-user bootstrap. It creates a user only while the database has no users; after that it returns `403 REGISTRATION_CLOSED`.
 
 ```sh
 curl -s -X POST http://localhost:8080/api/register \
@@ -76,7 +75,7 @@ curl -s -X POST http://localhost:8080/api/register \
   -d '{"email":"you@example.com","password":"yourpassword"}'
 ```
 
-Remove or protect this endpoint before public deployment.
+Run this before exposing the instance publicly, or replace it with an admin/invite flow for production deployments.
 
 ## Development
 
@@ -154,6 +153,33 @@ Go API server (chi)
 ```
 
 The MVP intentionally does not cache message bodies or attachments in the database. Message lists, bodies, parts, raw `.eml`, and search results are fetched from IMAP on demand. The database stores users, account settings, mailbox metadata, unread counts, notification preferences, signatures, and the SMTP outbox.
+
+## Deployment Notes
+
+- Put the app behind HTTPS and set `SECURE=true` so session cookies use the Secure flag.
+- Persist `DB_PATH`; the Docker setup stores SQLite data in the `m-mail-data` volume at `/data/m-mail.db`.
+- Back up the SQLite database and its WAL files together while the app is stopped, or use SQLite's online backup tooling.
+- Run bootstrap registration before exposing the instance to the internet.
+- Treat `APP_SECRET_KEY`, `SESSION_AUTH_KEY`, and `SESSION_ENC_KEY` as long-lived secrets. Changing `APP_SECRET_KEY` makes stored account passwords undecryptable.
+- `/healthz` checks database availability and returns 503 when the DB is unavailable.
+
+## Local Browser Preferences
+
+These settings are intentionally stored in `localStorage` and are local to each browser:
+
+- Layout mode
+- Theme mode
+- Folder collapse state
+- Folder sort order
+- Remote image blocking preference
+- Message list sort and density mode
+
+## Non-Goals For The Current MVP
+
+- OAuth2 provider login
+- Offline mail cache or full-text indexing
+- Shared mailboxes, delegation, or admin console features
+- Caching message bodies or attachments in SQLite
 
 ## Documentation
 
