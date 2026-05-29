@@ -43,7 +43,7 @@ func (db *DB) UpsertMailbox(ctx context.Context, accountID string, info MailboxU
 		  delimiter  = excluded.delimiter,
 		  attributes = excluded.attributes
 		RETURNING id, account_id, name, delimiter, attributes,
-		          uid_validity, last_uid, last_sync_at`,
+		          uid_validity, last_uid, last_sync_at, unread_count`,
 		accountID, info.Name, info.Delimiter, string(attrsJSON),
 	)
 	return scanMailbox(row)
@@ -120,7 +120,7 @@ func (db *DB) GetMailboxByID(ctx context.Context, mailboxID string) (Mailbox, er
 func (db *DB) ListNotifyMailboxes(ctx context.Context, accountID string, maxCount int) ([]Mailbox, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT m.id, m.account_id, m.name, m.delimiter, m.attributes,
-		       m.uid_validity, m.last_uid, m.last_sync_at
+		       m.uid_validity, m.last_uid, m.last_sync_at, m.unread_count
 		FROM mailboxes m
 		JOIN mailbox_notification_prefs p ON p.mailbox_id = m.id
 		WHERE m.account_id = ? AND p.notify_enabled = 1
@@ -149,7 +149,7 @@ func (db *DB) ListNotifyMailboxes(ctx context.Context, accountID string, maxCoun
 func (db *DB) GetMailboxByAttribute(ctx context.Context, accountID, attr string) (Mailbox, error) {
 	// SQLite JSON_EACH to find attribute in JSON array
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, account_id, name, delimiter, attributes, uid_validity, last_uid, last_sync_at
+		SELECT id, account_id, name, delimiter, attributes, uid_validity, last_uid, last_sync_at, unread_count
 		FROM mailboxes
 		WHERE account_id = ?
 		  AND EXISTS (

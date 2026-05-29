@@ -148,20 +148,20 @@ func TestRegister_Success(t *testing.T) {
 	}
 }
 
-func TestRegister_DuplicateEmail(t *testing.T) {
+func TestRegister_ClosedAfterFirstUser(t *testing.T) {
 	db := openTestDB(t)
 	sessions := newTestSessions()
-	createTestUser(t, db, "taken@example.com", "pw")
+	createTestUser(t, db, "existing@example.com", "pw")
 	h := handler.NewAuthHandler(db, sessions)
 
-	body := `{"email":"taken@example.com","password":"another"}`
+	body := `{"email":"second@example.com","password":"another"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 
 	h.Register(rec, req)
 
-	if rec.Code != http.StatusConflict {
-		t.Errorf("status = %d, want 409", rec.Code)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("status = %d, want 403", rec.Code)
 	}
 }

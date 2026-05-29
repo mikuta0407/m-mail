@@ -44,6 +44,24 @@ func TestCreateAndGetUser(t *testing.T) {
 	}
 }
 
+func TestCreateFirstUserClosesRegistration(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	first, err := db.CreateFirstUser(ctx, "first@example.com", "hashed-pw")
+	if err != nil {
+		t.Fatalf("CreateFirstUser first: %v", err)
+	}
+	if first.Email != "first@example.com" {
+		t.Fatalf("Email = %q, want first@example.com", first.Email)
+	}
+
+	_, err = db.CreateFirstUser(ctx, "second@example.com", "hashed-pw")
+	if !errors.Is(err, storagedb.ErrRegistrationClosed) {
+		t.Fatalf("expected ErrRegistrationClosed, got %v", err)
+	}
+}
+
 func TestGetUserByEmail_NotFound(t *testing.T) {
 	ctx := context.Background()
 	db := openTestDB(t)

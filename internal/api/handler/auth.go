@@ -85,7 +85,7 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userResponse(user))
 }
 
-// POST /api/register — temporary MVP endpoint, remove before production
+// POST /api/register creates the initial bootstrap user only.
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email    string `json:"email"`
@@ -106,7 +106,11 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.db.CreateUser(r.Context(), req.Email, string(hash))
+	user, err := h.db.CreateFirstUser(r.Context(), req.Email, string(hash))
+	if errors.Is(err, db.ErrRegistrationClosed) {
+		writeError(w, http.StatusForbidden, "registration is closed", "REGISTRATION_CLOSED")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusConflict, "email already in use", "EMAIL_TAKEN")
 		return
