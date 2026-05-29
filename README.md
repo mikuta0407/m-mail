@@ -165,6 +165,10 @@ The MVP intentionally does not cache message bodies or attachments in the databa
 - Treat `APP_SECRET_KEY`, `SESSION_AUTH_KEY`, and `SESSION_ENC_KEY` as long-lived secrets. Changing `APP_SECRET_KEY` makes stored account passwords undecryptable.
 - `/healthz` checks database availability and returns 503 when the DB is unavailable.
 
+## Logging Notes
+
+Runtime logs should avoid passwords, message bodies, MIME payloads, and full recipient lists. Current operational logs use internal IDs, counts, host names, and error summaries; review provider error messages before forwarding logs to third-party systems.
+
 ## Local Browser Preferences
 
 These settings are intentionally stored in `localStorage` and are local to each browser:

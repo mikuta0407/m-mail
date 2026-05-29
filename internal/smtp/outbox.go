@@ -72,7 +72,7 @@ func (w *Worker) processOne(ctx context.Context, item db.OutboxItem) error {
 		return w.handleSendError(ctx, item, err)
 	}
 
-	slog.Info("outbox: sent", "id", item.ID, "to", item.ToAddrs)
+	slog.Info("outbox: sent", "id", item.ID, "recipient_count", len(item.ToAddrs))
 	if err := w.database.MarkOutboxSent(ctx, item.ID); err != nil {
 		slog.Warn("outbox: mark sent failed", "id", item.ID, "error", err)
 	}

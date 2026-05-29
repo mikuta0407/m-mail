@@ -33,9 +33,6 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
 - [ ] Review HTML email rendering isolation.
   - Confirm iframe sandbox flags are minimal.
   - Add tests for sanitizer policy and remote image handling.
-- [ ] Review logging for sensitive data.
-  - Avoid logging passwords, message bodies, MIME payloads, and full recipient lists.
-  - Decide how much email address data is acceptable in operational logs.
 - [ ] Add a detailed production operations guide if this grows beyond a self-hosted single-user deployment.
   - README now contains the baseline reverse-proxy, secret, DB, backup, and health-check notes.
 
@@ -77,3 +74,4 @@ The following areas are implemented enough that they are no longer tracked as op
 - Paginated `/api/search` results with frontend Previous/Next controls.
 - Documented local browser preferences as local-only for the MVP.
 - Documented the current Vite chunk-size warning as accepted for the MVP.
+- Replaced full-recipient outbox success logging with recipient counts and documented logging expectations.
