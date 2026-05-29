@@ -27,12 +27,12 @@ type Event struct {
 
 // MailNewData is the payload for mail.new events.
 type MailNewData struct {
-	AccountID  string    `json:"account_id"`
-	MailboxID  string    `json:"mailbox_id"`
-	UID        uint32    `json:"uid"`
-	Subject    string    `json:"subject"`
-	From       []Address `json:"from"`
-	Date       time.Time `json:"date"`
+	AccountID string    `json:"account_id"`
+	MailboxID string    `json:"mailbox_id"`
+	UID       uint32    `json:"uid"`
+	Subject   string    `json:"subject"`
+	From      []Address `json:"from"`
+	Date      time.Time `json:"date"`
 }
 
 // UnreadCountData is the payload for unread.count events.
@@ -51,7 +51,7 @@ type FlagsUpdatedData struct {
 // SyncStatusData is the payload for sync.status events.
 type SyncStatusData struct {
 	AccountID string `json:"account_id"`
-	Status    string `json:"status"` // "idle" | "error"
+	Status    string `json:"status"` // "syncing" | "idle" | "error"
 	Message   string `json:"message,omitempty"`
 }
 

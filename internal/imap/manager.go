@@ -134,6 +134,7 @@ func (m *AccountManager) startAccount(ctx context.Context, account db.AccountWit
 	if err != nil {
 		return fmt.Errorf("decrypt password: %w", err)
 	}
+	m.publishSyncStatus(userID, account.ID, "syncing", "Connecting and syncing account.")
 
 	opClient, err := Connect(
 		account.IMAPHost,
@@ -143,6 +144,7 @@ func (m *AccountManager) startAccount(ctx context.Context, account db.AccountWit
 		string(password),
 	)
 	if err != nil {
+		m.publishSyncStatus(userID, account.ID, "error", "Account connection failed.")
 		return fmt.Errorf("connect op client: %w", err)
 	}
 
@@ -164,6 +166,7 @@ func (m *AccountManager) startAccount(ctx context.Context, account db.AccountWit
 	// Init mailboxes (LIST + upsert)
 	if err := InitMailboxes(accCtx, opClient, account.ID, m.database); err != nil {
 		slog.Warn("manager: init mailboxes failed", "account", account.ID, "error", err)
+		m.publishSyncStatus(userID, account.ID, "error", "Mailbox sync failed.")
 	}
 
 	// Start IDLE loops for notify-enabled mailboxes
@@ -180,7 +183,18 @@ func (m *AccountManager) startAccount(ctx context.Context, account db.AccountWit
 
 	slog.Info("manager: account started",
 		"account", account.ID, "idle_loops", len(state.idleLoops))
+	m.publishSyncStatus(userID, account.ID, "idle", "Account sync ready.")
 	return nil
+}
+
+func (m *AccountManager) publishSyncStatus(userID, accountID, status, message string) {
+	if m.broker == nil {
+		return
+	}
+	m.broker.Publish(userID, notify.Event{
+		Type: notify.EventSyncStatus,
+		Data: notify.SyncStatusData{AccountID: accountID, Status: status, Message: message},
+	})
 }
 
 func (m *AccountManager) startIDLELoop(state *accountState, mailbox db.Mailbox) error {

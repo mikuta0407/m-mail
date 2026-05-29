@@ -16,8 +16,6 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
 
 ## P1: Product Finish
 
-- [ ] Harden account editing and deletion flows.
-  - Show reconnect/sync progress after account updates.
 - [ ] Improve search and sorting scalability.
   - Revisit global `from`/`subject` sorting, which currently requires fetching all envelopes for the mailbox.
 
@@ -75,3 +73,4 @@ The following areas are implemented enough that they are no longer tracked as op
 - Replaced full-recipient outbox success logging with recipient counts and documented logging expectations.
 - Added regression coverage for `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy` security headers.
 - Added queued-send outbox polling so compose surfaces sent and failed delivery states via toasts.
+- Added account sync status SSE notifications for reconnect/sync progress and failures.

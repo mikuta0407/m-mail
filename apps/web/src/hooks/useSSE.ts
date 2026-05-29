@@ -18,6 +18,12 @@ interface FlagsUpdatedData {
   flags: string[]
 }
 
+interface SyncStatusData {
+  account_id: string
+  status: 'syncing' | 'idle' | 'error'
+  message?: string
+}
+
 interface SSEEvent {
   type: string
   data: unknown
@@ -113,7 +119,14 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           break
         }
         case 'sync.status': {
+          const data = event.data as SyncStatusData
           queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+          if (data.status === 'syncing') {
+            addToast('Account syncing', data.message || 'Connecting and refreshing mailboxes.')
+          }
+          if (data.status === 'error') {
+            addToast('Account sync failed', data.message || 'Account sync could not complete.')
+          }
           break
         }
       }
