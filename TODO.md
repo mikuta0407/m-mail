@@ -16,8 +16,6 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
 
 ## P1: Product Finish
 
-- [ ] Finish compose and draft UX.
-  - Surface outbox failure states after a queued send fails asynchronously.
 - [ ] Harden account editing and deletion flows.
   - Show reconnect/sync progress after account updates.
 - [ ] Improve search and sorting scalability.
@@ -76,3 +74,4 @@ The following areas are implemented enough that they are no longer tracked as op
 - Documented the current Vite chunk-size warning as accepted for the MVP.
 - Replaced full-recipient outbox success logging with recipient counts and documented logging expectations.
 - Added regression coverage for `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy` security headers.
+- Added queued-send outbox polling so compose surfaces sent and failed delivery states via toasts.

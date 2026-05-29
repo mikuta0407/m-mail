@@ -11,13 +11,36 @@ import {
   Heading,
   Select,
 } from '@radix-ui/themes'
-import { sendMessage, createDraft, updateDraft, deleteDraft } from '../../api/send'
+import { sendMessage, getOutboxItem, createDraft, updateDraft, deleteDraft } from '../../api/send'
 import { listAccounts } from '../../api/accounts'
 import { listSignatures } from '../../api/signatures'
 import { useApp } from '../../store/AppContext'
 import type { SendRequest } from '../../api/types'
 
 const DRAFT_INTERVAL_MS = 30_000
+const OUTBOX_POLL_INTERVAL_MS = 3_000
+const OUTBOX_POLL_ATTEMPTS = 20
+
+type AddToast = (title: string, body: string) => void
+
+async function watchOutbox(id: string, addToast: AddToast) {
+  for (let attempt = 0; attempt < OUTBOX_POLL_ATTEMPTS; attempt += 1) {
+    try {
+      const item = await getOutboxItem(id)
+      if (item.status === 'sent') {
+        addToast('Message sent', 'The queued message was delivered.')
+        return
+      }
+      if (item.status === 'failed') {
+        addToast('Message failed', item.error || 'The queued message could not be delivered.')
+        return
+      }
+    } catch {
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, OUTBOX_POLL_INTERVAL_MS))
+  }
+}
 
 export default function ComposeModal() {
   const { compose, closeCompose, addToast } = useApp()
@@ -98,8 +121,9 @@ export default function ComposeModal() {
 
   const sendMutation = useMutation({
     mutationFn: (req: SendRequest) => sendMessage(req),
-    onSuccess: () => {
+    onSuccess: (res) => {
       addToast('Message queued', 'm-mail will send it from the outbox.')
+      void watchOutbox(res.outbox_id, addToast)
       closeCompose()
     },
     onError: (err: Error) => {
