@@ -54,6 +54,9 @@ function AccountForm({
         imap_host: form.imap_host,
         imap_port: form.imap_port,
         imap_tls: form.imap_tls,
+        smtp_host: form.smtp_host,
+        smtp_port: form.smtp_port,
+        smtp_tls: form.smtp_tls,
         username: form.username,
         password: form.password || '',
       })
@@ -187,7 +190,9 @@ export default function AccountsPage() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['accounts'] })
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      setFormError(null)
     },
+    onError: (e: Error) => setFormError(e.message),
   })
 
   if (isLoading) {
@@ -208,6 +213,9 @@ export default function AccountsPage() {
       </Flex>
 
       <Flex direction="column" gap="3">
+        {formError && !addOpen && !editAccount && (
+          <Text color="red" size="2">{formError}</Text>
+        )}
         {accounts?.length === 0 && (
           <Text color="gray">No accounts yet. Add one to get started.</Text>
         )}

@@ -13,7 +13,7 @@ import {
   ScrollArea,
 } from '@radix-ui/themes'
 import { useState } from 'react'
-import { getMessage, updateFlags, attachmentURL, rawURL, sourceURL } from '../../api/messages'
+import { getMessage, updateFlags, attachmentURL, inlineURL, rawURL, sourceURL } from '../../api/messages'
 import { useApp } from '../../store/AppContext'
 import type { EmailAddress } from '../../api/types'
 
@@ -65,6 +65,29 @@ function stripExternalImages(html: string): string {
     const src = img.getAttribute('src') ?? ''
     if (src.startsWith('http://') || src.startsWith('https://') || src.startsWith('//')) {
       img.removeAttribute('src')
+    }
+  })
+  return doc.documentElement.outerHTML
+}
+
+function normalizeCID(value: string): string {
+  let cid = value.replace(/^cid:/i, '').trim().replace(/^<|>$/g, '')
+  try {
+    cid = decodeURIComponent(cid)
+  } catch {
+    // Keep the original CID when it is not URL-encoded.
+  }
+  return cid
+}
+
+function rewriteInlineImages(html: string, mailboxId: string, uid: number): string {
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+  doc.querySelectorAll('img').forEach((img) => {
+    const src = img.getAttribute('src') ?? ''
+    if (!src.toLowerCase().startsWith('cid:')) return
+    const cid = normalizeCID(src)
+    if (cid) {
+      img.setAttribute('src', inlineURL(mailboxId, uid, cid))
     }
   })
   return doc.documentElement.outerHTML
@@ -187,6 +210,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   const safeSubject = (msg.subject || 'message').replace(/[/\\:*?"<>|]/g, '_')
 
   const isFlagged = msg.flags.includes('\\Flagged')
+  const htmlBody = msg.html_body ? rewriteInlineImages(msg.html_body, mailboxId, uid) : ''
 
   function toggleFlag() {
     const op = isFlagged
@@ -264,7 +288,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
       </Box>
 
       {/* Image blocking banner */}
-      {msg.html_body && blockRemoteImages && !imagesAllowed && (
+      {htmlBody && blockRemoteImages && !imagesAllowed && (
         <Flex
           align="center"
           gap="3"
@@ -287,9 +311,9 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
 
       {/* Body */}
       <Box style={{ flex: 1, overflowY: 'auto', padding: 'var(--space-4)' }}>
-        {msg.html_body ? (
+        {htmlBody ? (
           <iframe
-            srcDoc={blockRemoteImages && !imagesAllowed ? stripExternalImages(msg.html_body) : msg.html_body}
+            srcDoc={blockRemoteImages && !imagesAllowed ? stripExternalImages(htmlBody) : htmlBody}
             style={{ width: '100%', border: 'none', minHeight: 400, height: '100%' }}
             sandbox="allow-same-origin"
             title="message body"

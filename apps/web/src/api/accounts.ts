@@ -53,6 +53,9 @@ export function testConnection(req: {
   imap_host: string
   imap_port: number
   imap_tls: string
+  smtp_host: string
+  smtp_port: number
+  smtp_tls: string
   username: string
   password: string
 }): Promise<{ status: string }> {

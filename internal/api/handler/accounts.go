@@ -11,6 +11,7 @@ import (
 
 	"github.com/mikuta0407/m-mail/internal/auth"
 	imappkg "github.com/mikuta0407/m-mail/internal/imap"
+	smtppkg "github.com/mikuta0407/m-mail/internal/smtp"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
@@ -60,6 +61,14 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 			"IMAP connection failed: "+err.Error(), "IMAP_CONNECTION_FAILED")
 		return
 	}
+	if err := smtppkg.TestConnection(
+		req.SMTPHost, req.SMTPPort, req.SMTPTLS,
+		req.Username, req.Password,
+	); err != nil {
+		writeError(w, http.StatusBadRequest,
+			"SMTP connection failed: "+err.Error(), "SMTP_CONNECTION_FAILED")
+		return
+	}
 
 	// Encrypt password before storing
 	encrypted, err := h.crypto.Encrypt([]byte(req.Password))
@@ -106,16 +115,48 @@ func (h *AccountHandler) Update(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error(), "BAD_REQUEST")
 		return
 	}
-
-	// If password provided, test connection and re-encrypt
-	if req.Password != "" {
-		if err := imappkg.TestConnection(
-			req.IMAPHost, portStr(req.IMAPPort), req.IMAPTLS,
-			req.Username, req.Password,
-		); err != nil {
-			writeError(w, http.StatusBadRequest, "IMAP connection failed: "+err.Error(), "IMAP_CONNECTION_FAILED")
+	if _, err := h.db.GetAccount(r.Context(), userID, accountID); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "account not found", "NOT_FOUND")
 			return
 		}
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
+
+	password := req.Password
+	if password == "" {
+		full, err := h.db.GetAccountWithSecret(r.Context(), accountID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+		decrypted, err := h.crypto.Decrypt(full.EncryptedSecret)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+		password = string(decrypted)
+	}
+
+	// Always test the edited connection settings before saving.
+	if err := imappkg.TestConnection(
+		req.IMAPHost, portStr(req.IMAPPort), req.IMAPTLS,
+		req.Username, password,
+	); err != nil {
+		writeError(w, http.StatusBadRequest, "IMAP connection failed: "+err.Error(), "IMAP_CONNECTION_FAILED")
+		return
+	}
+	if err := smtppkg.TestConnection(
+		req.SMTPHost, req.SMTPPort, req.SMTPTLS,
+		req.Username, password,
+	); err != nil {
+		writeError(w, http.StatusBadRequest, "SMTP connection failed: "+err.Error(), "SMTP_CONNECTION_FAILED")
+		return
+	}
+
+	// If password provided, re-encrypt it after validation.
+	if req.Password != "" {
 		encrypted, err := h.crypto.Encrypt([]byte(req.Password))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
@@ -155,6 +196,9 @@ func (h *AccountHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 		IMAPHost string `json:"imap_host"`
 		IMAPPort int    `json:"imap_port"`
 		IMAPTLS  string `json:"imap_tls"`
+		SMTPHost string `json:"smtp_host"`
+		SMTPPort int    `json:"smtp_port"`
+		SMTPTLS  string `json:"smtp_tls"`
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
@@ -164,6 +208,13 @@ func (h *AccountHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := imappkg.TestConnection(
 		req.IMAPHost, portStr(req.IMAPPort), req.IMAPTLS,
+		req.Username, req.Password,
+	); err != nil {
+		writeError(w, http.StatusBadRequest, "connection failed: "+err.Error(), "CONNECTION_FAILED")
+		return
+	}
+	if err := smtppkg.TestConnection(
+		req.SMTPHost, req.SMTPPort, req.SMTPTLS,
 		req.Username, req.Password,
 	); err != nil {
 		writeError(w, http.StatusBadRequest, "connection failed: "+err.Error(), "CONNECTION_FAILED")
@@ -184,6 +235,9 @@ func (h *AccountHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
+	}
+	if h.manager != nil {
+		h.manager.StopAccount(accountID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

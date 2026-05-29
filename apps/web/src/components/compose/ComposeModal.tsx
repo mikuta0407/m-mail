@@ -20,7 +20,7 @@ import type { SendRequest } from '../../api/types'
 const DRAFT_INTERVAL_MS = 30_000
 
 export default function ComposeModal() {
-  const { compose, closeCompose } = useApp()
+  const { compose, closeCompose, addToast } = useApp()
 
   const [accountId, setAccountId] = useState(compose.accountId)
   const [to, setTo] = useState(compose.replyTo?.to.join(', ') ?? '')
@@ -99,6 +99,7 @@ export default function ComposeModal() {
   const sendMutation = useMutation({
     mutationFn: (req: SendRequest) => sendMessage(req),
     onSuccess: () => {
+      addToast('Message queued', 'm-mail will send it from the outbox.')
       closeCompose()
     },
     onError: (err: Error) => {
@@ -132,7 +133,21 @@ export default function ComposeModal() {
     })
   }
 
+  function hasContent(): boolean {
+    return [to, cc, bcc, subject, bodyText].some((value) => value.trim() !== '')
+  }
+
+  function handleClose() {
+    if (hasContent() && !confirm('Close compose? Your draft will remain only if auto-save has completed.')) {
+      return
+    }
+    closeCompose()
+  }
+
   function handleDiscard() {
+    if (hasContent() && !confirm('Discard this draft?')) {
+      return
+    }
     // Delete the auto-saved draft if one was created
     if (draftRef.current) {
       deleteDraft(draftRef.current.mailboxId, draftRef.current.uid).catch(() => {})
@@ -179,7 +194,7 @@ export default function ComposeModal() {
         <IconButton
           variant="ghost"
           size="1"
-          onClick={closeCompose}
+          onClick={handleClose}
           style={{ color: 'white' }}
         >
           ✕
