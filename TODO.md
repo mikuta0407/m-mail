@@ -22,10 +22,6 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
   - Show reconnect/sync progress after account updates.
 - [ ] Improve search and sorting scalability.
   - Revisit global `from`/`subject` sorting, which currently requires fetching all envelopes for the mailbox.
-- [ ] Decide whether any local browser preferences should become server-side settings.
-  - README documents the current localStorage behavior.
-  - Folder order, theme, layout mode, and remote-image blocking are currently per-browser.
-
 ## P1: Security And Operations
 
 - [ ] Decide whether first-user bootstrap registration is enough for production.
@@ -49,8 +45,6 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
 - [ ] Add SMTP/outbox tests around retries, failure transitions, and Sent append best-effort behavior.
 - [ ] Add frontend tests for auth gating, mailbox URL navigation, compose flows, and settings persistence.
 - [ ] Add an end-to-end smoke script or checklist using a disposable IMAP/SMTP test server.
-- [ ] Reduce frontend bundle size or document the current Vite chunk-size warning as accepted.
-
 ## P2: Documentation Cleanup
 
 - [ ] Keep README and this TODO file in sync after each completion pass.
@@ -81,3 +75,5 @@ The following areas are implemented enough that they are no longer tracked as op
 - MIME regression tests for ISO-2022-JP headers/body and RFC 2047 attachment filenames.
 - Documented default signature behavior for compose/reply/forward.
 - Paginated `/api/search` results with frontend Previous/Next controls.
+- Documented local browser preferences as local-only for the MVP.
+- Documented the current Vite chunk-size warning as accepted for the MVP.

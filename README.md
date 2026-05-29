@@ -114,6 +114,8 @@ make build
 
 `make build` builds the frontend into `static/dist`, then builds the Go API binary with the frontend embedded.
 
+The current Vite build may warn that the main JavaScript chunk is larger than 500 kB. That warning is accepted for the MVP because the app is a self-hosted authenticated tool and code-splitting is not yet a completion blocker.
+
 ### Test
 
 ```sh
@@ -173,6 +175,8 @@ These settings are intentionally stored in `localStorage` and are local to each 
 - Folder sort order
 - Remote image blocking preference
 - Message list sort and density mode
+
+For the current MVP these remain local preferences rather than server-side settings. Revisit this only if cross-browser preference sync becomes a product requirement.
 
 ## Compose Behavior
 
