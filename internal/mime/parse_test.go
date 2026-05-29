@@ -1,12 +1,15 @@
 package mime
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/emersion/go-message/mail"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/transform"
 )
 
 // buildSimpleMessage creates a minimal text/plain RFC822 message.
@@ -120,4 +123,82 @@ func TestParse_AttachmentsAndInlinesInitialized(t *testing.T) {
 	if msg.Inlines == nil {
 		t.Error("Inlines is nil, want empty slice")
 	}
+}
+
+func TestParse_ISO2022JPSubjectAndBody(t *testing.T) {
+	subjectWord := encodedWord(t, "ISO-2022-JP", japanese.ISO2022JP.NewEncoder(), "日本語の件名")
+	body, _, err := transform.String(japanese.ISO2022JP.NewEncoder(), "本文です")
+	if err != nil {
+		t.Fatalf("encode body: %v", err)
+	}
+
+	raw := []byte(strings.Join([]string{
+		"From: " + encodedWord(t, "ISO-2022-JP", japanese.ISO2022JP.NewEncoder(), "送信者") + " <alice@example.com>",
+		"To: bob@example.com",
+		"Subject: " + subjectWord,
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=ISO-2022-JP",
+		"Content-Transfer-Encoding: base64",
+		"",
+		base64.StdEncoding.EncodeToString([]byte(body)),
+		"",
+	}, "\r\n"))
+
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if msg.Subject != "日本語の件名" {
+		t.Fatalf("Subject = %q, want 日本語の件名", msg.Subject)
+	}
+	if len(msg.From) == 0 || msg.From[0].Name != "送信者" {
+		t.Fatalf("From = %#v, want decoded display name", msg.From)
+	}
+	if !strings.Contains(msg.TextBody, "本文です") {
+		t.Fatalf("TextBody = %q, want decoded ISO-2022-JP body", msg.TextBody)
+	}
+}
+
+func TestParse_AttachmentFilenameRFC2047(t *testing.T) {
+	filename := encodedWord(t, "ISO-2022-JP", japanese.ISO2022JP.NewEncoder(), "添付資料.txt")
+	raw := []byte(strings.Join([]string{
+		"From: Alice <alice@example.com>",
+		"To: bob@example.com",
+		"Subject: attachment",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/mixed; boundary="b1"`,
+		"",
+		"--b1",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"body",
+		"--b1",
+		"Content-Type: application/octet-stream",
+		`Content-Disposition: attachment; filename="` + filename + `"`,
+		"Content-Transfer-Encoding: base64",
+		"",
+		base64.StdEncoding.EncodeToString([]byte("attachment data")),
+		"--b1--",
+		"",
+	}, "\r\n"))
+
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(msg.Attachments) != 1 {
+		t.Fatalf("len(Attachments) = %d, want 1", len(msg.Attachments))
+	}
+	if msg.Attachments[0].Filename != "添付資料.txt" {
+		t.Fatalf("Filename = %q, want 添付資料.txt", msg.Attachments[0].Filename)
+	}
+}
+
+func encodedWord(t *testing.T, charset string, transformer transform.Transformer, value string) string {
+	t.Helper()
+	encoded, _, err := transform.String(transformer, value)
+	if err != nil {
+		t.Fatalf("encode %s: %v", charset, err)
+	}
+	return "=?" + charset + "?B?" + base64.StdEncoding.EncodeToString([]byte(encoded)) + "?="
 }
