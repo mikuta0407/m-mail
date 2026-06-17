@@ -67,6 +67,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	sendH := handler.NewSendHandler(deps.DB, deps.Sessions, deps.Manager)
 	settingsH := handler.NewSettingsHandler(deps.DB, deps.Sessions, deps.Manager)
 	sigH := handler.NewSignatureHandler(deps.DB, deps.Sessions)
+	filterH := handler.NewFilterHandler(deps.DB, deps.Sessions, deps.Manager)
 	searchH := handler.NewSearchHandler(deps.DB, deps.Sessions, deps.Manager)
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	cleanup := func() { loginLimiter.Stop() }
@@ -124,6 +125,12 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 			r.Post("/signatures", sigH.Create)
 			r.Put("/signatures/{sigID}", sigH.Update)
 			r.Delete("/signatures/{sigID}", sigH.Delete)
+
+			// Filters
+			r.Get("/filters", filterH.List)
+			r.Post("/filters", filterH.Create)
+			r.Put("/filters/{filterID}", filterH.Update)
+			r.Delete("/filters/{filterID}", filterH.Delete)
 
 			// Search
 			r.Get("/search", searchH.Search)

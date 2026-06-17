@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useState, type CSSProperties } from 'react'
+import { useQuery, useMutation, useQueryClient, useQueries } from '@tanstack/react-query'
 import {
   Box, Flex, Heading, Text, Switch, Separator, Spinner,
   Button, Dialog, TextField, TextArea, IconButton, Badge,
@@ -7,8 +7,20 @@ import {
 } from '@radix-ui/themes'
 import { listNotificationPrefs, updateNotificationPref } from '../api/settings'
 import { listSignatures, createSignature, updateSignature, deleteSignature } from '../api/signatures'
+import { listFilters, createFilter, updateFilter, deleteFilter } from '../api/filters'
+import { listAccounts } from '../api/accounts'
+import { listMailboxes } from '../api/mailboxes'
 import type { Signature } from '../api/signatures'
-import type { NotificationPref } from '../api/types'
+import type {
+  Account,
+  FilterCondition,
+  FilterConditionField,
+  FilterMatchMode,
+  FilterRequest,
+  Mailbox,
+  MailFilter,
+  NotificationPref,
+} from '../api/types'
 import { useApp } from '../store/AppContext'
 import type { ColorScheme, LayoutMode } from '../store/AppContext'
 
@@ -90,6 +102,239 @@ function SignatureDialog({
   )
 }
 
+// ── Filter editor dialog ────────────────────────────────────────────────────
+
+const MAX_FILTER_CONDITIONS = 64
+
+const CONDITION_FIELD_OPTIONS: { value: FilterConditionField; label: string }[] = [
+  { value: 'mailbox', label: 'Mailbox' },
+  { value: 'from', label: 'From' },
+  { value: 'to', label: 'To' },
+  { value: 'subject', label: 'Subject' },
+  { value: 'header', label: 'Header' },
+]
+
+const selectStyle: CSSProperties = {
+  height: 30,
+  border: '1px solid var(--gray-7)',
+  borderRadius: 'var(--radius-2)',
+  background: 'var(--color-panel-solid)',
+  color: 'var(--gray-12)',
+  padding: '0 8px',
+}
+
+function mailboxName(mailboxID: string, mailboxNameByID: Map<string, string>): string {
+  return mailboxNameByID.get(mailboxID) ?? mailboxID
+}
+
+function defaultMailboxCondition(mailboxes: Mailbox[]): FilterCondition {
+  return { field: 'mailbox', value: mailboxes[0]?.id ?? '', sort_order: 0 }
+}
+
+function conditionSummary(condition: FilterCondition, mailboxNameByID: Map<string, string>): string {
+  if (condition.field === 'mailbox') return `Mailbox is ${mailboxName(condition.value, mailboxNameByID)}`
+  if (condition.field === 'header') return `${condition.header_name || 'Header'} contains ${condition.value}`
+  const label = CONDITION_FIELD_OPTIONS.find((o) => o.value === condition.field)?.label ?? condition.field
+  return `${label} contains ${condition.value}`
+}
+
+function FilterDialog({
+  filter,
+  accounts,
+  mailboxesByAccount,
+  onClose,
+}: {
+  filter: MailFilter | null
+  accounts: Account[]
+  mailboxesByAccount: Map<string, Mailbox[]>
+  onClose: () => void
+}) {
+  const queryClient = useQueryClient()
+  const initialAccountID = filter?.account_id ?? accounts[0]?.id ?? ''
+  const initialMailboxes = mailboxesByAccount.get(initialAccountID) ?? []
+  const [name, setName] = useState(filter?.name ?? '')
+  const [enabled, setEnabled] = useState(filter?.enabled ?? true)
+  const [accountID, setAccountID] = useState(initialAccountID)
+  const [targetMailboxID, setTargetMailboxID] = useState(filter?.target_mailbox_id ?? initialMailboxes[0]?.id ?? '')
+  const [matchMode, setMatchMode] = useState<FilterMatchMode>(filter?.match_mode ?? 'all')
+  const [conditions, setConditions] = useState<FilterCondition[]>(
+    filter?.conditions?.length ? filter.conditions : [defaultMailboxCondition(initialMailboxes)],
+  )
+  const [error, setError] = useState<string | null>(null)
+
+  const accountMailboxes = mailboxesByAccount.get(accountID) ?? []
+
+  const saveMutation = useMutation({
+    mutationFn: () => {
+      const payload: FilterRequest = {
+        account_id: accountID,
+        name,
+        enabled,
+        match_mode: matchMode,
+        target_mailbox_id: targetMailboxID,
+        sort_order: filter?.sort_order ?? 0,
+        conditions: conditions.map((condition, index) => ({
+          field: condition.field,
+          header_name: condition.field === 'header' ? condition.header_name ?? '' : '',
+          value: condition.value,
+          sort_order: index,
+        })),
+      }
+      return filter ? updateFilter(filter.id, payload) : createFilter(payload)
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['filters'] })
+      onClose()
+    },
+    onError: (e: Error) => setError(e.message),
+  })
+
+  function handleAccountChange(nextAccountID: string) {
+    const nextMailboxes = mailboxesByAccount.get(nextAccountID) ?? []
+    setAccountID(nextAccountID)
+    setTargetMailboxID(nextMailboxes[0]?.id ?? '')
+    setConditions([defaultMailboxCondition(nextMailboxes)])
+  }
+
+  function updateCondition(index: number, patch: Partial<FilterCondition>) {
+    setConditions((prev) => prev.map((condition, i) => {
+      if (i !== index) return condition
+      const next = { ...condition, ...patch }
+      if (patch.field) {
+        next.header_name = patch.field === 'header' ? condition.header_name ?? '' : ''
+        next.value = patch.field === 'mailbox' ? accountMailboxes[0]?.id ?? '' : ''
+      }
+      return next
+    }))
+  }
+
+  function addCondition() {
+    if (conditions.length >= MAX_FILTER_CONDITIONS) return
+    setConditions((prev) => [...prev, { field: 'from', value: '', sort_order: prev.length }])
+  }
+
+  function removeCondition(index: number) {
+    setConditions((prev) => prev.filter((_, i) => i !== index))
+  }
+
+  return (
+    <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
+      <Dialog.Content style={{ maxWidth: 760 }}>
+        <Dialog.Title>{filter ? 'Edit Filter' : 'New Filter'}</Dialog.Title>
+        <Flex direction="column" gap="3" mt="3">
+          <Flex gap="3" align="end" wrap="wrap">
+            <Box style={{ flex: '1 1 220px' }}>
+              <Text as="label" size="2" weight="medium">Name</Text>
+              <TextField.Root value={name} onChange={(e) => setName(e.target.value)} placeholder="Move invoices" mt="1" />
+            </Box>
+            <Box>
+              <Text as="label" size="2" weight="medium">Account</Text>
+              <Box mt="1">
+                <select value={accountID} onChange={(e) => handleAccountChange(e.target.value)} style={{ ...selectStyle, minWidth: 180 }}>
+                  {accounts.map((account) => (
+                    <option key={account.id} value={account.id}>{account.display_name || account.username}</option>
+                  ))}
+                </select>
+              </Box>
+            </Box>
+            <Flex align="center" gap="2" style={{ height: 30 }}>
+              <Text size="2">Enabled</Text>
+              <Switch checked={enabled} onCheckedChange={setEnabled} />
+            </Flex>
+          </Flex>
+
+          <Flex gap="3" align="end" wrap="wrap">
+            <Box>
+              <Text as="label" size="2" weight="medium">Match</Text>
+              <Box mt="1">
+                <select value={matchMode} onChange={(e) => setMatchMode(e.target.value as FilterMatchMode)} style={selectStyle}>
+                  <option value="all">All conditions</option>
+                  <option value="any">Any condition</option>
+                </select>
+              </Box>
+            </Box>
+            <Box style={{ flex: '1 1 220px' }}>
+              <Text as="label" size="2" weight="medium">Move to</Text>
+              <Box mt="1">
+                <select value={targetMailboxID} onChange={(e) => setTargetMailboxID(e.target.value)} style={{ ...selectStyle, width: '100%' }}>
+                  {accountMailboxes.map((mailbox) => (
+                    <option key={mailbox.id} value={mailbox.id}>{mailbox.name}</option>
+                  ))}
+                </select>
+              </Box>
+            </Box>
+          </Flex>
+
+          <Box>
+            <Flex align="center" justify="between" mb="2">
+              <Text size="2" weight="medium">Conditions</Text>
+              <Button size="1" variant="soft" onClick={addCondition} disabled={conditions.length >= MAX_FILTER_CONDITIONS}>
+                Add Condition
+              </Button>
+            </Flex>
+            <Flex direction="column" gap="2">
+              {conditions.map((condition, index) => (
+                <Flex key={index} gap="2" align="center" wrap="wrap">
+                  <select
+                    value={condition.field}
+                    onChange={(e) => updateCondition(index, { field: e.target.value as FilterConditionField })}
+                    style={selectStyle}
+                  >
+                    {CONDITION_FIELD_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                  {condition.field === 'header' && (
+                    <TextField.Root
+                      value={condition.header_name ?? ''}
+                      onChange={(e) => updateCondition(index, { header_name: e.target.value })}
+                      placeholder="Header name"
+                      style={{ width: 150 }}
+                    />
+                  )}
+                  {condition.field === 'mailbox' ? (
+                    <select
+                      value={condition.value}
+                      onChange={(e) => updateCondition(index, { value: e.target.value })}
+                      style={{ ...selectStyle, minWidth: 220 }}
+                    >
+                      {accountMailboxes.map((mailbox) => (
+                        <option key={mailbox.id} value={mailbox.id}>{mailbox.name}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <TextField.Root
+                      value={condition.value}
+                      onChange={(e) => updateCondition(index, { value: e.target.value })}
+                      placeholder="Contains"
+                      style={{ flex: '1 1 180px' }}
+                    />
+                  )}
+                  <IconButton variant="ghost" size="1" color="red" onClick={() => removeCondition(index)} disabled={conditions.length <= 1}>
+                    x
+                  </IconButton>
+                </Flex>
+              ))}
+            </Flex>
+            <Text size="1" color="gray" mt="2" as="p">{conditions.length}/{MAX_FILTER_CONDITIONS} conditions</Text>
+          </Box>
+
+          {error && <Text size="2" color="red">{error}</Text>}
+          {accountMailboxes.length === 0 && <Text size="2" color="red">No mailboxes are available for this account.</Text>}
+          <Flex gap="2" justify="end">
+            <Dialog.Close>
+              <Button variant="soft" color="gray">Cancel</Button>
+            </Dialog.Close>
+            <Button onClick={() => saveMutation.mutate()} loading={saveMutation.isPending} disabled={accountMailboxes.length === 0}>
+              Save
+            </Button>
+          </Flex>
+        </Flex>
+      </Dialog.Content>
+    </Dialog.Root>
+  )
+}
+
 // ── Main settings page ───────────────────────────────────────────────────────
 
 const LAYOUT_OPTIONS: { mode: LayoutMode; label: string; description: string }[] = [
@@ -112,6 +357,34 @@ export default function SettingsPage() {
       updateNotificationPref(mailboxId, pref),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['notification-prefs'] }),
   })
+
+  const { data: accounts = [] } = useQuery({
+    queryKey: ['accounts'],
+    queryFn: listAccounts,
+  })
+  const mailboxQueries = useQueries({
+    queries: accounts.map((account) => ({
+      queryKey: ['mailboxes', account.id],
+      queryFn: () => listMailboxes(account.id),
+    })),
+  })
+  const mailboxesByAccount = new Map<string, Mailbox[]>()
+  const mailboxNameByID = new Map<string, string>()
+  accounts.forEach((account, index) => {
+    const mailboxes = mailboxQueries[index]?.data ?? []
+    mailboxesByAccount.set(account.id, mailboxes)
+    mailboxes.forEach((mailbox) => mailboxNameByID.set(mailbox.id, mailbox.name))
+  })
+
+  const { data: filters = [], isLoading: filtersLoading } = useQuery({
+    queryKey: ['filters'],
+    queryFn: listFilters,
+  })
+  const deleteFilterMutation = useMutation({
+    mutationFn: (id: string) => deleteFilter(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['filters'] }),
+  })
+  const [editingFilter, setEditingFilter] = useState<MailFilter | null | 'new'>(null)
 
   async function handleDesktopToggle(pref: NotificationPref, checked: boolean) {
     if (checked) {
@@ -236,6 +509,61 @@ export default function SettingsPage() {
 
       <Separator size="4" my="4" />
 
+      {/* ── Filters ── */}
+      <Flex justify="between" align="center" mb="3">
+        <Heading size="5">Filters</Heading>
+        <Button size="2" variant="soft" onClick={() => setEditingFilter('new')} disabled={accounts.length === 0}>
+          + New Filter
+        </Button>
+      </Flex>
+
+      {filtersLoading ? (
+        <Spinner size="2" />
+      ) : filters.length === 0 ? (
+        <Text color="gray" size="2">No filters yet.</Text>
+      ) : (
+        <Flex direction="column" gap="2" mb="4">
+          {filters.map((filter) => {
+            const account = accounts.find((item) => item.id === filter.account_id)
+            const summaries = filter.conditions.map((condition) => conditionSummary(condition, mailboxNameByID))
+            return (
+              <Box
+                key={filter.id}
+                style={{
+                  border: '1px solid var(--gray-5)',
+                  borderRadius: 'var(--radius-2)',
+                  padding: 'var(--space-3)',
+                }}
+              >
+                <Flex justify="between" align="start" gap="3">
+                  <Box style={{ minWidth: 0 }}>
+                    <Flex align="center" gap="2" wrap="wrap">
+                      <Text size="2" weight="medium">{filter.name}</Text>
+                      <Badge color={filter.enabled ? 'green' : 'gray'} size="1">{filter.enabled ? 'Enabled' : 'Disabled'}</Badge>
+                      <Badge color="blue" size="1">{filter.match_mode === 'all' ? 'AND' : 'OR'}</Badge>
+                    </Flex>
+                    <Text size="1" color="gray" as="p" mt="1">
+                      {(account?.display_name || account?.username || filter.account_id)} to {mailboxName(filter.target_mailbox_id, mailboxNameByID)}
+                    </Text>
+                    <Text size="1" color="gray" as="p" mt="1">
+                      {summaries.join(filter.match_mode === 'all' ? ' AND ' : ' OR ')}
+                    </Text>
+                  </Box>
+                  <Flex gap="1" style={{ flexShrink: 0 }}>
+                    <IconButton variant="ghost" size="1" onClick={() => setEditingFilter(filter)}>Edit</IconButton>
+                    <IconButton variant="ghost" size="1" color="red" onClick={() => deleteFilterMutation.mutate(filter.id)}>
+                      Delete
+                    </IconButton>
+                  </Flex>
+                </Flex>
+              </Box>
+            )
+          })}
+        </Flex>
+      )}
+
+      <Separator size="4" my="4" />
+
       {/* ── Notifications ── */}
       <Flex align="center" justify="between" mb={notifOpen ? '2' : '0'}>
         <Heading size="5">Notifications</Heading>
@@ -307,6 +635,14 @@ export default function SettingsPage() {
         <SignatureDialog
           sig={editingSig === 'new' ? null : editingSig}
           onClose={() => setEditingSig(null)}
+        />
+      )}
+      {editingFilter !== null && (
+        <FilterDialog
+          filter={editingFilter === 'new' ? null : editingFilter}
+          accounts={accounts}
+          mailboxesByAccount={mailboxesByAccount}
+          onClose={() => setEditingFilter(null)}
         />
       )}
     </Box>

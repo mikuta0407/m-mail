@@ -14,6 +14,7 @@ type EventType string
 
 const (
 	EventMailNew     EventType = "mail.new"
+	EventMailMoved   EventType = "mail.moved"
 	EventUnreadCount EventType = "unread.count"
 	EventFlagsUpdate EventType = "flags.updated"
 	EventSyncStatus  EventType = "sync.status"
@@ -33,6 +34,16 @@ type MailNewData struct {
 	Subject   string    `json:"subject"`
 	From      []Address `json:"from"`
 	Date      time.Time `json:"date"`
+}
+
+// MailMovedData is the payload for mail.moved events.
+type MailMovedData struct {
+	AccountID       string `json:"account_id"`
+	SourceMailboxID string `json:"source_mailbox_id"`
+	TargetMailboxID string `json:"target_mailbox_id"`
+	UID             uint32 `json:"uid"`
+	FilterID        string `json:"filter_id,omitempty"`
+	FilterName      string `json:"filter_name,omitempty"`
 }
 
 // UnreadCountData is the payload for unread.count events.

@@ -181,6 +181,8 @@ func (m *AccountManager) startAccount(ctx context.Context, account db.AccountWit
 		}
 	}
 
+	go RunFilterLoop(accCtx, account.ID, userID, opClient, m.database, m.broker)
+
 	slog.Info("manager: account started",
 		"account", account.ID, "idle_loops", len(state.idleLoops))
 	m.publishSyncStatus(userID, account.ID, "idle", "Account sync ready.")

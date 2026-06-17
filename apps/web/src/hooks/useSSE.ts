@@ -18,6 +18,12 @@ interface FlagsUpdatedData {
   flags: string[]
 }
 
+interface MailMovedData {
+  source_mailbox_id: string
+  target_mailbox_id: string
+  uid: number
+}
+
 interface SyncStatusData {
   account_id: string
   status: 'syncing' | 'idle' | 'error'
@@ -57,7 +63,7 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
       }
 
       // Named event types from server
-      ;(['mail.new', 'unread.count', 'flags.updated', 'sync.status'] as const).forEach((type) => {
+      ;(['mail.new', 'mail.moved', 'unread.count', 'flags.updated', 'sync.status'] as const).forEach((type) => {
         es.addEventListener(type, (e) => {
           try {
             const data = JSON.parse((e as MessageEvent).data)
@@ -112,6 +118,14 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           queryClient.invalidateQueries({
             queryKey: ['message', data.mailbox_id, data.uid],
           })
+          break
+        }
+        case 'mail.moved': {
+          const data = event.data as MailMovedData
+          queryClient.invalidateQueries({ queryKey: ['messages', data.source_mailbox_id] })
+          queryClient.invalidateQueries({ queryKey: ['messages', data.target_mailbox_id] })
+          queryClient.invalidateQueries({ queryKey: ['message', data.source_mailbox_id, data.uid] })
+          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
           break
         }
         case 'unread.count': {

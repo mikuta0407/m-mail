@@ -134,6 +134,40 @@ export interface NotificationPref {
   desktop_enabled: boolean
 }
 
+export type FilterMatchMode = 'all' | 'any'
+export type FilterConditionField = 'from' | 'to' | 'subject' | 'header' | 'mailbox'
+
+export interface FilterCondition {
+  id?: string
+  field: FilterConditionField
+  header_name?: string
+  value: string
+  sort_order: number
+}
+
+export interface MailFilter {
+  id: string
+  account_id: string
+  name: string
+  enabled: boolean
+  match_mode: FilterMatchMode
+  target_mailbox_id: string
+  sort_order: number
+  conditions: FilterCondition[]
+  created_at: string
+  updated_at: string
+}
+
+export interface FilterRequest {
+  account_id: string
+  name: string
+  enabled: boolean
+  match_mode: FilterMatchMode
+  target_mailbox_id: string
+  sort_order: number
+  conditions: FilterCondition[]
+}
+
 export interface APIError {
   error: string
   code: string

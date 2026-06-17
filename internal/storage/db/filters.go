@@ -1,0 +1,320 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const MaxFilterConditions = 64
+
+type MailFilter struct {
+	ID              string            `json:"id"`
+	UserID          string            `json:"user_id,omitempty"`
+	AccountID       string            `json:"account_id"`
+	Name            string            `json:"name"`
+	Enabled         bool              `json:"enabled"`
+	MatchMode       string            `json:"match_mode"`
+	TargetMailboxID string            `json:"target_mailbox_id"`
+	SortOrder       int               `json:"sort_order"`
+	Conditions      []FilterCondition `json:"conditions"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
+}
+
+type FilterCondition struct {
+	ID         string `json:"id,omitempty"`
+	FilterID   string `json:"filter_id,omitempty"`
+	Field      string `json:"field"`
+	HeaderName string `json:"header_name,omitempty"`
+	Value      string `json:"value"`
+	SortOrder  int    `json:"sort_order"`
+}
+
+type FilterParams struct {
+	AccountID       string            `json:"account_id"`
+	Name            string            `json:"name"`
+	Enabled         bool              `json:"enabled"`
+	MatchMode       string            `json:"match_mode"`
+	TargetMailboxID string            `json:"target_mailbox_id"`
+	SortOrder       int               `json:"sort_order"`
+	Conditions      []FilterCondition `json:"conditions"`
+}
+
+func (p *FilterParams) Normalize() {
+	p.AccountID = strings.TrimSpace(p.AccountID)
+	p.Name = strings.TrimSpace(p.Name)
+	p.MatchMode = strings.TrimSpace(strings.ToLower(p.MatchMode))
+	if p.MatchMode == "" {
+		p.MatchMode = "all"
+	}
+	p.TargetMailboxID = strings.TrimSpace(p.TargetMailboxID)
+	for i := range p.Conditions {
+		p.Conditions[i].Field = strings.TrimSpace(strings.ToLower(p.Conditions[i].Field))
+		p.Conditions[i].HeaderName = strings.TrimSpace(p.Conditions[i].HeaderName)
+		p.Conditions[i].Value = strings.TrimSpace(p.Conditions[i].Value)
+		p.Conditions[i].SortOrder = i
+	}
+}
+
+func (p FilterParams) Validate() error {
+	if p.AccountID == "" {
+		return fmt.Errorf("account_id is required")
+	}
+	if p.Name == "" {
+		return fmt.Errorf("name is required")
+	}
+	if p.MatchMode != "all" && p.MatchMode != "any" {
+		return fmt.Errorf("match_mode must be all or any")
+	}
+	if p.TargetMailboxID == "" {
+		return fmt.Errorf("target_mailbox_id is required")
+	}
+	if len(p.Conditions) == 0 {
+		return fmt.Errorf("at least one condition is required")
+	}
+	if len(p.Conditions) > MaxFilterConditions {
+		return fmt.Errorf("conditions must be %d or fewer", MaxFilterConditions)
+	}
+
+	hasMailboxCondition := false
+	for _, c := range p.Conditions {
+		if c.Value == "" {
+			return fmt.Errorf("condition value is required")
+		}
+		switch c.Field {
+		case "from", "to", "subject":
+			// ok
+		case "header":
+			if c.HeaderName == "" {
+				return fmt.Errorf("header_name is required for header conditions")
+			}
+		case "mailbox":
+			hasMailboxCondition = true
+		default:
+			return fmt.Errorf("unsupported condition field: %s", c.Field)
+		}
+	}
+	if !hasMailboxCondition {
+		return fmt.Errorf("at least one mailbox condition is required")
+	}
+	return nil
+}
+
+func (db *DB) ListFilters(ctx context.Context, userID string) ([]MailFilter, error) {
+	filters, err := db.listFilters(ctx, `WHERE user_id = ?`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list filters: %w", err)
+	}
+	return filters, nil
+}
+
+func (db *DB) ListEnabledFiltersForAccount(ctx context.Context, accountID string) ([]MailFilter, error) {
+	filters, err := db.listFilters(ctx, `WHERE account_id = ? AND enabled = 1`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("list enabled filters: %w", err)
+	}
+	return filters, nil
+}
+
+func (db *DB) GetFilter(ctx context.Context, userID, filterID string) (MailFilter, error) {
+	filters, err := db.listFilters(ctx, `WHERE id = ? AND user_id = ?`, filterID, userID)
+	if err != nil {
+		return MailFilter{}, fmt.Errorf("get filter: %w", err)
+	}
+	if len(filters) == 0 {
+		return MailFilter{}, ErrNotFound
+	}
+	return filters[0], nil
+}
+
+func (db *DB) CreateFilter(ctx context.Context, userID string, p FilterParams) (MailFilter, error) {
+	p.Normalize()
+	if err := p.Validate(); err != nil {
+		return MailFilter{}, err
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return MailFilter{}, fmt.Errorf("begin filter create: %w", err)
+	}
+	defer tx.Rollback()
+
+	if p.SortOrder == 0 {
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(sort_order), -1) + 1 FROM mail_filters WHERE user_id = ?`,
+			userID,
+		).Scan(&p.SortOrder); err != nil {
+			return MailFilter{}, fmt.Errorf("next filter order: %w", err)
+		}
+	}
+
+	row := tx.QueryRowContext(ctx, `
+		INSERT INTO mail_filters (user_id, account_id, name, enabled, match_mode, target_mailbox_id, sort_order)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		RETURNING id`,
+		userID, p.AccountID, p.Name, boolToInt(p.Enabled), p.MatchMode, p.TargetMailboxID, p.SortOrder,
+	)
+	var filterID string
+	if err := row.Scan(&filterID); err != nil {
+		return MailFilter{}, fmt.Errorf("insert filter: %w", err)
+	}
+	if err := insertFilterConditions(ctx, tx, filterID, p.Conditions); err != nil {
+		return MailFilter{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return MailFilter{}, fmt.Errorf("commit filter create: %w", err)
+	}
+	return db.GetFilter(ctx, userID, filterID)
+}
+
+func (db *DB) UpdateFilter(ctx context.Context, userID, filterID string, p FilterParams) (MailFilter, error) {
+	p.Normalize()
+	if err := p.Validate(); err != nil {
+		return MailFilter{}, err
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return MailFilter{}, fmt.Errorf("begin filter update: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE mail_filters
+		SET account_id = ?, name = ?, enabled = ?, match_mode = ?, target_mailbox_id = ?, sort_order = ?,
+		    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+		WHERE id = ? AND user_id = ?`,
+		p.AccountID, p.Name, boolToInt(p.Enabled), p.MatchMode, p.TargetMailboxID, p.SortOrder,
+		filterID, userID,
+	)
+	if err != nil {
+		return MailFilter{}, fmt.Errorf("update filter: %w", err)
+	}
+	rows, _ := res.RowsAffected()
+	if rows == 0 {
+		return MailFilter{}, ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mail_filter_conditions WHERE filter_id = ?`, filterID); err != nil {
+		return MailFilter{}, fmt.Errorf("delete filter conditions: %w", err)
+	}
+	if err := insertFilterConditions(ctx, tx, filterID, p.Conditions); err != nil {
+		return MailFilter{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return MailFilter{}, fmt.Errorf("commit filter update: %w", err)
+	}
+	return db.GetFilter(ctx, userID, filterID)
+}
+
+func (db *DB) DeleteFilter(ctx context.Context, userID, filterID string) error {
+	res, err := db.ExecContext(ctx, `DELETE FROM mail_filters WHERE id = ? AND user_id = ?`, filterID, userID)
+	if err != nil {
+		return fmt.Errorf("delete filter: %w", err)
+	}
+	rows, _ := res.RowsAffected()
+	if rows == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (db *DB) UpdateLastUID(ctx context.Context, mailboxID string, lastUID int64) error {
+	_, err := db.ExecContext(ctx, `UPDATE mailboxes SET last_uid = ?, last_sync_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?`, lastUID, mailboxID)
+	return err
+}
+
+func (db *DB) UpdateLastUIDIfZero(ctx context.Context, mailboxID string, lastUID int64) error {
+	_, err := db.ExecContext(ctx, `UPDATE mailboxes SET last_uid = ?, last_sync_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ? AND last_uid = 0`, lastUID, mailboxID)
+	return err
+}
+
+type filterRow struct {
+	filter  MailFilter
+	enabled int
+}
+
+func (db *DB) listFilters(ctx context.Context, where string, args ...any) ([]MailFilter, error) {
+	query := `
+		SELECT id, user_id, account_id, name, enabled, match_mode, target_mailbox_id, sort_order, created_at, updated_at
+		FROM mail_filters ` + where + `
+		ORDER BY sort_order ASC, created_at ASC`
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var filters []MailFilter
+	for rows.Next() {
+		var f MailFilter
+		var enabled int
+		if err := rows.Scan(&f.ID, &f.UserID, &f.AccountID, &f.Name, &enabled, &f.MatchMode, &f.TargetMailboxID, &f.SortOrder, &f.CreatedAt, &f.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan filter: %w", err)
+		}
+		f.Enabled = enabled == 1
+		filters = append(filters, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(filters) == 0 {
+		return []MailFilter{}, nil
+	}
+
+	for i := range filters {
+		conditions, err := db.listFilterConditions(ctx, filters[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		filters[i].Conditions = conditions
+	}
+	return filters, nil
+}
+
+func (db *DB) listFilterConditions(ctx context.Context, filterID string) ([]FilterCondition, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT id, filter_id, field, header_name, value, sort_order
+		FROM mail_filter_conditions
+		WHERE filter_id = ?
+		ORDER BY sort_order ASC, id ASC`,
+		filterID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list filter conditions: %w", err)
+	}
+	defer rows.Close()
+
+	var conditions []FilterCondition
+	for rows.Next() {
+		var c FilterCondition
+		if err := rows.Scan(&c.ID, &c.FilterID, &c.Field, &c.HeaderName, &c.Value, &c.SortOrder); err != nil {
+			return nil, fmt.Errorf("scan filter condition: %w", err)
+		}
+		conditions = append(conditions, c)
+	}
+	if conditions == nil {
+		conditions = []FilterCondition{}
+	}
+	return conditions, rows.Err()
+}
+
+func insertFilterConditions(ctx context.Context, tx *sql.Tx, filterID string, conditions []FilterCondition) error {
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO mail_filter_conditions (filter_id, field, header_name, value, sort_order)
+		VALUES (?, ?, ?, ?, ?)`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare filter conditions: %w", err)
+	}
+	defer stmt.Close()
+
+	for i, c := range conditions {
+		if _, err := stmt.ExecContext(ctx, filterID, c.Field, c.HeaderName, c.Value, i); err != nil {
+			return fmt.Errorf("insert filter condition: %w", err)
+		}
+	}
+	return nil
+}

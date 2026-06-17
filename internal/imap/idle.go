@@ -19,13 +19,13 @@ const (
 
 // IDLEConfig holds the parameters needed to run an IDLE loop for one mailbox.
 type IDLEConfig struct {
-	Account   db.AccountWithSecret
-	Mailbox   db.Mailbox
-	UserID    string
-	Password  string // decrypted IMAP password
-	OpClient  *Client
-	Broker    *notify.Broker
-	Database  *db.DB
+	Account  db.AccountWithSecret
+	Mailbox  db.Mailbox
+	UserID   string
+	Password string // decrypted IMAP password
+	OpClient *Client
+	Broker   *notify.Broker
+	Database *db.DB
 }
 
 // IDLELoop monitors a mailbox for new messages.
@@ -137,10 +137,13 @@ func runWithIDLE(
 		}
 
 		if newCount > *knownCount {
-			if err := fetchAndPublishNew(ctx, cfg, idleConn, *knownCount, newCount); err != nil {
+			finalCount, err := fetchAndPublishNew(ctx, cfg, idleConn, *knownCount, newCount)
+			if err != nil {
 				slog.Warn("imap: fetch new failed", "error", err)
+				*knownCount = newCount
+			} else {
+				*knownCount = finalCount
 			}
-			*knownCount = newCount
 		}
 	}
 }
@@ -175,10 +178,13 @@ func runWithNOOP(
 				if err != nil {
 					return fmt.Errorf("re-select: %w", err)
 				}
-				if err := fetchAndPublishNew(ctx, cfg, idleConn, *knownCount, selectData.NumMessages); err != nil {
+				finalCount, err := fetchAndPublishNew(ctx, cfg, idleConn, *knownCount, selectData.NumMessages)
+				if err != nil {
 					slog.Warn("imap: fetch new (noop) failed", "error", err)
+					*knownCount = newCount
+				} else {
+					*knownCount = finalCount
 				}
-				*knownCount = newCount
 			}
 
 			// Persist and publish current unread count
@@ -206,24 +212,67 @@ func fetchAndPublishNew(
 	cfg IDLEConfig,
 	idleConn *imapclient.Client,
 	knownCount, newCount uint32,
-) error {
+) (uint32, error) {
 	if newCount <= knownCount {
-		return nil
+		return newCount, nil
+	}
+	finalCount := newCount
+	moved := false
+	latestUID := int64(0)
+
+	filters, err := cfg.Database.ListEnabledFiltersForAccount(ctx, cfg.Account.ID)
+	if err != nil {
+		slog.Warn("imap: list filters failed", "account", cfg.Account.ID, "error", err)
+		filters = []db.MailFilter{}
+	}
+	mailboxByID := map[string]db.Mailbox{cfg.Mailbox.ID: cfg.Mailbox}
+	if len(filters) > 0 {
+		mailboxes, err := cfg.Database.ListMailboxes(ctx, cfg.Account.ID)
+		if err != nil {
+			slog.Warn("imap: list mailboxes for filters failed", "account", cfg.Account.ID, "error", err)
+		} else {
+			for _, mailbox := range mailboxes {
+				mailboxByID[mailbox.ID] = mailbox
+			}
+		}
 	}
 
 	// Fetch headers of the new messages by sequence range
 	var seqSet imap.SeqSet
 	seqSet.AddRange(knownCount+1, newCount)
-	msgs, err := idleConn.Fetch(seqSet, &imap.FetchOptions{
+	section := &imap.FetchItemBodySection{Specifier: imap.PartSpecifierHeader, Peek: true}
+	fetchOptions := &imap.FetchOptions{
 		UID:      true,
 		Flags:    true,
 		Envelope: true,
+	}
+	if len(filters) > 0 {
+		fetchOptions.BodySection = []*imap.FetchItemBodySection{section}
+	}
+	msgs, err := idleConn.Fetch(seqSet, &imap.FetchOptions{
+		UID:         fetchOptions.UID,
+		Flags:       fetchOptions.Flags,
+		Envelope:    fetchOptions.Envelope,
+		BodySection: fetchOptions.BodySection,
 	}).Collect()
 	if err != nil {
-		return fmt.Errorf("fetch new: %w", err)
+		return finalCount, fmt.Errorf("fetch new: %w", err)
 	}
 
 	for _, msg := range msgs {
+		if int64(msg.UID) > latestUID {
+			latestUID = int64(msg.UID)
+		}
+		candidate := candidateFromFetchMessage(msg)
+		if len(filters) > 0 {
+			result, err := ApplyFiltersToCandidate(ctx, cfg.OpClient, cfg.Database, cfg.Broker, cfg.UserID, cfg.Mailbox, mailboxByID, filters, candidate)
+			if err != nil {
+				slog.Warn("imap: apply filter to new message failed", "mailbox", cfg.Mailbox.Name, "uid", candidate.UID, "error", err)
+			} else if result.Moved {
+				moved = true
+				continue
+			}
+		}
 		if msg.Envelope == nil {
 			continue
 		}
@@ -245,9 +294,18 @@ func fetchAndPublishNew(
 			Data: event,
 		})
 	}
+	if latestUID > 0 {
+		_ = cfg.Database.UpdateLastUID(ctx, cfg.Mailbox.ID, latestUID)
+	}
+	if moved {
+		statusData, err := idleConn.Status(cfg.Mailbox.Name, &imap.StatusOptions{NumMessages: true}).Wait()
+		if err == nil && statusData.NumMessages != nil {
+			finalCount = *statusData.NumMessages
+		}
+	}
 
 	// Refresh unread count after new messages
-	return fetchAndPublishUnread(ctx, cfg, idleConn)
+	return finalCount, fetchAndPublishUnread(ctx, cfg, idleConn)
 }
 
 func fetchAndPublishUnread(ctx context.Context, cfg IDLEConfig, idleConn *imapclient.Client) error {

@@ -74,3 +74,4 @@ The following areas are implemented enough that they are no longer tracked as op
 - Added regression coverage for `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy` security headers.
 - Added queued-send outbox polling so compose surfaces sent and failed delivery states via toasts.
 - Added account sync status SSE notifications for reconnect/sync progress and failures.
+- Added automatic mail filters with AND/OR condition matching, up to 64 conditions per filter, source mailbox scoping, IMAP move actions, and SSE refresh for moved messages.
