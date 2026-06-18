@@ -6,7 +6,7 @@ This repository is no longer just a scaffold. The app has a working Go API, SQLi
 
 ## Current Status
 
-As of 2026-05-29:
+As of 2026-06-18:
 
 - Go tests pass with `go test ./...`.
 - Frontend production build passes with `cd apps/web && npm run build`.
@@ -24,6 +24,7 @@ As of 2026-05-29:
 - Message list, message detail, flag updates, mark-all-read, folder sync
 - Server-side message sorting by date/from/subject
 - IMAP search across one mailbox or all account mailboxes
+- Automatic mail filters with source mailbox scoping, AND/OR condition matching, and IMAP move actions
 - HTML email sanitization with bluemonday
 - Attachment download with safe content headers
 - Raw `.eml` download and message source view
@@ -32,7 +33,7 @@ As of 2026-05-29:
 - Reply, reply-all, forward, CC/BCC, and default signatures
 - SSE-based new-mail, unread-count, flag, and sync-status updates
 - Per-folder notification settings and optional desktop notifications
-- React UI with sidebar, mailbox tree, three layout modes, dark/system theme, search, account settings, signatures, context menus, D&D move, and multi-select move
+- React UI with sidebar, mailbox tree, three layout modes, dark/system theme, search, account settings, signatures, filters, context menus, D&D move, and multi-select move
 - Docker image and `docker compose` setup with persistent SQLite data
 
 ## Known Not-Ready Areas
@@ -148,13 +149,13 @@ Browser / React SPA
 Go API server (chi)
         |-- gorilla/sessions + gorilla/csrf
         |-- SQLite via modernc.org/sqlite + embedded goose migrations
-        |-- IMAP operation connections and notification IDLE loops
+        |-- IMAP operation connections, notification IDLE loops, and filter polling
         |-- SMTP outbox worker
         |-- SSE broker
         `-- embedded frontend from static/dist
 ```
 
-The MVP intentionally does not cache message bodies or attachments in the database. Message lists, bodies, parts, raw `.eml`, and search results are fetched from IMAP on demand. The database stores users, account settings, mailbox metadata, unread counts, notification preferences, signatures, and the SMTP outbox.
+The MVP intentionally does not cache message bodies or attachments in the database. Message lists, bodies, parts, raw `.eml`, and search results are fetched from IMAP on demand. The database stores users, account settings, mailbox metadata, unread counts, notification preferences, signatures, mail filters, and the SMTP outbox.
 
 ## Deployment Notes
 
@@ -186,6 +187,14 @@ For the current MVP these remain local preferences rather than server-side setti
 
 - Default signatures are inserted automatically for new messages only.
 - Replies and forwards preserve the quoted content without auto-inserting the default signature; users can add signatures manually if needed.
+
+## Mail Filters
+
+- Filters are configured in Settings and can be enabled or disabled individually.
+- Each filter has one or more source mailbox conditions, one target mailbox, and up to 64 total conditions.
+- Conditions can match `from`, `to`, `Subject`, arbitrary header name/value pairs, and source mailboxes.
+- A filter can require all non-mailbox conditions to match, or any non-mailbox condition to match.
+- Matching messages are moved with the IMAP move path. The UI receives SSE updates for both source and target folders so message lists and unread counts refresh after the move.
 
 ## Non-Goals For The Current MVP
 
