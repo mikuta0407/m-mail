@@ -2,6 +2,8 @@
 
 Self-hosted web IMAP/SMTP mail client with a Gmail-like UI.
 
+日本語版: [README.ja.md](README.ja.md)
+
 This repository is no longer just a scaffold. The app has a working Go API, SQLite storage, IMAP/SMTP integration, an embedded React frontend, and Docker packaging. It is still pre-production: see [TODO.md](TODO.md) for the remaining work before calling it complete.
 
 ## Current Status
