@@ -78,7 +78,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 		r.Get("/csrf-token", handler.CSRFToken)
 		r.Get("/config", appConfigHandler(deps.AppName, deps.AccentColor))
 		r.With(loginLimiter.Limit).Post("/login", authH.Login)
-		r.With(loginLimiter.Limit).Post("/register", authH.Register) // TODO: remove before production
+		r.With(loginLimiter.Limit).Post("/register", authH.Register)
 
 		// Authenticated
 		r.Group(func(r chi.Router) {

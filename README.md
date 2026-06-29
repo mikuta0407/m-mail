@@ -18,7 +18,7 @@ As of 2026-06-18:
 ## Implemented Features
 
 - Cookie session auth with CSRF protection and login rate limiting
-- First-user bootstrap registration endpoint for local setup
+- User registration endpoint for creating login users
 - Multi-account IMAP/SMTP CRUD with IMAP and SMTP connection testing
 - SQLite database with embedded goose migrations
 - Encrypted IMAP/SMTP secrets using AES-256-GCM
@@ -40,7 +40,7 @@ As of 2026-06-18:
 
 ## Known Not-Ready Areas
 
-- `/api/register` only creates the first user. Run bootstrap setup before public exposure, or replace it with a stricter admin/invite flow.
+- `/api/register` allows self-service user creation. For internet-facing deployments, consider replacing it with a stricter admin/invite flow.
 - External IMAP/SMTP compatibility has not been fully smoke-tested across providers.
 - Security and operational hardening are incomplete.
 
@@ -68,9 +68,9 @@ docker compose up -d
 
 Open `http://localhost:8080`.
 
-### 3. Create the first user
+### 3. Create a user
 
-The registration endpoint is a first-user bootstrap. It creates a user only while the database has no users; after that it returns `403 REGISTRATION_CLOSED`.
+The registration endpoint creates login users. Duplicate emails are rejected with `409 EMAIL_TAKEN`.
 
 ```sh
 curl -s -X POST http://localhost:8080/api/register \
@@ -78,7 +78,7 @@ curl -s -X POST http://localhost:8080/api/register \
   -d '{"email":"you@example.com","password":"yourpassword"}'
 ```
 
-Run this before exposing the instance publicly, or replace it with an admin/invite flow for production deployments.
+For public deployments, consider replacing self-service registration with an admin/invite flow.
 
 ## Development
 

@@ -148,20 +148,53 @@ func TestRegister_Success(t *testing.T) {
 	}
 }
 
-func TestRegister_ClosedAfterFirstUser(t *testing.T) {
+func TestRegister_AllowsSecondUser(t *testing.T) {
 	db := openTestDB(t)
 	sessions := newTestSessions()
-	createTestUser(t, db, "existing@example.com", "pw")
 	h := handler.NewAuthHandler(db, sessions)
 
-	body := `{"email":"second@example.com","password":"another"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(body))
+	firstBody := `{"email":"first@example.com","password":"firstpw"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(firstBody))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
+	h.Register(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("first status = %d, want 201; body: %s", rec.Code, rec.Body.String())
+	}
+
+	secondBody := `{"email":"second@example.com","password":"secondpw"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(secondBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
 
 	h.Register(rec, req)
 
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("status = %d, want 403", rec.Code)
+	if rec.Code != http.StatusCreated {
+		t.Errorf("status = %d, want 201; body: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRegister_DuplicateEmail(t *testing.T) {
+	db := openTestDB(t)
+	sessions := newTestSessions()
+	h := handler.NewAuthHandler(db, sessions)
+
+	body := `{"email":"dup@example.com","password":"pw1"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.Register(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("first status = %d, want 201; body: %s", rec.Code, rec.Body.String())
+	}
+
+	body = `{"email":"dup@example.com","password":"pw2"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.Register(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Errorf("status = %d, want 409; body: %s", rec.Code, rec.Body.String())
 	}
 }
