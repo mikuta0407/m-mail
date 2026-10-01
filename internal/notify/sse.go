@@ -74,8 +74,9 @@ type Address struct {
 
 // Broker dispatches SSE events to connected clients per user.
 type Broker struct {
-	mu      sync.RWMutex
-	clients map[string][]chan Event // userID -> channels
+	mu       sync.RWMutex
+	clients  map[string][]chan Event // userID -> channels
+	shutdown bool
 }
 
 func NewBroker() *Broker {
@@ -84,9 +85,15 @@ func NewBroker() *Broker {
 
 // Subscribe registers a channel for the given user.
 // The returned function must be called to unsubscribe (e.g. defer unsub()).
+// After Shutdown, the returned channel is already closed.
 func (b *Broker) Subscribe(userID string) (<-chan Event, func()) {
 	ch := make(chan Event, 16)
 	b.mu.Lock()
+	if b.shutdown {
+		b.mu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
 	b.clients[userID] = append(b.clients[userID], ch)
 	b.mu.Unlock()
 
@@ -96,13 +103,19 @@ func (b *Broker) Subscribe(userID string) (<-chan Event, func()) {
 		chs := b.clients[userID]
 		for i, c := range chs {
 			if c == ch {
-				b.clients[userID] = append(chs[:i], chs[i+1:]...)
+				// Build a new slice instead of shifting in place, so the
+				// backing array is never mutated under a concurrent reader.
+				rest := make([]chan Event, 0, len(chs)-1)
+				rest = append(rest, chs[:i]...)
+				rest = append(rest, chs[i+1:]...)
+				if len(rest) == 0 {
+					delete(b.clients, userID)
+				} else {
+					b.clients[userID] = rest
+				}
 				close(ch)
 				break
 			}
-		}
-		if len(b.clients[userID]) == 0 {
-			delete(b.clients, userID)
 		}
 	}
 	return ch, unsub
@@ -110,15 +123,32 @@ func (b *Broker) Subscribe(userID string) (<-chan Event, func()) {
 
 // Publish sends an event to all SSE connections for the given user.
 func (b *Broker) Publish(userID string, event Event) {
+	// Hold the read lock while sending: channels are only closed under the
+	// write lock, so this can never send on a closed channel. Sends are
+	// non-blocking, so the lock is held only briefly.
 	b.mu.RLock()
-	chs := b.clients[userID]
-	b.mu.RUnlock()
-	for _, ch := range chs {
+	defer b.mu.RUnlock()
+	for _, ch := range b.clients[userID] {
 		select {
 		case ch <- event:
 		default:
 			// slow consumer: drop rather than block
 		}
+	}
+}
+
+// Shutdown closes every subscriber channel, which ends all open SSE streams.
+// http.Server.Shutdown does not cancel in-flight requests, so without this
+// long-lived SSE connections would block graceful shutdown until timeout.
+func (b *Broker) Shutdown() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.shutdown = true
+	for userID, chs := range b.clients {
+		for _, ch := range chs {
+			close(ch)
+		}
+		delete(b.clients, userID)
 	}
 }
 
