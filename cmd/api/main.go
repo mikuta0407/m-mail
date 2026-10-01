@@ -52,16 +52,22 @@ func main() {
 	broker := notify.NewBroker()
 	manager := imapmanager.NewAccountManager(database, broker, crypto)
 
-	// Start IMAP sync for all existing accounts.
-	go func() {
-		if err := manager.StartAll(ctx); err != nil {
-			slog.Error("manager: StartAll failed", "error", err)
-		}
-	}()
+	// Start IMAP sync for all existing accounts. Accounts whose server is
+	// unreachable are registered anyway and keep retrying in the background.
+	if err := manager.StartAll(ctx); err != nil {
+		slog.Error("manager: StartAll failed", "error", err)
+	}
 
-	// Start outbox worker.
+	// Start outbox worker. It gets its own context so it can be stopped
+	// after the HTTP server has drained (requests may still enqueue mail).
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	defer stopWorker()
 	outboxWorker := smtppkg.NewWorker(database, crypto, manager)
-	go outboxWorker.Start(ctx)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		outboxWorker.Start(workerCtx)
+	}()
 
 	distFS, err := fs.Sub(static.FS, "dist")
 	if err != nil {
@@ -83,29 +89,57 @@ func main() {
 	})
 
 	server := &http.Server{
-		Addr:    cfg.ListenAddr,
-		Handler: router,
+		Addr:              cfg.ListenAddr,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
+	// Shutdown doesn't cancel in-flight requests; end SSE streams explicitly
+	// or they would hold Shutdown until its timeout.
+	server.RegisterOnShutdown(broker.Shutdown)
 
+	serverErr := make(chan error, 1)
 	go func() {
 		slog.Info("starting server", "addr", cfg.ListenAddr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("server error", "error", err)
-			os.Exit(1)
+			serverErr <- err
 		}
 	}()
 
-	// Wait for SIGINT/SIGTERM.
-	<-ctx.Done()
+	// Wait for SIGINT/SIGTERM or a fatal server error.
+	exitCode := 0
+	select {
+	case <-ctx.Done():
+	case err := <-serverErr:
+		slog.Error("server error", "error", err)
+		exitCode = 1
+	}
 	stop() // unregister signal handler so a second signal kills the process
 
-	routerCleanup() // stop rate-limiter background goroutine
-
-	slog.Info("shutting down server")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Shut down in dependency order: HTTP (stop accepting work) → outbox
+	// worker → IMAP manager → DB (closed by the deferred Close).
+	slog.Info("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		slog.Error("server shutdown error", "error", err)
 	}
-	slog.Info("server stopped")
+	routerCleanup() // stop rate-limiter background goroutine
+
+	stopWorker()
+	select {
+	case <-workerDone:
+	case <-shutdownCtx.Done():
+		slog.Error("outbox worker did not stop in time")
+	}
+
+	if err := manager.Shutdown(shutdownCtx); err != nil {
+		slog.Error("imap manager shutdown error", "error", err)
+	}
+
+	slog.Info("shutdown complete")
+	if exitCode != 0 {
+		database.Close()
+		os.Exit(exitCode)
+	}
 }
