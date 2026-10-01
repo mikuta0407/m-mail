@@ -21,3 +21,21 @@ func RequireAuth(sessions *auth.SessionStore) func(http.Handler) http.Handler {
 		})
 	}
 }
+
+// RequireAdmin rejects requests from non-admin users with 403.
+// Must be mounted after RequireAuth.
+func RequireAdmin(sessions *auth.SessionStore, isAdmin func(r *http.Request, userID string) (bool, error)) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			userID, _ := sessions.GetUserID(r)
+			ok, err := isAdmin(r, userID)
+			if err != nil || !ok {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				w.Write([]byte(`{"error":"forbidden","code":"FORBIDDEN"}`))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}

@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
-import { Box, Card, Flex, Heading, Text, TextField, Button } from '@radix-ui/themes'
-import { register } from '../api/auth'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Box, Card, Flex, Heading, Text, TextField, Button, Spinner } from '@radix-ui/themes'
+import { register, getRegistrationStatus } from '../api/auth'
 import { useApp } from '../store/AppContext'
 
 export default function RegisterPage() {
@@ -11,6 +12,11 @@ export default function RegisterPage() {
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const queryClient = useQueryClient()
+  const { data: registration, isPending: statusPending } = useQuery({
+    queryKey: ['registration'],
+    queryFn: getRegistrationStatus,
+  })
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
@@ -18,6 +24,10 @@ export default function RegisterPage() {
     setLoading(true)
     try {
       const { user } = await register(email, password)
+      // Registration signs the user in; seed the session query so AuthGate
+      // doesn't bounce to /login on a stale cached error.
+      queryClient.setQueryData(['me'], user)
+      queryClient.invalidateQueries({ queryKey: ['registration'] })
       setUser(user)
       navigate('/', { replace: true })
     } catch (err: unknown) {
@@ -33,6 +43,13 @@ export default function RegisterPage() {
       <Card style={{ width: 360, padding: 'var(--space-6)' }}>
         <Flex direction="column" gap="5">
           <Heading size="6" align="center">m-mail</Heading>
+          {statusPending ? (
+            <Flex justify="center"><Spinner /></Flex>
+          ) : !registration?.enabled ? (
+            <Text size="2" align="center" color="gray">
+              Registration is disabled. Ask an administrator to enable it.
+            </Text>
+          ) : (
           <form onSubmit={handleSubmit}>
             <Flex direction="column" gap="3">
               <Box>
@@ -52,10 +69,11 @@ export default function RegisterPage() {
                 <TextField.Root
                   id="password"
                   type="password"
-                  placeholder="••••••••"
+                  placeholder="At least 8 characters"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required
+                  minLength={8}
                   mt="1"
                 />
               </Box>
@@ -67,6 +85,7 @@ export default function RegisterPage() {
               </Button>
             </Flex>
           </form>
+          )}
           <Text size="2" align="center" color="gray">
             Already have an account?{' '}
             <Link to="/login" style={{ color: 'var(--accent-9)' }}>Sign in</Link>

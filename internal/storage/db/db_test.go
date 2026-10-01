@@ -44,19 +44,19 @@ func TestCreateAndGetUser(t *testing.T) {
 	}
 }
 
-func TestCreateFirstUserClosesRegistration(t *testing.T) {
+func TestRegisterUserBootstrapOnly(t *testing.T) {
 	ctx := context.Background()
 	db := openTestDB(t)
 
-	first, err := db.CreateFirstUser(ctx, "first@example.com", "hashed-pw")
+	first, err := db.RegisterUser(ctx, "first@example.com", "hashed-pw", false)
 	if err != nil {
-		t.Fatalf("CreateFirstUser first: %v", err)
+		t.Fatalf("RegisterUser first: %v", err)
 	}
-	if first.Email != "first@example.com" {
-		t.Fatalf("Email = %q, want first@example.com", first.Email)
+	if first.Email != "first@example.com" || !first.IsAdmin {
+		t.Fatalf("first user = %+v, want first@example.com as admin", first)
 	}
 
-	_, err = db.CreateFirstUser(ctx, "second@example.com", "hashed-pw")
+	_, err = db.RegisterUser(ctx, "second@example.com", "hashed-pw", false)
 	if !errors.Is(err, storagedb.ErrRegistrationClosed) {
 		t.Fatalf("expected ErrRegistrationClosed, got %v", err)
 	}

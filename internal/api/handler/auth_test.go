@@ -55,7 +55,7 @@ func TestLogin_Success(t *testing.T) {
 	sessions := newTestSessions()
 	createTestUser(t, db, "alice@example.com", "password123")
 
-	h := handler.NewAuthHandler(db, sessions)
+	h := handler.NewAuthHandler(db, sessions, nil)
 	body := `{"email":"alice@example.com","password":"password123"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -81,7 +81,7 @@ func TestLogin_WrongPassword(t *testing.T) {
 	sessions := newTestSessions()
 	createTestUser(t, db, "bob@example.com", "correctpass")
 
-	h := handler.NewAuthHandler(db, sessions)
+	h := handler.NewAuthHandler(db, sessions, nil)
 	body := `{"email":"bob@example.com","password":"wrongpass"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -97,7 +97,7 @@ func TestLogin_WrongPassword(t *testing.T) {
 func TestLogin_UnknownEmail(t *testing.T) {
 	db := openTestDB(t)
 	sessions := newTestSessions()
-	h := handler.NewAuthHandler(db, sessions)
+	h := handler.NewAuthHandler(db, sessions, nil)
 
 	body := `{"email":"nobody@example.com","password":"pw"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body))
@@ -134,7 +134,7 @@ func TestRequireAuth_WithoutSession(t *testing.T) {
 func TestRegister_Success(t *testing.T) {
 	db := openTestDB(t)
 	sessions := newTestSessions()
-	h := handler.NewAuthHandler(db, sessions)
+	h := handler.NewAuthHandler(db, sessions, nil)
 
 	body := `{"email":"newuser@example.com","password":"securepass"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(body))
@@ -150,51 +150,158 @@ func TestRegister_Success(t *testing.T) {
 
 func TestRegister_AllowsSecondUser(t *testing.T) {
 	db := openTestDB(t)
-	sessions := newTestSessions()
-	h := handler.NewAuthHandler(db, sessions)
+	h := handler.NewAuthHandler(db, newTestSessions(), nil)
 
-	firstBody := `{"email":"first@example.com","password":"firstpw"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(firstBody))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.Register(rec, req)
-	if rec.Code != http.StatusCreated {
+	if rec := register(t, h, "first@example.com", "firstpass"); rec.Code != http.StatusCreated {
 		t.Fatalf("first status = %d, want 201; body: %s", rec.Code, rec.Body.String())
 	}
-
-	secondBody := `{"email":"second@example.com","password":"secondpw"}`
-	req = httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(secondBody))
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-
-	h.Register(rec, req)
-
-	if rec.Code != http.StatusCreated {
+	if rec := register(t, h, "second@example.com", "secondpass"); rec.Code != http.StatusCreated {
 		t.Errorf("status = %d, want 201; body: %s", rec.Code, rec.Body.String())
 	}
 }
 
 func TestRegister_DuplicateEmail(t *testing.T) {
 	db := openTestDB(t)
-	sessions := newTestSessions()
-	h := handler.NewAuthHandler(db, sessions)
+	h := handler.NewAuthHandler(db, newTestSessions(), nil)
 
-	body := `{"email":"dup@example.com","password":"pw1"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(body))
+	if rec := register(t, h, "dup@example.com", "password1"); rec.Code != http.StatusCreated {
+		t.Fatalf("first status = %d, want 201; body: %s", rec.Code, rec.Body.String())
+	}
+	if rec := register(t, h, "dup@example.com", "password2"); rec.Code != http.StatusConflict {
+		t.Errorf("status = %d, want 409; body: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func register(t *testing.T, h *handler.AuthHandler, email, password string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"email": email, "password": password})
+	req := httptest.NewRequest(http.MethodPost, "/api/register", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.Register(rec, req)
+	return rec
+}
+
+func TestRegister_FirstUserIsAdminAndLoggedIn(t *testing.T) {
+	db := openTestDB(t)
+	h := handler.NewAuthHandler(db, newTestSessions(), nil)
+
+	rec := register(t, h, "first@example.com", "securepass")
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("first status = %d, want 201; body: %s", rec.Code, rec.Body.String())
+		t.Fatalf("status = %d, want 201; body: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Set-Cookie") == "" {
+		t.Error("expected session cookie after registration")
+	}
+	u, err := db.GetUserByEmail(context.Background(), "first@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !u.IsAdmin {
+		t.Error("first user should be admin")
+	}
+}
+
+func TestRegister_EnvOverrideFalseStillAllowsBootstrap(t *testing.T) {
+	db := openTestDB(t)
+	closed := false
+	h := handler.NewAuthHandler(db, newTestSessions(), handler.NewRegistration(db, &closed))
+
+	if rec := register(t, h, "first@example.com", "securepass"); rec.Code != http.StatusCreated {
+		t.Fatalf("bootstrap status = %d, want 201", rec.Code)
+	}
+	if rec := register(t, h, "second@example.com", "securepass"); rec.Code != http.StatusForbidden {
+		t.Fatalf("second status = %d, want 403", rec.Code)
+	}
+}
+
+func TestRegister_ShortPassword(t *testing.T) {
+	db := openTestDB(t)
+	h := handler.NewAuthHandler(db, newTestSessions(), nil)
+	if rec := register(t, h, "first@example.com", "short"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
+
+func TestAdminSettings_ToggleRegistration(t *testing.T) {
+	db := openTestDB(t)
+	reg := handler.NewRegistration(db, nil)
+	authH := handler.NewAuthHandler(db, newTestSessions(), reg)
+	adminH := handler.NewAdminHandler(db, reg)
+	register(t, authH, "admin@example.com", "securepass")
+
+	setRegistration := func(enabled bool) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]bool{"registration_enabled": enabled})
+		req := httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		adminH.SettingsUpdate(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("update status = %d; body: %s", rec.Code, rec.Body.String())
+		}
 	}
 
-	body = `{"email":"dup@example.com","password":"pw2"}`
-	req = httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	h.Register(rec, req)
+	setRegistration(false)
+	if rec := register(t, authH, "second@example.com", "securepass"); rec.Code != http.StatusForbidden {
+		t.Fatalf("status after disabling = %d, want 403", rec.Code)
+	}
 
+	setRegistration(true)
+	if rec := register(t, authH, "second@example.com", "securepass"); rec.Code != http.StatusCreated {
+		t.Fatalf("status after enabling = %d, want 201", rec.Code)
+	}
+	u, _ := db.GetUserByEmail(context.Background(), "second@example.com")
+	if u.IsAdmin {
+		t.Error("second user must not be admin")
+	}
+}
+
+func TestAdminSettings_LockedByEnv(t *testing.T) {
+	db := openTestDB(t)
+	open := true
+	adminH := handler.NewAdminHandler(db, handler.NewRegistration(db, &open))
+
+	req := httptest.NewRequest(http.MethodPut, "/api/admin/settings",
+		strings.NewReader(`{"registration_enabled":false}`))
+	rec := httptest.NewRecorder()
+	adminH.SettingsUpdate(rec, req)
 	if rec.Code != http.StatusConflict {
-		t.Errorf("status = %d, want 409; body: %s", rec.Code, rec.Body.String())
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+}
+
+func TestRequireAdmin(t *testing.T) {
+	db := openTestDB(t)
+	sessions := newTestSessions()
+	adminID := createTestUser(t, db, "admin@example.com", "pw")
+	userID := createTestUser(t, db, "user@example.com", "pw")
+
+	isAdmin := func(r *http.Request, id string) (bool, error) {
+		u, err := db.GetUserByID(r.Context(), id)
+		return u.IsAdmin, err
+	}
+	h := apimw.RequireAdmin(sessions, isAdmin)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, tc := range []struct {
+		id   string
+		want int
+	}{{adminID, http.StatusOK}, {userID, http.StatusForbidden}} {
+		// Obtain a session cookie for the user.
+		setRec := httptest.NewRecorder()
+		setReq := httptest.NewRequest(http.MethodGet, "/", nil)
+		if err := sessions.SetUserID(setRec, setReq, tc.id); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/admin/settings", nil)
+		for _, c := range setRec.Result().Cookies() {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("user %s: status = %d, want %d", tc.id, rec.Code, tc.want)
+		}
 	}
 }

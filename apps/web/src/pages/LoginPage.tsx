@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import { Box, Card, Flex, Heading, Text, TextField, Button } from '@radix-ui/themes'
-import { login } from '../api/auth'
+import { login, getRegistrationStatus } from '../api/auth'
 import { useApp } from '../store/AppContext'
 
 export default function LoginPage() {
@@ -11,6 +12,10 @@ export default function LoginPage() {
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const { data: registration } = useQuery({
+    queryKey: ['registration'],
+    queryFn: getRegistrationStatus,
+  })
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
@@ -67,10 +72,12 @@ export default function LoginPage() {
               </Button>
             </Flex>
           </form>
-          <Text size="2" align="center" color="gray">
-            Don't have an account?{' '}
-            <Link to="/register" style={{ color: 'var(--accent-9)' }}>Create account</Link>
-          </Text>
+          {registration?.enabled && (
+            <Text size="2" align="center" color="gray">
+              Don't have an account?{' '}
+              <Link to="/register" style={{ color: 'var(--accent-9)' }}>Create account</Link>
+            </Text>
+          )}
         </Flex>
       </Card>
     </Flex>

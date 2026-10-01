@@ -1,9 +1,12 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/gorilla/csrf"
 	"golang.org/x/crypto/bcrypt"
@@ -13,12 +16,64 @@ import (
 )
 
 type AuthHandler struct {
-	db       *db.DB
-	sessions *auth.SessionStore
+	db           *db.DB
+	sessions     *auth.SessionStore
+	registration *Registration
 }
 
-func NewAuthHandler(database *db.DB, sessions *auth.SessionStore) *AuthHandler {
-	return &AuthHandler{db: database, sessions: sessions}
+func NewAuthHandler(database *db.DB, sessions *auth.SessionStore, registration *Registration) *AuthHandler {
+	if registration == nil {
+		registration = NewRegistration(database, nil)
+	}
+	return &AuthHandler{db: database, sessions: sessions, registration: registration}
+}
+
+const minPasswordLength = 8
+
+// Registration decides whether self-registration is open.
+//
+//   - The first user can always register (and becomes admin), so a fresh
+//     instance can be bootstrapped from the UI.
+//   - Otherwise ALLOW_REGISTRATION, when set, decides and cannot be changed
+//     from the UI.
+//   - Otherwise the admin-controlled app setting decides (default: open).
+type Registration struct {
+	db       *db.DB
+	override *bool
+}
+
+func NewRegistration(database *db.DB, override *bool) *Registration {
+	return &Registration{db: database, override: override}
+}
+
+// LockedByEnv reports whether ALLOW_REGISTRATION pins the setting.
+func (p *Registration) LockedByEnv() bool { return p.override != nil }
+
+// AllowsAdditionalUsers reports whether users beyond the first may register.
+func (p *Registration) AllowsAdditionalUsers(ctx context.Context) (bool, error) {
+	if p.override != nil {
+		return *p.override, nil
+	}
+	v, err := p.db.GetAppSetting(ctx, db.SettingRegistrationEnabled)
+	if errors.Is(err, db.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return v == "true", nil
+}
+
+// Open reports whether a registration attempt right now would be accepted.
+func (p *Registration) Open(ctx context.Context) (bool, error) {
+	hasUsers, err := p.db.HasUsers(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !hasUsers {
+		return true, nil
+	}
+	return p.AllowsAdditionalUsers(ctx)
 }
 
 // POST /api/login
@@ -85,6 +140,16 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userResponse(user))
 }
 
+// GET /api/registration — public; tells the login page whether to offer sign-up.
+func (h *AuthHandler) RegistrationStatus(w http.ResponseWriter, r *http.Request) {
+	open, err := h.registration.Open(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"enabled": open})
+}
+
 // POST /api/register creates a new user account.
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -99,6 +164,30 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "email and password required", "BAD_REQUEST")
 		return
 	}
+	if len(req.Password) < minPasswordLength {
+		writeError(w, http.StatusBadRequest,
+			fmt.Sprintf("password must be at least %d characters", minPasswordLength), "BAD_REQUEST")
+		return
+	}
+
+	// Check before the (deliberately slow) bcrypt hash so a closed
+	// instance can't be used to burn CPU.
+	allowAdditional, err := h.registration.AllowsAdditionalUsers(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
+	if !allowAdditional {
+		hasUsers, err := h.db.HasUsers(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+		if hasUsers {
+			writeError(w, http.StatusForbidden, "registration is disabled", "REGISTRATION_CLOSED")
+			return
+		}
+	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), 12)
 	if err != nil {
@@ -106,9 +195,25 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.db.CreateUser(r.Context(), req.Email, string(hash))
+	// RegisterUser re-checks atomically (another bootstrap request may have
+	// won the race since the check above).
+	user, err := h.db.RegisterUser(r.Context(), req.Email, string(hash), allowAdditional)
+	if errors.Is(err, db.ErrRegistrationClosed) {
+		writeError(w, http.StatusForbidden, "registration is disabled", "REGISTRATION_CLOSED")
+		return
+	}
 	if err != nil {
-		writeError(w, http.StatusConflict, "email already in use", "EMAIL_TAKEN")
+		if strings.Contains(err.Error(), "UNIQUE") {
+			writeError(w, http.StatusConflict, "email already in use", "EMAIL_TAKEN")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
+
+	// Sign the new user in right away.
+	if err := h.sessions.SetUserID(w, r, user.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "session error", "INTERNAL_ERROR")
 		return
 	}
 
@@ -127,10 +232,11 @@ func CSRFToken(w http.ResponseWriter, r *http.Request) {
 // --- helpers ---
 
 type userResp struct {
-	ID    string `json:"id"`
-	Email string `json:"email"`
+	ID      string `json:"id"`
+	Email   string `json:"email"`
+	IsAdmin bool   `json:"is_admin"`
 }
 
 func userResponse(u db.User) userResp {
-	return userResp{ID: u.ID, Email: u.Email}
+	return userResp{ID: u.ID, Email: u.Email, IsAdmin: u.IsAdmin}
 }

@@ -10,6 +10,7 @@ import { listSignatures, createSignature, updateSignature, deleteSignature } fro
 import { listFilters, createFilter, updateFilter, deleteFilter } from '../api/filters'
 import { listAccounts } from '../api/accounts'
 import { listMailboxes } from '../api/mailboxes'
+import { getAdminSettings, updateAdminSettings } from '../api/admin'
 import type { Signature } from '../api/signatures'
 import type {
   Account,
@@ -343,9 +344,62 @@ const LAYOUT_OPTIONS: { mode: LayoutMode; label: string; description: string }[]
   { mode: 'two-pane-split',  label: '2-pane split',   description: 'List on top, message below' },
 ]
 
+// ── Admin section (instance-wide settings, admins only) ─────────────────────
+
+function AdminSection() {
+  const queryClient = useQueryClient()
+  const { data: settings, isLoading } = useQuery({
+    queryKey: ['admin-settings'],
+    queryFn: getAdminSettings,
+  })
+  const updateMutation = useMutation({
+    mutationFn: updateAdminSettings,
+    onSuccess: (data) => {
+      queryClient.setQueryData(['admin-settings'], data)
+      queryClient.invalidateQueries({ queryKey: ['registration'] })
+    },
+  })
+
+  return (
+    <>
+      <Separator size="4" my="5" />
+      <Heading size="5" mb="3">Administration</Heading>
+      {isLoading || !settings ? (
+        <Spinner size="2" />
+      ) : (
+        <>
+          <Flex align="center" justify="between" mb="2">
+            <Box>
+              <Text size="2" weight="medium">Allow new user registration</Text>
+              <Text size="1" color="gray" as="p">
+                Lets anyone who can reach this server create an account.
+              </Text>
+            </Box>
+            <Switch
+              checked={settings.registration_enabled}
+              disabled={settings.registration_locked || updateMutation.isPending}
+              onCheckedChange={(checked) => updateMutation.mutate({ registration_enabled: checked })}
+            />
+          </Flex>
+          {settings.registration_locked && (
+            <Callout.Root color="gray" size="1" mb="2">
+              <Callout.Text>
+                Fixed by the ALLOW_REGISTRATION environment variable. Unset it to control this here.
+              </Callout.Text>
+            </Callout.Root>
+          )}
+          {updateMutation.isError && (
+            <Text size="2" color="red">{(updateMutation.error as Error).message}</Text>
+          )}
+        </>
+      )}
+    </>
+  )
+}
+
 export default function SettingsPage() {
   const queryClient = useQueryClient()
-  const { colorScheme, setColorScheme, layoutMode, setLayoutMode, blockRemoteImages, setBlockRemoteImages } = useApp()
+  const { colorScheme, setColorScheme, layoutMode, setLayoutMode, blockRemoteImages, setBlockRemoteImages, user } = useApp()
 
   // Notifications
   const { data: prefs, isLoading: prefsLoading } = useQuery({
@@ -629,6 +683,8 @@ export default function SettingsPage() {
           )}
         </>
       )}
+
+      {user?.is_admin && <AdminSection />}
 
       {/* Signature editor dialog */}
       {editingSig !== null && (

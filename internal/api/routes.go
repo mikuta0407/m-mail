@@ -31,6 +31,8 @@ type RouterDeps struct {
 	FrontendFS  fs.FS
 	AppName     string
 	AccentColor string
+	// AllowRegistration is the ALLOW_REGISTRATION override (nil = admin-controlled).
+	AllowRegistration *bool
 	// TrustedProxies whose forwarding headers are trusted for the client IP.
 	TrustedProxies []netip.Prefix
 }
@@ -63,7 +65,9 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 		csrf.Secure(deps.Secure),
 	))
 
-	authH := handler.NewAuthHandler(deps.DB, deps.Sessions)
+	registration := handler.NewRegistration(deps.DB, deps.AllowRegistration)
+	authH := handler.NewAuthHandler(deps.DB, deps.Sessions, registration)
+	adminH := handler.NewAdminHandler(deps.DB, registration)
 	accountH := handler.NewAccountHandler(deps.DB, deps.Sessions, deps.Crypto, deps.Manager)
 	mailboxH := handler.NewMailboxHandler(deps.DB, deps.Sessions, deps.Manager)
 	messageH := handler.NewMessageHandler(deps.DB, deps.Sessions, deps.Manager, deps.Broker)
@@ -75,12 +79,17 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	cleanup := func() { loginLimiter.Stop() }
 	requireAuth := apimiddleware.RequireAuth(deps.Sessions)
+	requireAdmin := apimiddleware.RequireAdmin(deps.Sessions, func(r *http.Request, userID string) (bool, error) {
+		user, err := deps.DB.GetUserByID(r.Context(), userID)
+		return user.IsAdmin, err
+	})
 
 	r.Route("/api", func(r chi.Router) {
 		// Public
 		r.Get("/csrf-token", handler.CSRFToken)
 		r.Get("/config", appConfigHandler(deps.AppName, deps.AccentColor))
 		r.With(loginLimiter.Limit).Post("/login", authH.Login)
+		r.Get("/registration", authH.RegistrationStatus)
 		r.With(loginLimiter.Limit).Post("/register", authH.Register)
 
 		// Authenticated
@@ -140,6 +149,13 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 
 			// SSE
 			r.Get("/events", handler.SSEEventsHandler(deps.Sessions, deps.Broker))
+
+			// Admin (instance-wide settings)
+			r.Group(func(r chi.Router) {
+				r.Use(requireAdmin)
+				r.Get("/admin/settings", adminH.SettingsGet)
+				r.Put("/admin/settings", adminH.SettingsUpdate)
+			})
 		})
 	})
 

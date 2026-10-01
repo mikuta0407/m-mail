@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -19,6 +20,9 @@ type Config struct {
 	AppName        string // display name shown in the UI (default: m-mail)
 	AccentColor    string // Radix UI accent color token (default: blue)
 
+	// AllowRegistration forces self-registration on/off when set via
+	// ALLOW_REGISTRATION. nil = not set; admins control it from the UI.
+	AllowRegistration *bool
 	// TrustedProxies lists reverse proxies whose X-Forwarded-For / X-Real-IP
 	// headers are trusted for the client IP (TRUSTED_PROXIES, comma-separated
 	// IPs or CIDRs). Empty = never trust these headers.
@@ -33,6 +37,14 @@ func Load() (*Config, error) {
 		Secure:      os.Getenv("SECURE") == "true",
 		AppName:     getEnv("APP_NAME", "m-mail"),
 		AccentColor: getEnv("ACCENT_COLOR", "blue"),
+	}
+
+	if v := os.Getenv("ALLOW_REGISTRATION"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("ALLOW_REGISTRATION: %w", err)
+		}
+		cfg.AllowRegistration = &b
 	}
 
 	proxies, err := parsePrefixes(os.Getenv("TRUSTED_PROXIES"))
