@@ -1,55 +1,6 @@
-import { createContext, useContext, useState, useCallback, type ReactNode } from 'react'
+import { useState, useCallback, type ReactNode } from 'react'
 import type { User } from '../api/types'
-
-export type LayoutMode = 'three-pane' | 'two-pane-switch' | 'two-pane-split'
-export type ColorScheme = 'light' | 'dark' | 'system'
-
-interface ComposeState {
-  open: boolean
-  accountId: string
-  replyTo?: {
-    messageId: string
-    inReplyTo: string
-    references: string
-    subject: string
-    to: string[]
-    cc?: string[]
-    quoteText?: string
-  }
-  draftMailboxId?: string
-  draftUid?: number
-}
-
-export interface Toast {
-  id: string
-  title: string
-  body: string
-}
-
-interface AppContextValue {
-  user: User | null
-  setUser: (user: User | null) => void
-  compose: ComposeState
-  openCompose: (opts?: Partial<Omit<ComposeState, 'open'>>) => void
-  closeCompose: () => void
-  toasts: Toast[]
-  addToast: (title: string, body: string) => void
-  removeToast: (id: string) => void
-  layoutMode: LayoutMode
-  setLayoutMode: (mode: LayoutMode) => void
-  colorScheme: ColorScheme
-  setColorScheme: (scheme: ColorScheme) => void
-  // Multi-select: mailboxId → Set of checked UIDs
-  checkedUids: Map<string, Set<number>>
-  toggleCheck: (mailboxId: string, uid: number) => void
-  rangeCheck: (mailboxId: string, uids: number[]) => void
-  clearChecked: (mailboxId: string) => void
-  // Privacy
-  blockRemoteImages: boolean
-  setBlockRemoteImages: (v: boolean) => void
-}
-
-const AppContext = createContext<AppContextValue | null>(null)
+import { AppContext, type ColorScheme, type ComposeState, type LayoutMode, type Toast } from './AppContext'
 
 let toastCounter = 0
 
@@ -74,6 +25,7 @@ function loadBlockRemoteImages(): boolean {
 export function AppProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [compose, setCompose] = useState<ComposeState>({ open: false, accountId: '' })
+  const [composeKey, setComposeKey] = useState(0)
   const [toasts, setToasts] = useState<Toast[]>([])
   const [layoutMode, setLayoutModeState] = useState<LayoutMode>(loadLayoutMode)
   const [colorScheme, setColorSchemeState] = useState<ColorScheme>(loadColorScheme)
@@ -82,6 +34,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const openCompose = useCallback((opts: Partial<Omit<ComposeState, 'open'>> = {}) => {
     setCompose({ open: true, accountId: opts.accountId ?? '', ...opts })
+    setComposeKey((k) => k + 1)
   }, [])
 
   const closeCompose = useCallback(() => {
@@ -154,7 +107,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   return (
     <AppContext.Provider value={{
       user, setUser,
-      compose, openCompose, closeCompose,
+      compose, composeKey, openCompose, closeCompose,
       toasts, addToast, removeToast,
       layoutMode, setLayoutMode,
       colorScheme, setColorScheme,
@@ -166,8 +119,3 @@ export function AppProvider({ children }: { children: ReactNode }) {
   )
 }
 
-export function useApp() {
-  const ctx = useContext(AppContext)
-  if (!ctx) throw new Error('useApp must be used within AppProvider')
-  return ctx
-}

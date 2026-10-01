@@ -1,6 +1,8 @@
 import { useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useApp } from '../store/AppContext'
+import { getMe } from '../api/auth'
+import { APIError } from '../api/client'
 import type { NotificationPref } from '../api/types'
 
 interface MailNewData {
@@ -30,8 +32,12 @@ interface SyncStatusData {
   message?: string
 }
 
+// Event names sent by the server (internal/notify/sse.go). The server only
+// sends named events, so there is no generic onmessage handler.
+const EVENT_TYPES = ['mail.new', 'mail.moved', 'unread.count', 'flags.updated', 'sync.status', 'mailbox.reset'] as const
+
 interface SSEEvent {
-  type: string
+  type: (typeof EVENT_TYPES)[number]
   data: unknown
 }
 
@@ -42,28 +48,23 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Use a ref so the event handler always sees the latest prefs without reconnecting
   const notifPrefsRef = useRef(notifPrefs)
-  notifPrefsRef.current = notifPrefs
+  useEffect(() => {
+    notifPrefsRef.current = notifPrefs
+  }, [notifPrefs])
 
   useEffect(() => {
     if (!enabled) return
 
     let retryDelay = 2000
+    let stopped = false
+    let hasConnected = false
 
     function connect() {
+      if (stopped) return
       const es = new EventSource('/api/events')
       esRef.current = es
 
-      es.onmessage = (e) => {
-        try {
-          const event: SSEEvent = JSON.parse(e.data)
-          handleEvent(event)
-        } catch {
-          // ignore parse errors
-        }
-      }
-
-      // Named event types from server
-      ;(['mail.new', 'mail.moved', 'unread.count', 'flags.updated', 'sync.status'] as const).forEach((type) => {
+      EVENT_TYPES.forEach((type) => {
         es.addEventListener(type, (e) => {
           try {
             const data = JSON.parse((e as MessageEvent).data)
@@ -77,15 +78,41 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
       es.onerror = () => {
         es.close()
         esRef.current = null
-        retryTimer.current = setTimeout(() => {
-          retryDelay = Math.min(retryDelay * 2, 30_000)
-          connect()
-        }, retryDelay)
+        if (stopped) return
+        // EventSource hides the HTTP status, so probe the session: when it
+        // has expired, reconnecting would only fail forever.
+        getMe().then(
+          () => scheduleReconnect(),
+          (err: unknown) => {
+            if (stopped) return
+            if (err instanceof APIError && err.status === 401) {
+              stopped = true
+              window.location.href = '/login'
+              return
+            }
+            scheduleReconnect()
+          },
+        )
       }
 
       es.addEventListener('open', () => {
         retryDelay = 2000
+        if (hasConnected) {
+          // Events published while we were disconnected are lost; refetch.
+          queryClient.invalidateQueries({ queryKey: ['messages'] })
+          queryClient.invalidateQueries({ queryKey: ['message'] })
+          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+        }
+        hasConnected = true
       })
+    }
+
+    function scheduleReconnect() {
+      if (stopped) return
+      retryTimer.current = setTimeout(() => {
+        retryDelay = Math.min(retryDelay * 2, 30_000)
+        connect()
+      }, retryDelay)
     }
 
     function handleEvent(event: SSEEvent) {
@@ -104,7 +131,11 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
 
           // Desktop notification if permission granted and desktop_enabled for this mailbox
           const pref = notifPrefsRef.current.find((p) => p.mailbox_id === data.mailbox_id)
-          if (pref?.desktop_enabled && Notification.permission === 'granted') {
+          if (
+            pref?.desktop_enabled &&
+            typeof Notification !== 'undefined' &&
+            Notification.permission === 'granted'
+          ) {
             new Notification(fromLabel, {
               body: data.subject || '(no subject)',
               tag: `mail-${data.mailbox_id}-${data.uid}`,
@@ -143,12 +174,21 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           }
           break
         }
+        case 'mailbox.reset': {
+          // UIDVALIDITY changed: every cached UID for this mailbox is stale.
+          const data = event.data as { mailbox_id: string }
+          queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
+          queryClient.removeQueries({ queryKey: ['message', data.mailbox_id] })
+          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+          break
+        }
       }
     }
 
     connect()
 
     return () => {
+      stopped = true
       if (retryTimer.current) clearTimeout(retryTimer.current)
       esRef.current?.close()
       esRef.current = null

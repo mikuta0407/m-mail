@@ -28,7 +28,7 @@ interface ActiveDragData {
 }
 
 export default function AppShell() {
-  const { user, compose, checkedUids, clearChecked } = useApp()
+  const { user, compose, composeKey, checkedUids, clearChecked } = useApp()
   const queryClient = useQueryClient()
   const [activeDrag, setActiveDrag] = useState<ActiveDragData | null>(null)
 
@@ -121,7 +121,7 @@ export default function AppShell() {
             </ErrorBoundary>
           </Box>
         </Flex>
-        {compose.open && <ComposeModal />}
+        {compose.open && <ComposeModal key={composeKey} />}
         <ToastContainer />
       </Flex>
 

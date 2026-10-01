@@ -98,6 +98,7 @@ function DraggableMessageRow({
       const detail = await getMessage(mailboxId, msg.uid)
       openCompose({
         accountId: '',
+        mode: 'new',
         replyTo: {
           messageId: '',
           inReplyTo: '',
@@ -352,13 +353,14 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     localStorage.setItem('msgViewMode', mode)
   }, [])
 
-  const messagesRef = useRef<MessageHeader[]>([])
-
   const { data, isLoading, isError } = useQuery({
     queryKey: ['messages', mailboxId, page, sortField, sortDir],
     queryFn: () => listMessages(mailboxId, { page, sort: sortField, dir: sortDir }),
-    placeholderData: (prev) => prev,
-    // Poll every 5 minutes so folders without IDLE also get fresh mail.
+    // Keep showing the previous page/sort while the next one loads, but never
+    // another mailbox's messages (queryKey[1] is the mailbox id).
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === mailboxId ? prev : undefined,
+    // Poll every minute so folders without IDLE also get fresh mail.
     // Disabled in background tabs to avoid unnecessary traffic.
     refetchInterval: 60_000,
     refetchIntervalInBackground: false,
@@ -401,12 +403,11 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
   const total = data?.total ?? 0
   const pageSize = data?.page_size ?? 50
   const totalPages = Math.ceil(total / pageSize)
-  messagesRef.current = messages
   const checkedSet = checkedUids.get(mailboxId) ?? new Set<number>()
 
   function handleCheck(uid: number, e: React.MouseEvent) {
     if (e.shiftKey && lastCheckedUid.current !== null) {
-      const msgs = messagesRef.current
+      const msgs = messages
       const idx1 = msgs.findIndex((m) => m.uid === lastCheckedUid.current)
       const idx2 = msgs.findIndex((m) => m.uid === uid)
       if (idx1 !== -1 && idx2 !== -1) {

@@ -75,6 +75,12 @@ export interface MessageDetail {
   html_body: string
   attachments: Attachment[]
   inlines: InlineInfo[]
+  /** Message-ID header, including angle brackets. */
+  message_id?: string
+  /** In-Reply-To header, including angle brackets. */
+  in_reply_to?: string
+  /** References header: space-separated message ids with angle brackets. */
+  references?: string
 }
 
 export interface FlagsUpdateRequest {

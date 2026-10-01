@@ -17,18 +17,10 @@ export default function MailboxPage() {
 
   const selectedUid = uidParam ? parseInt(uidParam, 10) : null
 
-  // Per-mailbox page: reset to 1 when switching to a different mailbox.
-  const [pages, setPages] = useState<Record<string, number>>({})
-  const page = pages[mailboxId] ?? 1
-
-  // Track previous mailboxId to detect folder switches
-  const prevMailboxId = useRef(mailboxId)
-  useEffect(() => {
-    if (prevMailboxId.current !== mailboxId) {
-      setPages((prev) => ({ ...prev, [mailboxId]: 1 }))
-      prevMailboxId.current = mailboxId
-    }
-  }, [mailboxId])
+  // Page of the current mailbox; derived as 1 after switching to a different
+  // mailbox, so each folder visit starts at the first page.
+  const [pageState, setPageState] = useState({ mailboxId, page: 1 })
+  const page = pageState.mailboxId === mailboxId ? pageState.page : 1
 
   // three-pane: draggable vertical divider (percent of total width)
   const [listWidthPct, setListWidthPct] = useState(loadListWidth)
@@ -90,7 +82,7 @@ export default function MailboxPage() {
   }
 
   function handlePageChange(p: number) {
-    setPages((prev) => ({ ...prev, [mailboxId]: p }))
+    setPageState({ mailboxId, page: p })
   }
 
   if (!mailboxId) {

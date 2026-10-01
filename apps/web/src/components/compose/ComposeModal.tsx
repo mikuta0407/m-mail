@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   Box,
@@ -14,8 +14,8 @@ import {
 import { sendMessage, getOutboxItem, createDraft, updateDraft, deleteDraft } from '../../api/send'
 import { listAccounts } from '../../api/accounts'
 import { listSignatures } from '../../api/signatures'
-import { useApp } from '../../store/AppContext'
-import type { SendRequest } from '../../api/types'
+import { useApp, type ComposeMode } from '../../store/AppContext'
+import type { DraftRequest, SendRequest } from '../../api/types'
 
 const DRAFT_INTERVAL_MS = 30_000
 const OUTBOX_POLL_INTERVAL_MS = 3_000
@@ -42,17 +42,46 @@ async function watchOutbox(id: string, addToast: AddToast) {
   }
 }
 
+const TITLES: Record<ComposeMode, string> = {
+  new: 'New Message',
+  reply: 'Reply',
+  replyAll: 'Reply all',
+  forward: 'Forward',
+}
+
+function splitAddrs(s: string): string[] {
+  return s.split(',').map((a) => a.trim()).filter(Boolean)
+}
+
+interface FormValues {
+  accountId: string
+  to: string
+  cc: string
+  bcc: string
+  subject: string
+  bodyText: string
+}
+
+function snapshot(f: FormValues): string {
+  return JSON.stringify([f.accountId, f.to, f.cc, f.bcc, f.subject, f.bodyText])
+}
+
 export default function ComposeModal() {
   const { compose, closeCompose, addToast } = useApp()
 
+  const initialBody = compose.replyTo?.quoteText ?? ''
   const [accountId, setAccountId] = useState(compose.accountId)
   const [to, setTo] = useState(compose.replyTo?.to.join(', ') ?? '')
   const [cc, setCc] = useState(compose.replyTo?.cc?.join(', ') ?? '')
   const [bcc, setBcc] = useState('')
   const [subject, setSubject] = useState(compose.replyTo?.subject ?? '')
-  const [bodyText, setBodyText] = useState(compose.replyTo?.quoteText ?? '')
+  const [bodyText, setBodyText] = useState(initialBody)
+  // Body as initially populated (quote / signature). An unchanged new message
+  // whose body is still just this is considered empty and not auto-saved.
+  const [baseBody, setBaseBody] = useState(initialBody)
   const [error, setError] = useState<string | null>(null)
   const [draftStatus, setDraftStatus] = useState<string | null>(null)
+  const [closing, setClosing] = useState(false)
 
   // Draft ref: tracks the most recent auto-saved draft (mailboxId + uid).
   // Initialized from compose state when editing an existing draft.
@@ -61,11 +90,19 @@ export default function ComposeModal() {
       ? { mailboxId: compose.draftMailboxId, uid: compose.draftUid }
       : null
   )
+  // Snapshot of the form at the last successful save (null: nothing saved yet,
+  // compare against the initial form instead).
+  const lastSavedRef = useRef<string | null>(null)
+  // Tail of the save queue; saves run one at a time so an update never races
+  // the create that produced its draft uid.
+  const savingRef = useRef<Promise<unknown> | null>(null)
+  // Set once the modal is sending, discarding or closing: no more autosaves.
+  const doneRef = useRef(false)
 
   // Keep a ref to current form values to use inside interval (avoids stale closure)
-  const formRef = useRef({ accountId, to, cc, subject, bodyText })
+  const formRef = useRef({ accountId, to, cc, bcc, subject, bodyText, baseBody })
   useEffect(() => {
-    formRef.current = { accountId, to, cc, subject, bodyText }
+    formRef.current = { accountId, to, cc, bcc, subject, bodyText, baseBody }
   })
 
   const { data: accounts } = useQuery({
@@ -78,46 +115,81 @@ export default function ComposeModal() {
     queryFn: listSignatures,
   })
 
-  // Append default signature once when signatures are loaded (new message only)
-  const sigAppended = useRef(false)
-  useEffect(() => {
-    if (sigAppended.current || compose.replyTo || !signatures) return
+  // Append default signature once when signatures are loaded (new message only).
+  // Adjusted during render rather than in an effect to avoid an extra commit.
+  const [sigApplied, setSigApplied] = useState(!!compose.replyTo)
+  if (!sigApplied && signatures) {
+    setSigApplied(true)
     const defaultSig = signatures.find((s) => s.is_default)
     if (defaultSig) {
-      setBodyText((prev) => prev + `\n\n-- \n${defaultSig.body}`)
+      const sig = `\n\n-- \n${defaultSig.body}`
+      setBodyText((prev) => prev + sig)
+      setBaseBody((prev) => prev + sig)
     }
-    sigAppended.current = true
-  }, [signatures]) // eslint-disable-line react-hooks/exhaustive-deps
+  }
+
+  // The initial form is the baseline: an untouched compose window (e.g. a
+  // reply nobody typed into) is never saved.
+  const [initialSnapshot] = useState(() =>
+    snapshot({ accountId, to, cc, bcc, subject, bodyText: initialBody })
+  )
+
+  /** Save the draft if it changed; resolves true when something was saved. */
+  const saveDraft = useCallback((): Promise<boolean> => {
+    async function run(): Promise<boolean> {
+      const { baseBody, ...form } = formRef.current
+      const snap = snapshot(form)
+      if (snap === (lastSavedRef.current ?? initialSnapshot)) return false
+      const isEmpty =
+        !form.to.trim() && !form.cc.trim() && !form.bcc.trim() && !form.subject.trim() &&
+        (!form.bodyText.trim() || form.bodyText === baseBody)
+      if (!draftRef.current && isEmpty) return false
+
+      const req: DraftRequest = {
+        account_id: form.accountId,
+        to: splitAddrs(form.to),
+        cc: splitAddrs(form.cc),
+        bcc: splitAddrs(form.bcc),
+        subject: form.subject,
+        body_text: form.bodyText,
+        in_reply_to: compose.replyTo?.inReplyTo || undefined,
+        references: compose.replyTo?.references || undefined,
+      }
+      const res = draftRef.current
+        ? await updateDraft(draftRef.current.mailboxId, draftRef.current.uid, req)
+        : await createDraft(req)
+      draftRef.current = { mailboxId: res.mailbox_id, uid: res.uid }
+      lastSavedRef.current = snap
+      return true
+    }
+    const p = (savingRef.current ?? Promise.resolve()).then(run)
+    savingRef.current = p.catch(() => {})
+    return p
+  }, [compose.replyTo, initialSnapshot])
 
   // Auto-save draft every 30 seconds
   useEffect(() => {
-    async function saveDraft() {
-      const { accountId, to, cc, subject, bodyText } = formRef.current
-      const req = {
-        account_id: accountId,
-        to: to.split(',').map((s) => s.trim()).filter(Boolean),
-        cc: cc.split(',').map((s) => s.trim()).filter(Boolean),
-        subject,
-        body_text: bodyText,
-      }
-      try {
-        let res
-        if (draftRef.current) {
-          res = await updateDraft(draftRef.current.mailboxId, draftRef.current.uid, req)
-        } else {
-          res = await createDraft(req)
-        }
-        draftRef.current = { mailboxId: res.mailbox_id, uid: res.uid }
-        setDraftStatus('Draft saved')
-        setTimeout(() => setDraftStatus(null), 2000)
-      } catch {
-        // silently ignore draft save failures
-      }
-    }
-
-    const interval = setInterval(saveDraft, DRAFT_INTERVAL_MS)
+    const interval = setInterval(() => {
+      if (doneRef.current) return
+      saveDraft().then(
+        (saved) => {
+          if (!saved || doneRef.current) return
+          setDraftStatus('Draft saved')
+          setTimeout(() => setDraftStatus(null), 2000)
+        },
+        () => {
+          // silently ignore draft save failures; the next tick retries
+        },
+      )
+    }, DRAFT_INTERVAL_MS)
     return () => clearInterval(interval)
-  }, []) // stable — reads from formRef and draftRef
+  }, [saveDraft])
+
+  /** Stop autosaving and wait for any save that is still in flight. */
+  async function finishSaving() {
+    doneRef.current = true
+    await savingRef.current
+  }
 
   const sendMutation = useMutation({
     mutationFn: (req: SendRequest) => sendMessage(req),
@@ -127,20 +199,25 @@ export default function ComposeModal() {
       closeCompose()
     },
     onError: (err: Error) => {
+      doneRef.current = false
       setError(err.message)
     },
   })
 
-  function handleSend() {
+  async function handleSend() {
     setError(null)
-    const toList = to.split(',').map((s) => s.trim()).filter(Boolean)
-    const ccList = cc.split(',').map((s) => s.trim()).filter(Boolean)
-    const bccList = bcc.split(',').map((s) => s.trim()).filter(Boolean)
+    const toList = splitAddrs(to)
+    const ccList = splitAddrs(cc)
+    const bccList = splitAddrs(bcc)
 
     if (!toList.length || !subject) {
       setError('To and Subject are required')
       return
     }
+
+    // Wait for an in-flight autosave so the draft we hand to the server for
+    // deletion is the latest one (and no save lands after sending).
+    await finishSaving()
 
     sendMutation.mutate({
       account_id: accountId,
@@ -149,11 +226,11 @@ export default function ComposeModal() {
       bcc: bccList.length ? bccList : undefined,
       subject,
       body_text: bodyText,
-      in_reply_to: compose.replyTo?.inReplyTo,
-      references: compose.replyTo?.references,
+      in_reply_to: compose.replyTo?.inReplyTo || undefined,
+      references: compose.replyTo?.references || undefined,
       // Include the auto-saved (or pre-existing) draft so the server can delete it
-      draft_mailbox_id: draftRef.current?.mailboxId ?? compose.draftMailboxId,
-      draft_uid: draftRef.current?.uid ?? compose.draftUid,
+      draft_mailbox_id: draftRef.current?.mailboxId,
+      draft_uid: draftRef.current?.uid,
     })
   }
 
@@ -161,21 +238,32 @@ export default function ComposeModal() {
     return [to, cc, bcc, subject, bodyText].some((value) => value.trim() !== '')
   }
 
-  function handleClose() {
-    if (hasContent() && !confirm('Close compose? Your draft will remain only if auto-save has completed.')) {
-      return
-    }
-    closeCompose()
-  }
-
-  function handleDiscard() {
+  async function handleDiscard() {
     if (hasContent() && !confirm('Discard this draft?')) {
       return
     }
+    setClosing(true)
+    await finishSaving()
     // Delete the auto-saved draft if one was created
     if (draftRef.current) {
       deleteDraft(draftRef.current.mailboxId, draftRef.current.uid).catch(() => {})
       draftRef.current = null
+    }
+    closeCompose()
+  }
+
+  async function handleClose() {
+    setClosing(true)
+    setError(null)
+    doneRef.current = true
+    try {
+      // Keep the work: save (if non-empty and changed) before closing.
+      await saveDraft()
+    } catch (err) {
+      doneRef.current = false
+      setClosing(false)
+      setError(`Failed to save draft: ${err instanceof Error ? err.message : String(err)}`)
+      return
     }
     closeCompose()
   }
@@ -209,16 +297,14 @@ export default function ComposeModal() {
         }}
       >
         <Heading size="2" style={{ color: 'white' }}>
-          {compose.replyTo
-            ? compose.replyTo.cc !== undefined
-              ? 'Reply All'
-              : 'Reply'
-            : 'New Message'}
+          {TITLES[compose.mode ?? 'new']}
         </Heading>
         <IconButton
           variant="ghost"
           size="1"
           onClick={handleClose}
+          disabled={closing}
+          title="Save draft and close"
           style={{ color: 'white' }}
         >
           ✕
@@ -305,10 +391,11 @@ export default function ComposeModal() {
             size="2"
             onClick={handleSend}
             loading={sendMutation.isPending}
+            disabled={closing}
           >
             Send
           </Button>
-          <IconButton variant="ghost" color="red" size="2" onClick={handleDiscard} title="Discard draft">
+          <IconButton variant="ghost" color="red" size="2" onClick={handleDiscard} disabled={closing} title="Discard draft">
             🗑
           </IconButton>
         </Flex>

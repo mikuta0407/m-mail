@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react'
+import { useState, useCallback, useEffect, useMemo } from 'react'
 import { NavLink, useParams } from 'react-router-dom'
 import { Box, Flex, Text, Badge, Separator, ContextMenu } from '@radix-ui/themes'
 import {
@@ -159,14 +159,17 @@ function SortableMailboxItem({
     const stored = localStorage.getItem(lastSeenKey)
     return stored !== null ? parseInt(stored, 10) : node.mailbox.unread_count
   })
+  // While this folder is open, its last-seen count follows the live count
+  // (adjusted during render, so the indicator never flashes on).
+  if (isActive && lastSeenUnread !== node.mailbox.unread_count) {
+    setLastSeenUnread(node.mailbox.unread_count)
+  }
   const hasNewMail = node.mailbox.unread_count > lastSeenUnread
 
-  // When this folder is opened, update last-seen count
+  // Persist the last-seen count while this folder is open
   useEffect(() => {
     if (isActive) {
-      const current = node.mailbox.unread_count
-      localStorage.setItem(lastSeenKey, String(current))
-      setLastSeenUnread(current)
+      localStorage.setItem(lastSeenKey, String(node.mailbox.unread_count))
     }
   }, [isActive, node.mailbox.unread_count, lastSeenKey])
 
@@ -408,7 +411,7 @@ function AccountSection({ account }: { account: Account }) {
     return () => clearInterval(timer)
   }, [account.id, queryClient])
 
-  const tree = mailboxes ? buildTree(mailboxes) : []
+  const tree = useMemo(() => (mailboxes ? buildTree(mailboxes) : []), [mailboxes])
 
   const [rootOrder, setRootOrder] = useState<string[]>(() =>
     loadOrder(account.id, '')

@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Flex,
@@ -12,10 +12,10 @@ import {
   Dialog,
   ScrollArea,
 } from '@radix-ui/themes'
-import { useState } from 'react'
 import { getMessage, updateFlags, attachmentURL, inlineURL, rawURL, sourceURL } from '../../api/messages'
+import { listAccounts } from '../../api/accounts'
 import { useApp } from '../../store/AppContext'
-import type { EmailAddress } from '../../api/types'
+import type { EmailAddress, MessageDetail } from '../../api/types'
 
 interface Props {
   mailboxId: string
@@ -46,6 +46,15 @@ function buildForwardQuote(dateStr: string, from: EmailAddress[], subject: strin
   const dateLabel = new Date(dateStr).toLocaleString()
   const fromLabel = formatAddresses(from)
   return `\n\n---------- Forwarded message ----------\nFrom: ${fromLabel}\nDate: ${dateLabel}\nSubject: ${subject}\n\n${text}`
+}
+
+/** Threading headers for a reply to msg (RFC 5322 §3.6.4). */
+function replyThreading(msg: MessageDetail): { inReplyTo: string; references: string } {
+  const messageId = msg.message_id ?? ''
+  return {
+    inReplyTo: messageId,
+    references: `${msg.references ?? ''} ${messageId}`.trim(),
+  }
 }
 
 /** Build quoted text for reply */
@@ -113,6 +122,13 @@ function prepareMessageHTML(
   )
   doc.head.prepend(csp)
 
+  // Links open in a new tab: the sandbox (allow-popups) permits that, while
+  // navigating the iframe itself would be blocked.
+  doc.querySelectorAll('base').forEach((el) => el.remove())
+  const base = doc.createElement('base')
+  base.setAttribute('target', '_blank')
+  csp.after(base)
+
   return '<!doctype html>' + doc.documentElement.outerHTML
 }
 
@@ -127,20 +143,29 @@ function normalizeCID(value: string): string {
 }
 
 export default function MessageView({ mailboxId, uid, accountId }: Props) {
-  const { openCompose, user, blockRemoteImages } = useApp()
+  const { openCompose, user, blockRemoteImages, addToast } = useApp()
   const queryClient = useQueryClient()
   const [showSource, setShowSource] = useState(false)
   const [sourceText, setSourceText] = useState('')
+  // Reset per message: MailboxPage keys this component by mailbox + uid.
   const [imagesAllowed, setImagesAllowed] = useState(false)
-
-  useEffect(() => {
-    setImagesAllowed(false)
-  }, [uid])
 
   const { data: msg, isLoading, isError } = useQuery({
     queryKey: ['message', mailboxId, uid],
     queryFn: () => getMessage(mailboxId, uid),
   })
+
+  const { data: accounts } = useQuery({
+    queryKey: ['accounts'],
+    queryFn: listAccounts,
+  })
+
+  const blockRemote = blockRemoteImages && !imagesAllowed
+  const htmlBody = msg?.html_body
+  const srcDoc = useMemo(
+    () => (htmlBody ? prepareMessageHTML(htmlBody, { blockRemote, mailboxId, uid }) : ''),
+    [htmlBody, blockRemote, mailboxId, uid],
+  )
 
   const markReadMutation = useMutation({
     mutationFn: () => updateFlags(mailboxId, uid, { add: ['\\Seen'] }),
@@ -178,10 +203,10 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     const replyToAddr = msg.reply_to?.[0]?.address ?? fromAddr
     openCompose({
       accountId,
+      mode: 'reply',
       replyTo: {
-        messageId: '',
-        inReplyTo: '',
-        references: '',
+        messageId: msg.message_id ?? '',
+        ...replyThreading(msg),
         subject: normalizeReSubject(msg.subject || ''),
         to: [replyToAddr],
         quoteText: buildQuote(msg.date, msg.from, msg.text_body || ''),
@@ -191,12 +216,15 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
 
   function handleForward() {
     if (!msg) return
+    // A forward starts a new conversation: no In-Reply-To. References keeps
+    // the link to the original so clients can still relate the two.
     openCompose({
       accountId,
+      mode: 'forward',
       replyTo: {
-        messageId: '',
+        messageId: msg.message_id ?? '',
         inReplyTo: '',
-        references: '',
+        references: replyThreading(msg).references,
         subject: normalizeForwardSubject(msg.subject || ''),
         to: [],
         quoteText: buildForwardQuote(msg.date, msg.from, msg.subject || '', msg.text_body || ''),
@@ -206,27 +234,44 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
 
   function handleReplyAll() {
     if (!msg) return
-    const myEmail = user?.email ?? ''
+    // Own addresses: the mail account's address and the login email.
+    const self = new Set(
+      [accounts?.find((a) => a.id === accountId)?.email_address, user?.email]
+        .filter((a): a is string => !!a)
+        .map((a) => a.toLowerCase()),
+    )
+    const notSelf = (a: string) => !!a && !self.has(a.toLowerCase())
+    const dedupe = (list: string[]) => {
+      const seen = new Set<string>()
+      return list.filter((a) => {
+        const key = a.toLowerCase()
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+    }
+
     const fromAddr = msg.from?.[0]?.address ?? ''
     const replyToAddr = msg.reply_to?.[0]?.address ?? fromAddr
 
-    // To: original From (reply-to), plus original To minus self
-    const toList = [
-      replyToAddr,
-      ...(msg.to ?? []).map((a) => a.address).filter((a) => a !== myEmail),
-    ]
-    // Cc: original Cc minus self
-    const ccList = (msg.cc ?? []).map((a) => a.address).filter((a) => a !== myEmail)
+    // To: original From (reply-to), plus original To minus self. Replying to
+    // a message we sent ourselves keeps the original recipients only.
+    let toList = dedupe([replyToAddr, ...(msg.to ?? []).map((a) => a.address)].filter(notSelf))
+    if (toList.length === 0 && replyToAddr) toList = [replyToAddr]
+    // Cc: original Cc minus self and anyone already in To
+    const toKeys = new Set(toList.map((a) => a.toLowerCase()))
+    const ccList = dedupe((msg.cc ?? []).map((a) => a.address).filter(notSelf))
+      .filter((a) => !toKeys.has(a.toLowerCase()))
 
     openCompose({
       accountId,
+      mode: 'replyAll',
       replyTo: {
-        messageId: '',
-        inReplyTo: '',
-        references: '',
+        messageId: msg.message_id ?? '',
+        ...replyThreading(msg),
         subject: normalizeReSubject(msg.subject || ''),
-        to: [...new Set(toList)],
-        cc: ccList.length ? [...new Set(ccList)] : undefined,
+        to: toList,
+        cc: ccList.length ? ccList : undefined,
         quoteText: buildQuote(msg.date, msg.from, msg.text_body || ''),
       },
     })
@@ -243,16 +288,20 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   const safeSubject = (msg.subject || 'message').replace(/[/\\:*?"<>|]/g, '_')
 
   const isFlagged = msg.flags.includes('\\Flagged')
-  const htmlBody = msg.html_body ?? ''
 
   function toggleFlag() {
     const op = isFlagged
       ? updateFlags(mailboxId, uid, { remove: ['\\Flagged'] })
       : updateFlags(mailboxId, uid, { add: ['\\Flagged'] })
-    op.then(() => {
-      queryClient.invalidateQueries({ queryKey: ['message', mailboxId, uid] })
-      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
-    })
+    op.then(
+      () => {
+        queryClient.invalidateQueries({ queryKey: ['message', mailboxId, uid] })
+        queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+      },
+      (err: unknown) => {
+        addToast('Failed to update flag', err instanceof Error ? err.message : String(err))
+      },
+    )
   }
 
   return (
@@ -346,13 +395,12 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
       <Box style={{ flex: 1, overflowY: 'auto', padding: 'var(--space-4)' }}>
         {htmlBody ? (
           <iframe
-            srcDoc={prepareMessageHTML(htmlBody, {
-              blockRemote: blockRemoteImages && !imagesAllowed,
-              mailboxId,
-              uid,
-            })}
+            srcDoc={srcDoc}
             style={{ width: '100%', border: 'none', minHeight: 400, height: '100%' }}
-            sandbox="allow-same-origin"
+            // No allow-scripts: mail HTML must never run code. allow-popups
+            // lets links (<base target="_blank">) open in a new tab, and
+            // escape-sandbox so the opened page isn't crippled by our sandbox.
+            sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
             title="message body"
           />
         ) : (
