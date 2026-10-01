@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mikuta0407/m-mail/internal/auth"
+	"github.com/mikuta0407/m-mail/internal/netguard"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
@@ -98,7 +99,9 @@ func tlsFlags(mode string) (implicitTLS, startTLS bool, err error) {
 // (port 465); startTLS = upgrade a plain connection (port 587); neither =
 // plain (local/dev only). The caller must Close the returned client.
 func (s session) connect(implicitTLS, startTLS bool) (*netsmtp.Client, error) {
-	dialer := &net.Dialer{Timeout: dialTimeout}
+	// netguard rejects internal addresses (SSRF). STARTTLS upgrades this
+	// same connection, so all modes are covered.
+	dialer := netguard.Dialer(dialTimeout)
 	var (
 		conn net.Conn
 		err  error

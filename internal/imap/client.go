@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2/imapclient"
+
+	"github.com/mikuta0407/m-mail/internal/netguard"
 )
 
 const (
@@ -270,7 +272,9 @@ func dial(p connectParams, opts *imapclient.Options) (*imapclient.Client, error)
 	o.TLSConfig = &tls.Config{ServerName: p.host}
 	// KeepAlive (enabled by default on net.Dialer) lets the kernel detect
 	// dead peers on otherwise silent connections, e.g. during IDLE.
-	o.Dialer = &net.Dialer{Timeout: dialTimeout}
+	// netguard rejects internal addresses (SSRF); every mode below dials
+	// through this dialer.
+	o.Dialer = netguard.Dialer(dialTimeout)
 
 	var (
 		conn *imapclient.Client
