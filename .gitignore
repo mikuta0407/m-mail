@@ -11,3 +11,6 @@ static/dist/*
 
 # make build output
 bin/
+
+# Claude Code agent worktrees
+.claude/worktrees/

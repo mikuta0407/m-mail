@@ -17,24 +17,22 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
 ## P1: Product Finish
 
 - [ ] Improve search and sorting scalability.
-  - Revisit global `from`/`subject` sorting, which currently requires fetching all envelopes for the mailbox.
+  - `from`/`subject` sorting uses UID SORT when the server supports it; otherwise sort keys are cached per mailbox/UIDVALIDITY, but the first sort of a large mailbox on such servers still fetches every envelope.
 
 ## P1: Security And Operations
 
-- [ ] Decide whether first-user bootstrap registration is enough for production.
-  - Current behavior allows only the first user to self-register.
+- [ ] Decide whether open self-registration is acceptable for production.
+  - The first user becomes admin; after that self-registration is open by default and the admin can close it (Settings → Administration) or pin it with `ALLOW_REGISTRATION`.
   - Consider a one-time bootstrap token, CLI command, or invite-only flow before multi-user deployments.
-- [ ] Evaluate a Content-Security-Policy compatible with sanitized email iframes and the SPA.
-- [ ] Review HTML email rendering isolation.
-  - Confirm iframe sandbox flags are minimal.
-  - Add tests for sanitizer policy and remote image handling.
+- [ ] Evaluate a Content-Security-Policy for the SPA itself (the email iframe already gets its own CSP).
+- [ ] Add tests for the sanitizer policy and remote image handling.
 - [ ] Add a detailed production operations guide if this grows beyond a self-hosted single-user deployment.
   - README now contains the baseline reverse-proxy, secret, DB, backup, and health-check notes.
 
 ## P2: Tests And Quality
 
 - [ ] Add handler tests for account update/delete, message flags, raw download, and mark-all-read.
-- [ ] Add SMTP/outbox tests around retries, failure transitions, and Sent append best-effort behavior.
+- [ ] Extend SMTP/outbox tests (crash recovery, permanent vs. temporary failures and post-delivery retries are covered; an end-to-end SMTP session test is not).
 - [ ] Add frontend tests for auth gating, mailbox URL navigation, compose flows, and settings persistence.
 - [ ] Add an end-to-end smoke script or checklist using a disposable IMAP/SMTP test server.
 
@@ -57,12 +55,12 @@ The following areas are implemented enough that they are no longer tracked as op
 - React app shell, sidebar, top bar, mailbox page, message list, message view, compose modal, settings, accounts, and search pages.
 - Layout modes, dark/system theme, signatures, reply/reply-all/forward, context menus, D&D move, multi-select move, and `.eml`/source view.
 - Mailbox scanner regression coverage for `unread_count` queries.
-- First-user-only bootstrap registration.
+- First user becomes admin; admin-controlled self-registration (`ALLOW_REGISTRATION` override).
 - IMAP account state cleanup on account deletion.
 - Direct Go module metadata for imported dependencies.
 - README deployment notes, local browser preference notes, and MVP non-goals.
 - Inline `cid:` image URL rewriting while keeping remote image blocking.
-- Compose close/discard confirmation and send-queued toast.
+- Compose close saves the draft first, discard asks for confirmation, and a send-queued toast is shown.
 - SMTP connection validation during account add/edit and account-test API.
 - Visible account deletion errors in the Accounts page.
 - MIME regression tests for ISO-2022-JP headers/body and RFC 2047 attachment filenames.
@@ -75,3 +73,8 @@ The following areas are implemented enough that they are no longer tracked as op
 - Added queued-send outbox polling so compose surfaces sent and failed delivery states via toasts.
 - Added account sync status SSE notifications for reconnect/sync progress and failures.
 - Added automatic mail filters with AND/OR condition matching, up to 64 conditions per filter, source mailbox scoping, IMAP move actions, and SSE refresh for moved messages.
+- IMAP op-client auto-reconnect with command timeouts, account retry/backoff and health checks; IDLE detects new mail by UID and catches up after reconnects.
+- Graceful shutdown order (HTTP → outbox worker → IMAP manager → DB).
+- Bcc stripped from delivered messages, per-account sender address, and outbox crash recovery / post-delivery retries.
+- `TRUSTED_PROXIES`-aware client IP, SSRF guard for IMAP/SMTP hosts (`ALLOW_PRIVATE_MAIL_HOSTS`), request body limit, server-side session revocation and case-insensitive emails.
+- Iframe CSP and stripping of remote CSS/srcset content when remote images are blocked.
