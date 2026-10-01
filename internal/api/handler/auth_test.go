@@ -305,3 +305,27 @@ func TestRequireAdmin(t *testing.T) {
 		}
 	}
 }
+
+func TestLogin_WithUndecodableSessionCookie(t *testing.T) {
+	db := openTestDB(t)
+	createTestUser(t, db, "alice@example.com", "password123")
+
+	// Cookie issued under a different (rotated) key.
+	oldSessions := auth.NewSessionStore(bytes.Repeat([]byte{0x02}, 64), nil, false)
+	setRec := httptest.NewRecorder()
+	if err := oldSessions.SetUserID(setRec, httptest.NewRequest(http.MethodGet, "/", nil), "stale"); err != nil {
+		t.Fatal(err)
+	}
+
+	h := handler.NewAuthHandler(db, newTestSessions(), nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/login",
+		strings.NewReader(`{"email":"alice@example.com","password":"password123"}`))
+	for _, c := range setRec.Result().Cookies() {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	h.Login(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+}

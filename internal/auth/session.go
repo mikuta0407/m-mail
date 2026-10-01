@@ -43,19 +43,16 @@ func (s *SessionStore) GetUserID(r *http.Request) (string, error) {
 }
 
 func (s *SessionStore) SetUserID(w http.ResponseWriter, r *http.Request, userID string) error {
-	session, err := s.store.Get(r, sessionName)
-	if err != nil {
-		return err
-	}
+	// A cookie that can't be decoded (e.g. signed with a rotated key) yields
+	// an error together with a fresh session; overwrite it rather than
+	// failing, or users with a stale cookie could never log in again.
+	session, _ := s.store.Get(r, sessionName)
 	session.Values[sessionUserIDKey] = userID
 	return session.Save(r, w)
 }
 
 func (s *SessionStore) Clear(w http.ResponseWriter, r *http.Request) error {
-	session, err := s.store.Get(r, sessionName)
-	if err != nil {
-		return err
-	}
+	session, _ := s.store.Get(r, sessionName) // see SetUserID
 	session.Options.MaxAge = -1
 	return session.Save(r, w)
 }
