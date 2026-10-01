@@ -181,7 +181,7 @@ func (h *AccountHandler) Update(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		h.manager.StopAccount(account.ID)
+		// AddAccount replaces (and stops) any running instance.
 		if err := h.manager.AddAccount(context.Background(), full, userID); err != nil {
 			_ = err
 		}
@@ -236,6 +236,7 @@ func (h *AccountHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
 	}
+	// Close the IMAP connections and stop IDLE loops of the deleted account.
 	if h.manager != nil {
 		h.manager.StopAccount(accountID)
 	}

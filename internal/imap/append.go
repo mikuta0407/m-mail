@@ -15,7 +15,9 @@ import (
 // Returns the new UID assigned by the server (may be 0 if UIDPLUS not supported).
 func AppendMessage(ctx context.Context, client *Client, mailboxName string, flags []imap.Flag, date time.Time, raw []byte) (uint32, error) {
 	var uid uint32
-	err := client.Do(ctx, func(c *imapclient.Client) error {
+	// DoOnce: retrying an APPEND after a dropped connection could store the
+	// message twice.
+	err := client.DoOnce(ctx, func(c *imapclient.Client) error {
 		opts := &imap.AppendOptions{Flags: flags}
 		if !date.IsZero() {
 			opts.Time = date

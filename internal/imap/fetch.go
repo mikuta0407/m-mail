@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"mime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,7 +48,8 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 	var total int
 
 	err := client.Do(ctx, func(c *imapclient.Client) error {
-		if _, err := c.Select(mailboxName, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+		selectData, err := c.Select(mailboxName, &imap.SelectOptions{ReadOnly: true}).Wait()
+		if err != nil {
 			return fmt.Errorf("select %s: %w", mailboxName, err)
 		}
 
@@ -62,62 +64,23 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 			return nil
 		}
 
-		// For from/subject sorts, fetch all envelopes first to sort globally.
-		// For date sort, UID order ≈ date order so we can skip this.
 		var sortedUIDs []imap.UID
 		if sortField == "date" {
-			// UID ascending == date ascending (approximately)
+			// UID order ≈ arrival order, so no envelopes are needed.
+			sortedUIDs = make([]imap.UID, len(allUIDs))
+			copy(sortedUIDs, allUIDs)
+			slices.Sort(sortedUIDs)
 			if sortDir == "desc" {
-				// reverse: newest first
-				sortedUIDs = make([]imap.UID, len(allUIDs))
-				for i, uid := range allUIDs {
-					sortedUIDs[len(allUIDs)-1-i] = uid
-				}
-			} else {
-				sortedUIDs = allUIDs
+				slices.Reverse(sortedUIDs) // newest first
 			}
 		} else {
-			// Fetch ENVELOPE for all UIDs to sort globally
-			var allSet imap.UIDSet
-			for _, uid := range allUIDs {
-				allSet.AddNum(uid)
-			}
-			allMsgs, err := c.Fetch(allSet, &imap.FetchOptions{
-				UID:      true,
-				Envelope: true,
-			}).Collect()
+			sortedUIDs, err = client.sortedUIDsLocked(c, mailboxName, selectData.UIDValidity, allUIDs, sortField, sortDir)
 			if err != nil {
-				return fmt.Errorf("uid fetch envelopes: %w", err)
+				return err
 			}
-
-			entries := make([]envEntry, 0, len(allMsgs))
-			for _, m := range allMsgs {
-				var key string
-				if m.Envelope != nil {
-					switch sortField {
-					case "from":
-						if len(m.Envelope.From) > 0 {
-							a := m.Envelope.From[0]
-							if a.Name != "" {
-								key = strings.ToLower(decodeHeader(a.Name))
-							} else {
-								key = strings.ToLower(a.Mailbox + "@" + a.Host)
-							}
-						}
-					case "subject":
-						key = strings.ToLower(decodeHeader(m.Envelope.Subject))
-					}
-				}
-				entries = append(entries, envEntry{uid: m.UID, key: key})
-			}
-
-			// Stable sort by key
-			sortEntries(entries, sortDir)
-
-			sortedUIDs = make([]imap.UID, len(entries))
-			for i, e := range entries {
-				sortedUIDs[i] = e.uid
-			}
+			// SORT results only include messages present at the time; keep
+			// total consistent with what we paginate over.
+			total = len(sortedUIDs)
 		}
 
 		// Paginate the sorted UID list
@@ -191,28 +154,6 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 		headers = []MessageHeader{}
 	}
 	return headers, total, err
-}
-
-type envEntry struct {
-	uid imap.UID
-	key string
-}
-
-func sortEntries(entries []envEntry, dir string) {
-	n := len(entries)
-	// simple insertion sort (stable, sufficient for typical mailbox sizes)
-	for i := 1; i < n; i++ {
-		for j := i; j > 0; j-- {
-			cmp := strings.Compare(entries[j].key, entries[j-1].key)
-			if dir == "asc" && cmp < 0 {
-				entries[j], entries[j-1] = entries[j-1], entries[j]
-			} else if dir == "desc" && cmp > 0 {
-				entries[j], entries[j-1] = entries[j-1], entries[j]
-			} else {
-				break
-			}
-		}
-	}
 }
 
 // FetchUnseenCount issues a STATUS command to retrieve the number of unseen
@@ -314,7 +255,8 @@ func StoreFlags(ctx context.Context, client *Client, mailboxName string, uid uin
 // MoveMessage moves a message from srcMailbox to dstMailbox using IMAP MOVE
 // (RFC 6851). Falls back to COPY + store \Deleted + EXPUNGE if unsupported.
 func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox string, uid uint32) error {
-	return client.Do(ctx, func(c *imapclient.Client) error {
+	// DoOnce: the COPY fallback is not idempotent.
+	return client.DoOnce(ctx, func(c *imapclient.Client) error {
 		if _, err := c.Select(srcMailbox, nil).Wait(); err != nil {
 			return fmt.Errorf("select src: %w", err)
 		}

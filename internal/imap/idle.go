@@ -2,8 +2,10 @@ package imap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"time"
 
 	imap "github.com/emersion/go-imap/v2"
@@ -13,9 +15,12 @@ import (
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
-const (
-	noopPollInterval = 5 * time.Minute
-)
+// noopPollInterval is used for servers without IDLE support.
+const noopPollInterval = 2 * time.Minute
+
+// idleRetryDelay is the wait before reconnecting after an IDLE loop error.
+// A variable so tests can shorten it.
+var idleRetryDelay = 10 * time.Second
 
 // IDLEConfig holds the parameters needed to run an IDLE loop for one mailbox.
 type IDLEConfig struct {
@@ -28,122 +33,173 @@ type IDLEConfig struct {
 	Database *db.DB
 }
 
-// IDLELoop monitors a mailbox for new messages.
-// It maintains a dedicated IMAP connection for IDLE or NOOP polling.
+// idleState survives reconnects so that messages arriving while the
+// connection was down are still reported once it comes back.
+type idleState struct {
+	initialized bool
+	uidValidity uint32
+	lastUID     imap.UID // highest UID already seen
+}
+
+// IDLELoop monitors a mailbox for new messages over a dedicated connection,
+// using IDLE when supported and NOOP polling otherwise.
 // The function blocks until ctx is cancelled.
 func IDLELoop(ctx context.Context, cfg IDLEConfig) {
+	state := &idleState{}
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := runIDLE(ctx, cfg); err != nil {
+		if err := runIDLE(ctx, cfg, state); err != nil && ctx.Err() == nil {
 			slog.Warn("imap: IDLE loop error, reconnecting",
 				"account", cfg.Account.ID, "mailbox", cfg.Mailbox.Name, "error", err)
-			// Backoff before retry
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(10 * time.Second):
-			}
+			cfg.Broker.Publish(cfg.UserID, notify.Event{
+				Type: notify.EventSyncStatus,
+				Data: notify.SyncStatusData{AccountID: cfg.Account.ID, Status: "error", Message: "connection lost, reconnecting"},
+			})
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(idleRetryDelay):
 		}
 	}
 }
 
-func runIDLE(ctx context.Context, cfg IDLEConfig) error {
-	// Dedicated IDLE connection (single-goroutine, no mutex needed)
-	existsCh := make(chan uint32, 8)
+func runIDLE(ctx context.Context, cfg IDLEConfig, state *idleState) error {
+	// Signalled on any unilateral mailbox change: EXISTS (new mail), EXPUNGE
+	// (deletions) and FETCH (flag changes by other clients). New messages are
+	// detected by UID rather than by message count, so expunges can't mask
+	// new arrivals.
+	changedCh := make(chan struct{}, 1)
+	signal := func() {
+		select {
+		case changedCh <- struct{}{}:
+		default:
+		}
+	}
 
 	a := cfg.Account
-	idleConn, err := dialRaw(
-		a.IMAPHost,
-		fmt.Sprintf("%d", a.IMAPPort),
-		a.IMAPTLS,
-		a.Username,
-		cfg.Password,
-		&imapclient.Options{
-			UnilateralDataHandler: &imapclient.UnilateralDataHandler{
-				Mailbox: func(data *imapclient.UnilateralDataMailbox) {
-					if data.NumMessages != nil {
-						select {
-						case existsCh <- *data.NumMessages:
-						default:
-						}
-					}
-				},
+	conn, err := dial(connectParams{
+		host:     a.IMAPHost,
+		port:     fmt.Sprintf("%d", a.IMAPPort),
+		tlsMode:  a.IMAPTLS,
+		username: a.Username,
+		password: cfg.Password,
+	}, &imapclient.Options{
+		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
+			Mailbox: func(data *imapclient.UnilateralDataMailbox) {
+				if data.NumMessages != nil {
+					signal()
+				}
 			},
+			Expunge: func(uint32) { signal() },
+			Fetch:   func(*imapclient.FetchMessageData) { signal() },
 		},
-	)
+	})
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
-	defer idleConn.Close()
+	defer conn.Close()
 
-	// Select the mailbox on the IDLE connection
-	selectData, err := idleConn.Select(cfg.Mailbox.Name, nil).Wait()
-	if err != nil {
+	// Bound every command on this connection; IDLE itself is unbounded but
+	// its liveness is watched via idleCmd.Wait / TCP keepalive.
+	cmd := func(fn func() error) error {
+		timer := time.AfterFunc(commandTimeout, func() { conn.Close() })
+		defer timer.Stop()
+		return fn()
+	}
+
+	var selectData *imap.SelectData
+	if err := cmd(func() error {
+		var err error
+		selectData, err = conn.Select(cfg.Mailbox.Name, nil).Wait()
+		return err
+	}); err != nil {
 		return fmt.Errorf("select %s: %w", cfg.Mailbox.Name, err)
 	}
 
-	// Update UIDValidity if it changed
-	if uint32(selectData.UIDValidity) != uint32(cfg.Mailbox.UIDValidity) {
+	if int64(selectData.UIDValidity) != cfg.Mailbox.UIDValidity {
 		_ = cfg.Database.UpdateUIDValidity(ctx, cfg.Mailbox.ID, int64(selectData.UIDValidity))
 		cfg.Mailbox.UIDValidity = int64(selectData.UIDValidity)
 	}
 
-	knownCount := selectData.NumMessages
+	// First connect, or UIDs were renumbered: take a baseline without
+	// notifying. On a reconnect, catch up on mail that arrived meanwhile.
+	catchUp := true
+	if !state.initialized || state.uidValidity != selectData.UIDValidity {
+		var lastUID imap.UID
+		if err := cmd(func() error {
+			var err error
+			lastUID, err = baselineUID(conn, selectData)
+			return err
+		}); err != nil {
+			return fmt.Errorf("baseline: %w", err)
+		}
+		state.initialized = true
+		state.uidValidity = selectData.UIDValidity
+		state.lastUID = lastUID
+		catchUp = false
+	}
 
-	// Publish initial sync status
 	cfg.Broker.Publish(cfg.UserID, notify.Event{
 		Type: notify.EventSyncStatus,
 		Data: notify.SyncStatusData{AccountID: cfg.Account.ID, Status: "idle"},
 	})
 
-	// Start IDLE if supported, otherwise fall back to NOOP polling
-	if idleConn.Caps().Has(imap.CapIdle) {
-		return runWithIDLE(ctx, cfg, idleConn, existsCh, &knownCount)
+	if catchUp {
+		if err := cmd(func() error { return checkMailbox(ctx, cfg, conn, state) }); err != nil {
+			return err
+		}
 	}
-	return runWithNOOP(ctx, cfg, idleConn, &knownCount)
+
+	if conn.Caps().Has(imap.CapIdle) {
+		return runWithIDLE(ctx, cfg, conn, state, changedCh, cmd)
+	}
+	return runWithNOOP(ctx, cfg, conn, state, cmd)
 }
 
 func runWithIDLE(
 	ctx context.Context,
 	cfg IDLEConfig,
-	idleConn *imapclient.Client,
-	existsCh chan uint32,
-	knownCount *uint32,
+	conn *imapclient.Client,
+	state *idleState,
+	changedCh <-chan struct{},
+	cmd func(func() error) error,
 ) error {
 	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-
-		idleCmd, err := idleConn.Idle()
+		idleCmd, err := conn.Idle()
 		if err != nil {
 			return fmt.Errorf("IDLE: %w", err)
 		}
+		// Idle() re-issues IDLE every ~28 minutes by itself. Wait only
+		// returns early if the command fails, e.g. the connection dropped;
+		// watching it keeps a dead connection from hanging this loop forever.
+		idleDone := make(chan error, 1)
+		go func() { idleDone <- idleCmd.Wait() }()
 
-		// Wait for a new EXISTS signal or context cancellation.
-		// Idle() handles the 28-minute keepalive automatically.
-		var newCount uint32
 		select {
 		case <-ctx.Done():
 			idleCmd.Close()
+			<-idleDone
 			return nil
-		case newCount = <-existsCh:
+		case err := <-idleDone:
+			if err == nil {
+				err = errors.New("ended unexpectedly")
+			}
+			return fmt.Errorf("IDLE: %w", err)
+		case <-changedCh:
 		}
 
 		if err := idleCmd.Close(); err != nil {
 			return fmt.Errorf("IDLE close: %w", err)
 		}
+		if err := <-idleDone; err != nil {
+			return fmt.Errorf("IDLE done: %w", err)
+		}
 
-		if newCount > *knownCount {
-			finalCount, err := fetchAndPublishNew(ctx, cfg, idleConn, *knownCount, newCount)
-			if err != nil {
-				slog.Warn("imap: fetch new failed", "error", err)
-				*knownCount = newCount
-			} else {
-				*knownCount = finalCount
-			}
+		if err := cmd(func() error { return checkMailbox(ctx, cfg, conn, state) }); err != nil {
+			return err
 		}
 	}
 }
@@ -151,8 +207,9 @@ func runWithIDLE(
 func runWithNOOP(
 	ctx context.Context,
 	cfg IDLEConfig,
-	idleConn *imapclient.Client,
-	knownCount *uint32,
+	conn *imapclient.Client,
+	state *idleState,
+	cmd func(func() error) error,
 ) error {
 	ticker := time.NewTicker(noopPollInterval)
 	defer ticker.Stop()
@@ -162,68 +219,43 @@ func runWithNOOP(
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			statusData, err := idleConn.Status(cfg.Mailbox.Name, &imap.StatusOptions{
-				NumMessages: true,
-				NumUnseen:   true,
-				UIDNext:     true,
-			}).Wait()
-			if err != nil {
-				return fmt.Errorf("STATUS: %w", err)
-			}
-
-			if statusData.NumMessages != nil && *statusData.NumMessages > *knownCount {
-				newCount := *statusData.NumMessages
-				// Re-select to get current state, then fetch new
-				selectData, err := idleConn.Select(cfg.Mailbox.Name, nil).Wait()
-				if err != nil {
-					return fmt.Errorf("re-select: %w", err)
+			if err := cmd(func() error {
+				if err := conn.Noop().Wait(); err != nil {
+					return fmt.Errorf("NOOP: %w", err)
 				}
-				finalCount, err := fetchAndPublishNew(ctx, cfg, idleConn, *knownCount, selectData.NumMessages)
-				if err != nil {
-					slog.Warn("imap: fetch new (noop) failed", "error", err)
-					*knownCount = newCount
-				} else {
-					*knownCount = finalCount
-				}
-			}
-
-			// Persist and publish current unread count
-			if statusData.NumUnseen != nil {
-				count := int(*statusData.NumUnseen)
-				if dbErr := cfg.Database.UpdateUnreadCount(ctx, cfg.Mailbox.ID, count); dbErr != nil {
-					slog.Warn("imap: update unread count failed", "mailbox", cfg.Mailbox.ID, "error", dbErr)
-				}
-				cfg.Broker.Publish(cfg.UserID, notify.Event{
-					Type: notify.EventUnreadCount,
-					Data: notify.UnreadCountData{
-						MailboxID:   cfg.Mailbox.ID,
-						UnreadCount: uint32(count),
-					},
-				})
+				return checkMailbox(ctx, cfg, conn, state)
+			}); err != nil {
+				return err
 			}
 		}
 	}
 }
 
-// fetchAndPublishNew fetches headers for messages with seq > knownCount,
-// publishes mail.new SSE events, and fetches the updated unread count.
-func fetchAndPublishNew(
-	ctx context.Context,
-	cfg IDLEConfig,
-	idleConn *imapclient.Client,
-	knownCount, newCount uint32,
-) (uint32, error) {
-	if newCount <= knownCount {
-		return newCount, nil
+// baselineUID returns the highest UID currently in the selected mailbox.
+func baselineUID(conn *imapclient.Client, selectData *imap.SelectData) (imap.UID, error) {
+	if selectData.UIDNext > 0 {
+		return selectData.UIDNext - 1, nil
 	}
-	finalCount := newCount
-	moved := false
-	latestUID := int64(0)
+	// UIDNEXT is optional in old servers; fall back to searching.
+	data, err := conn.UIDSearch(&imap.SearchCriteria{}, nil).Wait()
+	if err != nil {
+		return 0, err
+	}
+	var maxUID imap.UID
+	for _, uid := range data.AllUIDs() {
+		maxUID = max(maxUID, uid)
+	}
+	return maxUID, nil
+}
 
+// checkMailbox applies mail filters to messages with UID > state.lastUID,
+// publishes mail.new for those that stay in the mailbox and then refreshes
+// the unread count.
+func checkMailbox(ctx context.Context, cfg IDLEConfig, conn *imapclient.Client, state *idleState) error {
 	filters, err := cfg.Database.ListEnabledFiltersForAccount(ctx, cfg.Account.ID)
 	if err != nil {
 		slog.Warn("imap: list filters failed", "account", cfg.Account.ID, "error", err)
-		filters = []db.MailFilter{}
+		filters = nil
 	}
 	mailboxByID := map[string]db.Mailbox{cfg.Mailbox.ID: cfg.Mailbox}
 	if len(filters) > 0 {
@@ -237,39 +269,38 @@ func fetchAndPublishNew(
 		}
 	}
 
-	// Fetch headers of the new messages by sequence range
-	var seqSet imap.SeqSet
-	seqSet.AddRange(knownCount+1, newCount)
-	section := &imap.FetchItemBodySection{Specifier: imap.PartSpecifierHeader, Peek: true}
+	var uidSet imap.UIDSet
+	uidSet.AddRange(state.lastUID+1, 0) // lastUID+1:*
 	fetchOptions := &imap.FetchOptions{
 		UID:      true,
 		Flags:    true,
 		Envelope: true,
 	}
 	if len(filters) > 0 {
-		fetchOptions.BodySection = []*imap.FetchItemBodySection{section}
+		fetchOptions.BodySection = []*imap.FetchItemBodySection{
+			{Specifier: imap.PartSpecifierHeader, Peek: true},
+		}
 	}
-	msgs, err := idleConn.Fetch(seqSet, &imap.FetchOptions{
-		UID:         fetchOptions.UID,
-		Flags:       fetchOptions.Flags,
-		Envelope:    fetchOptions.Envelope,
-		BodySection: fetchOptions.BodySection,
-	}).Collect()
+	msgs, err := conn.Fetch(uidSet, fetchOptions).Collect()
 	if err != nil {
-		return finalCount, fmt.Errorf("fetch new: %w", err)
+		return fmt.Errorf("fetch new: %w", err)
 	}
 
+	// Process in UID order so lastUID only ever moves forward.
+	sort.Slice(msgs, func(i, j int) bool { return msgs[i].UID < msgs[j].UID })
+	startUID := state.lastUID
 	for _, msg := range msgs {
-		if int64(msg.UID) > latestUID {
-			latestUID = int64(msg.UID)
+		// "n:*" always matches the last message even if its UID < n.
+		if msg.UID <= state.lastUID {
+			continue
 		}
-		candidate := candidateFromFetchMessage(msg)
-		if len(filters) > 0 {
+		state.lastUID = msg.UID
+		if len(filters) > 0 && cfg.OpClient != nil {
+			candidate := candidateFromFetchMessage(msg)
 			result, err := ApplyFiltersToCandidate(ctx, cfg.OpClient, cfg.Database, cfg.Broker, cfg.UserID, cfg.Mailbox, mailboxByID, filters, candidate)
 			if err != nil {
 				slog.Warn("imap: apply filter to new message failed", "mailbox", cfg.Mailbox.Name, "uid", candidate.UID, "error", err)
 			} else if result.Moved {
-				moved = true
 				continue
 			}
 		}
@@ -283,33 +314,24 @@ func fetchAndPublishNew(
 			Subject:   decodeHeader(msg.Envelope.Subject),
 			Date:      msg.Envelope.Date,
 		}
-		for _, addr := range msg.Envelope.From {
-			event.From = append(event.From, notify.Address{
-				Name:    decodeHeader(addr.Name),
-				Address: addr.Mailbox + "@" + addr.Host,
-			})
+		for _, addr := range convertIMAPAddresses(msg.Envelope.From) {
+			event.From = append(event.From, notify.Address{Name: addr.Name, Address: addr.Address})
 		}
 		cfg.Broker.Publish(cfg.UserID, notify.Event{
 			Type: notify.EventMailNew,
 			Data: event,
 		})
 	}
-	if latestUID > 0 {
-		_ = cfg.Database.UpdateLastUID(ctx, cfg.Mailbox.ID, latestUID)
-	}
-	if moved {
-		statusData, err := idleConn.Status(cfg.Mailbox.Name, &imap.StatusOptions{NumMessages: true}).Wait()
-		if err == nil && statusData.NumMessages != nil {
-			finalCount = *statusData.NumMessages
-		}
+	// Let the periodic filter pass skip messages already handled here.
+	if state.lastUID > startUID {
+		_ = cfg.Database.UpdateLastUID(ctx, cfg.Mailbox.ID, int64(state.lastUID))
 	}
 
-	// Refresh unread count after new messages
-	return finalCount, fetchAndPublishUnread(ctx, cfg, idleConn)
+	return fetchAndPublishUnread(ctx, cfg, conn)
 }
 
-func fetchAndPublishUnread(ctx context.Context, cfg IDLEConfig, idleConn *imapclient.Client) error {
-	statusData, err := idleConn.Status(cfg.Mailbox.Name, &imap.StatusOptions{
+func fetchAndPublishUnread(ctx context.Context, cfg IDLEConfig, conn *imapclient.Client) error {
+	statusData, err := conn.Status(cfg.Mailbox.Name, &imap.StatusOptions{
 		NumUnseen: true,
 	}).Wait()
 	if err != nil {
@@ -330,31 +352,4 @@ func fetchAndPublishUnread(ctx context.Context, cfg IDLEConfig, idleConn *imapcl
 		})
 	}
 	return nil
-}
-
-// dialRaw dials an IMAP server with custom options (for IDLE connections).
-func dialRaw(host, port, tlsMode, username, password string, opts *imapclient.Options) (*imapclient.Client, error) {
-	addr := host + ":" + port
-	var (
-		conn *imapclient.Client
-		err  error
-	)
-	switch tlsMode {
-	case "tls":
-		conn, err = imapclient.DialTLS(addr, opts)
-	case "starttls":
-		conn, err = imapclient.DialStartTLS(addr, opts)
-	case "none":
-		conn, err = imapclient.DialInsecure(addr, opts)
-	default:
-		return nil, fmt.Errorf("unknown tls mode: %q", tlsMode)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("dial %s: %w", addr, err)
-	}
-	if err := conn.Login(username, password).Wait(); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("login: %w", err)
-	}
-	return conn, nil
 }
