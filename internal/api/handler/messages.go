@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -206,7 +207,13 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	mailboxID := chi.URLParam(r, "mailboxID")
 	uidStr := chi.URLParam(r, "uid")
-	cid := chi.URLParam(r, "cid")
+	// chi matches on the raw (escaped) path when one exists, so the param can
+	// still be percent-encoded — e.g. "@", present in nearly every CID.
+	cid, err := url.PathUnescape(chi.URLParam(r, "cid"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid cid", "BAD_REQUEST")
+		return
+	}
 
 	uid, err := strconv.ParseUint(uidStr, 10, 32)
 	if err != nil {

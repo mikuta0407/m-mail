@@ -59,15 +59,61 @@ function buildQuote(dateStr: string, from: EmailAddress[], text: string): string
   return `\n\n---\nOn ${dateLabel}, ${fromLabel} wrote:\n${quotedLines}`
 }
 
-function stripExternalImages(html: string): string {
+const REMOTE_URL = /^(https?:)?\/\//i
+// url(...) whose target is remote (http(s): or protocol-relative)
+const REMOTE_CSS_URL = /url\(\s*(['"]?)\s*(https?:)?\/\/[^)]*\)/gi
+
+/**
+ * Prepare sanitized message HTML for the sandboxed iframe:
+ *  - rewrite cid: references to the inline-attachment endpoint
+ *  - when blocking remote content, drop remote image sources (incl. CSS
+ *    url() in style attributes, which the server sanitizer keeps)
+ *  - inject a Content-Security-Policy as the hard guarantee: anything the
+ *    stripping misses is still not fetched. The server sanitizer removes all
+ *    <meta> tags from the mail itself, so this policy can't be overridden.
+ */
+function prepareMessageHTML(
+  html: string,
+  opts: { blockRemote: boolean; mailboxId: string; uid: number },
+): string {
+  // DOMParser documents are inert: nothing is fetched while we edit.
   const doc = new DOMParser().parseFromString(html, 'text/html')
+
   doc.querySelectorAll('img').forEach((img) => {
     const src = img.getAttribute('src') ?? ''
-    if (src.startsWith('http://') || src.startsWith('https://') || src.startsWith('//')) {
+    if (src.toLowerCase().startsWith('cid:')) {
+      const cid = normalizeCID(src)
+      if (cid) img.setAttribute('src', inlineURL(opts.mailboxId, opts.uid, cid))
+    } else if (opts.blockRemote && REMOTE_URL.test(src)) {
       img.removeAttribute('src')
     }
   })
-  return doc.documentElement.outerHTML
+
+  if (opts.blockRemote) {
+    doc.querySelectorAll('[srcset]').forEach((el) => el.removeAttribute('srcset'))
+    doc.querySelectorAll('[background]').forEach((el) => {
+      if (REMOTE_URL.test(el.getAttribute('background') ?? '')) el.removeAttribute('background')
+    })
+    doc.querySelectorAll('[style]').forEach((el) => {
+      const style = el.getAttribute('style') ?? ''
+      if (REMOTE_CSS_URL.test(style)) {
+        el.setAttribute('style', style.replace(REMOTE_CSS_URL, 'none'))
+      }
+      REMOTE_CSS_URL.lastIndex = 0
+    })
+  }
+
+  // 'self' covers the inline-attachment endpoint (srcdoc inherits our origin).
+  const imgSrc = opts.blockRemote ? "'self' data:" : "'self' data: https: http:"
+  const csp = doc.createElement('meta')
+  csp.setAttribute('http-equiv', 'Content-Security-Policy')
+  csp.setAttribute(
+    'content',
+    `default-src 'none'; img-src ${imgSrc}; style-src 'unsafe-inline'; font-src data:`,
+  )
+  doc.head.prepend(csp)
+
+  return '<!doctype html>' + doc.documentElement.outerHTML
 }
 
 function normalizeCID(value: string): string {
@@ -78,19 +124,6 @@ function normalizeCID(value: string): string {
     // Keep the original CID when it is not URL-encoded.
   }
   return cid
-}
-
-function rewriteInlineImages(html: string, mailboxId: string, uid: number): string {
-  const doc = new DOMParser().parseFromString(html, 'text/html')
-  doc.querySelectorAll('img').forEach((img) => {
-    const src = img.getAttribute('src') ?? ''
-    if (!src.toLowerCase().startsWith('cid:')) return
-    const cid = normalizeCID(src)
-    if (cid) {
-      img.setAttribute('src', inlineURL(mailboxId, uid, cid))
-    }
-  })
-  return doc.documentElement.outerHTML
 }
 
 export default function MessageView({ mailboxId, uid, accountId }: Props) {
@@ -210,7 +243,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   const safeSubject = (msg.subject || 'message').replace(/[/\\:*?"<>|]/g, '_')
 
   const isFlagged = msg.flags.includes('\\Flagged')
-  const htmlBody = msg.html_body ? rewriteInlineImages(msg.html_body, mailboxId, uid) : ''
+  const htmlBody = msg.html_body ?? ''
 
   function toggleFlag() {
     const op = isFlagged
@@ -313,7 +346,11 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
       <Box style={{ flex: 1, overflowY: 'auto', padding: 'var(--space-4)' }}>
         {htmlBody ? (
           <iframe
-            srcDoc={blockRemoteImages && !imagesAllowed ? stripExternalImages(htmlBody) : htmlBody}
+            srcDoc={prepareMessageHTML(htmlBody, {
+              blockRemote: blockRemoteImages && !imagesAllowed,
+              mailboxId,
+              uid,
+            })}
             style={{ width: '100%', border: 'none', minHeight: 400, height: '100%' }}
             sandbox="allow-same-origin"
             title="message body"
