@@ -46,18 +46,22 @@ type messageListResponse struct {
 }
 
 type messageDetailResponse struct {
-	UID         uint32       `json:"uid"`
-	Flags       []string     `json:"flags"`
-	Subject     string       `json:"subject"`
-	From        []addressInfo `json:"from"`
-	To          []addressInfo `json:"to"`
-	CC          []addressInfo `json:"cc"`
-	ReplyTo     []addressInfo `json:"reply_to"`
-	Date        time.Time    `json:"date"`
-	TextBody    string       `json:"text_body,omitempty"`
-	HTMLBody    string       `json:"html_body,omitempty"`
+	UID         uint32               `json:"uid"`
+	Flags       []string             `json:"flags"`
+	Subject     string               `json:"subject"`
+	From        []addressInfo        `json:"from"`
+	To          []addressInfo        `json:"to"`
+	CC          []addressInfo        `json:"cc"`
+	ReplyTo     []addressInfo        `json:"reply_to"`
+	Date        time.Time            `json:"date"`
+	TextBody    string               `json:"text_body,omitempty"`
+	HTMLBody    string               `json:"html_body,omitempty"`
 	Attachments []mimepkg.PartInfo   `json:"attachments"`
 	Inlines     []mimepkg.InlineInfo `json:"inlines"`
+	// Threading headers as space-separated "<id>" tokens ("" if absent).
+	MessageID  string `json:"message_id"`
+	InReplyTo  string `json:"in_reply_to"`
+	References string `json:"references"`
 }
 
 // GET /api/mailboxes/:mailboxID/messages
@@ -144,6 +148,9 @@ func (h *MessageHandler) Get(w http.ResponseWriter, r *http.Request) {
 		HTMLBody:    parsed.HTMLBody,
 		Attachments: parsed.Attachments,
 		Inlines:     parsed.Inlines,
+		MessageID:   parsed.MessageID,
+		InReplyTo:   parsed.InReplyTo,
+		References:  parsed.References,
 	}
 	if resp.Flags == nil {
 		resp.Flags = []string{}

@@ -202,3 +202,108 @@ func encodedWord(t *testing.T, charset string, transformer transform.Transformer
 	}
 	return "=?" + charset + "?B?" + base64.StdEncoding.EncodeToString([]byte(encoded)) + "?="
 }
+
+// A multipart body without its closing boundary used to make Parse, GetPart
+// and GetPartByCID spin forever on the repeated NextPart error.
+func TestParse_TruncatedMultipartReturns(t *testing.T) {
+	raw := []byte("From: a@example.com\r\n" +
+		"Subject: truncated\r\n" +
+		"Content-Type: multipart/mixed; boundary=XYZ\r\n\r\n" +
+		"--XYZ\r\n" +
+		"Content-Type: text/plain\r\n\r\n" +
+		"first part\r\n" +
+		"--XYZ\r\n" +
+		"Content-Type: image/png\r\n" +
+		"Content-Id: <img1>\r\n\r\n" +
+		"not really a png\r\n")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		msg, err := Parse(raw)
+		if err != nil {
+			t.Errorf("Parse: %v", err)
+			return
+		}
+		if !strings.Contains(msg.TextBody, "first part") {
+			t.Errorf("TextBody = %q, want parts read before the error kept", msg.TextBody)
+		}
+		if _, _, err := GetPart(raw, "9"); err == nil {
+			t.Error("GetPart(9) should fail")
+		}
+		if _, _, err := GetPartByCID(raw, "missing"); err == nil {
+			t.Error("GetPartByCID(missing) should fail")
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("parsing a truncated multipart did not return")
+	}
+}
+
+func TestParse_UnknownCharsetKeepsBody(t *testing.T) {
+	raw := []byte("From: a@example.com\r\n" +
+		"Subject: odd charset\r\n" +
+		"Content-Type: multipart/alternative; boundary=B\r\n\r\n" +
+		"--B\r\n" +
+		"Content-Type: text/plain; charset=x-no-such-charset\r\n\r\n" +
+		"hello raw\r\n" +
+		"--B\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n" +
+		"Content-Transfer-Encoding: x-bogus\r\n\r\n" +
+		"<p>html raw</p>\r\n" +
+		"--B--\r\n")
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !strings.Contains(msg.TextBody, "hello raw") {
+		t.Errorf("TextBody = %q, want raw body of unknown-charset part", msg.TextBody)
+	}
+	if !strings.Contains(msg.HTMLBody, "html raw") {
+		t.Errorf("HTMLBody = %q, want raw body of unknown-encoding part", msg.HTMLBody)
+	}
+
+	// Single-part message with an unknown charset.
+	single := []byte("Subject: s\r\nContent-Type: text/plain; charset=x-unknown\r\n\r\nsingle body\r\n")
+	msg, err = Parse(single)
+	if err != nil {
+		t.Fatalf("Parse(single): %v", err)
+	}
+	if !strings.Contains(msg.TextBody, "single body") {
+		t.Errorf("TextBody = %q", msg.TextBody)
+	}
+}
+
+func TestParse_ThreadingHeaders(t *testing.T) {
+	raw := []byte("Subject: re\r\n" +
+		"Message-ID: <c@example.com>\r\n" +
+		"In-Reply-To: <b@example.com>\r\n" +
+		"References: <a@example.com>\r\n <b@example.com>\r\n" +
+		"Content-Type: text/plain\r\n\r\nbody\r\n")
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.MessageID != "<c@example.com>" {
+		t.Errorf("MessageID = %q", msg.MessageID)
+	}
+	if msg.InReplyTo != "<b@example.com>" {
+		t.Errorf("InReplyTo = %q", msg.InReplyTo)
+	}
+	if msg.References != "<a@example.com> <b@example.com>" {
+		t.Errorf("References = %q", msg.References)
+	}
+}
+
+func TestGetPart_IDsMatchParse(t *testing.T) {
+	raw := buildMultipartMessage("ids", "plain", "<b>html</b>")
+	body, ct, err := GetPart(raw, "2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ct != "text/html" || !strings.Contains(string(body), "<b>html</b>") {
+		t.Errorf("GetPart(2) = %q (%s)", body, ct)
+	}
+}

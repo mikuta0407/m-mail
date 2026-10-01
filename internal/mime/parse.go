@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/emersion/go-message"
 	_ "github.com/emersion/go-message/charset" // registers charset decoders for go-message
 	"github.com/emersion/go-message/mail"
 	"golang.org/x/net/html/charset"
@@ -46,39 +47,36 @@ type ParsedMessage struct {
 	HTMLBody    string       `json:"html_body,omitempty"`
 	Attachments []PartInfo   `json:"attachments"`
 	Inlines     []InlineInfo `json:"inlines"`
+	// Threading headers as space-separated "<id>" tokens ("" if absent).
+	MessageID  string `json:"message_id"`
+	InReplyTo  string `json:"in_reply_to"`
+	References string `json:"references"`
 }
 
 // Parse parses a full RFC822 message from raw bytes.
 // Parts are assigned sequential IDs ("1", "2", ...) matching the iteration order.
+//
+// Parsing is lenient: a part with an unknown charset or transfer encoding is
+// kept with its raw (undecoded) body, and a malformed multipart structure
+// (e.g. a missing closing boundary) ends parsing with the parts read so far.
 func Parse(raw []byte) (*ParsedMessage, error) {
-	mr, err := mail.CreateReader(bytes.NewReader(raw))
-	if err != nil {
-		return nil, fmt.Errorf("create reader: %w", err)
-	}
-
 	msg := &ParsedMessage{
 		Attachments: []PartInfo{},
 		Inlines:     []InlineInfo{},
 	}
 
-	msg.Subject, _ = mr.Header.Subject()
-	msg.Date, _ = mr.Header.Date()
-	msg.From = convertAddressList(mr.Header.AddressList("From"))
-	msg.To = convertAddressList(mr.Header.AddressList("To"))
-	msg.CC = convertAddressList(mr.Header.AddressList("Cc"))
-	msg.ReplyTo = convertAddressList(mr.Header.AddressList("Reply-To"))
-
 	partIdx := 0
-	for {
-		p, err := mr.NextPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			// Skip unreadable parts but continue
-			continue
-		}
-
+	err := walkParts(raw, func(h mail.Header) {
+		msg.Subject, _ = h.Subject()
+		msg.Date, _ = h.Date()
+		msg.From = convertAddressList(h.AddressList("From"))
+		msg.To = convertAddressList(h.AddressList("To"))
+		msg.CC = convertAddressList(h.AddressList("Cc"))
+		msg.ReplyTo = convertAddressList(h.AddressList("Reply-To"))
+		msg.MessageID = msgIDHeader(h, "Message-Id")
+		msg.InReplyTo = msgIDHeader(h, "In-Reply-To")
+		msg.References = msgIDHeader(h, "References")
+	}, func(p *message.Entity) bool {
 		partIdx++
 		partID := fmt.Sprintf("%d", partIdx)
 
@@ -123,8 +121,11 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 				Size:        len(body),
 			})
 		}
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
-
 	return msg, nil
 }
 
@@ -136,58 +137,120 @@ func GetPart(raw []byte, partID string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("invalid part id: %q", partID)
 	}
 
-	mr, err := mail.CreateReader(bytes.NewReader(raw))
-	if err != nil {
-		return nil, "", fmt.Errorf("create reader: %w", err)
-	}
-
+	var (
+		body    []byte
+		ct      string
+		readErr error
+		found   bool
+	)
 	idx := 0
-	for {
-		p, err := mr.NextPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			continue
-		}
+	err := walkParts(raw, nil, func(p *message.Entity) bool {
 		idx++
-		ct, _ := parseContentType(p.Header.Get("Content-Type"))
-		body, readErr := io.ReadAll(p.Body)
-		if idx == target {
-			if readErr != nil {
-				return nil, "", readErr
-			}
-			return body, ct, nil
+		if idx != target {
+			return true // unread bodies are skipped by the multipart reader
 		}
+		ct, _ = parseContentType(p.Header.Get("Content-Type"))
+		body, readErr = io.ReadAll(p.Body)
+		found = true
+		return false
+	})
+	if err != nil {
+		return nil, "", err
 	}
-
-	return nil, "", fmt.Errorf("part %s not found", partID)
+	if !found {
+		return nil, "", fmt.Errorf("part %s not found", partID)
+	}
+	if readErr != nil {
+		return nil, "", readErr
+	}
+	return body, ct, nil
 }
 
 // GetPartByCID finds a part by its Content-ID (without angle brackets).
 func GetPartByCID(raw []byte, cid string) ([]byte, string, error) {
-	mr, err := mail.CreateReader(bytes.NewReader(raw))
+	var (
+		body  []byte
+		ct    string
+		found bool
+	)
+	err := walkParts(raw, nil, func(p *message.Entity) bool {
+		if strings.Trim(p.Header.Get("Content-Id"), " <>") != cid {
+			return true
+		}
+		ct, _ = parseContentType(p.Header.Get("Content-Type"))
+		body, _ = io.ReadAll(p.Body)
+		found = true
+		return false
+	})
 	if err != nil {
-		return nil, "", fmt.Errorf("create reader: %w", err)
+		return nil, "", err
+	}
+	if !found {
+		return nil, "", fmt.Errorf("inline part with CID %q not found", cid)
+	}
+	return body, ct, nil
+}
+
+// walkParts visits the leaf (non-multipart) parts of raw in depth-first
+// order, the same order mail.Reader uses. onHeader, if non-nil, receives the
+// top-level header first. onPart returns false to stop early.
+//
+// Unlike mail.Reader, parts with an unknown charset or transfer encoding are
+// still visited (their body is left undecoded), and any other multipart error
+// stops the walk instead of being returned again on every call, which would
+// otherwise loop forever (e.g. on a missing closing boundary).
+func walkParts(raw []byte, onHeader func(mail.Header), onPart func(*message.Entity) bool) error {
+	root, err := message.Read(bytes.NewReader(raw))
+	if err != nil && !isDecodeError(err) {
+		return fmt.Errorf("read message: %w", err)
+	}
+	if onHeader != nil {
+		onHeader(mail.Header{Header: root.Header})
 	}
 
-	for {
-		p, err := mr.NextPart()
+	mr := root.MultipartReader()
+	if mr == nil {
+		onPart(root)
+		return nil
+	}
+	stack := []message.MultipartReader{mr}
+	for len(stack) > 0 {
+		top := stack[len(stack)-1]
+		p, err := top.NextPart()
 		if err == io.EOF {
-			break
-		}
-		if err != nil {
+			stack = stack[:len(stack)-1]
 			continue
 		}
-		partCID := strings.Trim(p.Header.Get("Content-Id"), " <>")
-		ct, _ := parseContentType(p.Header.Get("Content-Type"))
-		body, _ := io.ReadAll(p.Body)
-		if partCID == cid {
-			return body, ct, nil
+		if err != nil && !isDecodeError(err) {
+			// Malformed structure: keep what was read so far.
+			return nil
+		}
+		if pmr := p.MultipartReader(); pmr != nil {
+			stack = append(stack, pmr)
+			continue
+		}
+		if !onPart(p) {
+			return nil
 		}
 	}
+	return nil
+}
 
-	return nil, "", fmt.Errorf("inline part with CID %q not found", cid)
+// isDecodeError reports whether err only means that a charset or transfer
+// encoding could not be decoded; the entity returned alongside is usable.
+func isDecodeError(err error) bool {
+	return message.IsUnknownCharset(err) || message.IsUnknownEncoding(err)
+}
+
+// msgIDHeader returns a Message-ID style header normalised to
+// space-separated "<id>" tokens, or the raw (unfolded) value if it does not
+// parse as a msg-id list.
+func msgIDHeader(h mail.Header, key string) string {
+	ids, err := h.MsgIDList(key)
+	if err == nil && len(ids) > 0 {
+		return "<" + strings.Join(ids, "> <") + ">"
+	}
+	return strings.Join(strings.Fields(h.Get(key)), " ")
 }
 
 func convertAddressList(addrs []*mail.Address, _ error) []Address {
