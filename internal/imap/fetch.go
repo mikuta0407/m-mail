@@ -253,10 +253,16 @@ func StoreFlags(ctx context.Context, client *Client, mailboxName string, uid uin
 }
 
 // MoveMessage moves a message from srcMailbox to dstMailbox using IMAP MOVE
-// (RFC 6851). Falls back to COPY + store \Deleted + EXPUNGE if unsupported.
+// (RFC 6851). Without MOVE, go-imap falls back to COPY + STORE \Deleted +
+// UID EXPUNGE by itself. Servers lacking both MOVE and UIDPLUS are refused:
+// that fallback would issue a plain EXPUNGE, which also permanently removes
+// every other message flagged \Deleted (e.g. by another client).
 func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox string, uid uint32) error {
-	// DoOnce: the COPY fallback is not idempotent.
+	// DoOnce: the library's COPY fallback is not idempotent.
 	return client.DoOnce(ctx, func(c *imapclient.Client) error {
+		if caps := c.Caps(); !caps.Has(imap.CapMove) && !caps.Has(imap.CapUIDPlus) {
+			return ErrNoSafeExpunge
+		}
 		if _, err := c.Select(srcMailbox, nil).Wait(); err != nil {
 			return fmt.Errorf("select src: %w", err)
 		}
@@ -264,24 +270,8 @@ func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox str
 		var uidSet imap.UIDSet
 		uidSet.AddNum(imap.UID(uid))
 
-		// Try UID MOVE first
-		if _, err := c.Move(uidSet, dstMailbox).Wait(); err == nil {
-			return nil
-		}
-
-		// Fallback: COPY + \Deleted + EXPUNGE
-		if _, err := c.Copy(uidSet, dstMailbox).Wait(); err != nil {
-			return fmt.Errorf("copy: %w", err)
-		}
-		if err := c.Store(uidSet, &imap.StoreFlags{
-			Op:     imap.StoreFlagsAdd,
-			Silent: true,
-			Flags:  []imap.Flag{imap.FlagDeleted},
-		}, nil).Close(); err != nil {
-			return fmt.Errorf("mark deleted: %w", err)
-		}
-		if err := c.Expunge().Close(); err != nil {
-			return fmt.Errorf("expunge: %w", err)
+		if _, err := c.Move(uidSet, dstMailbox).Wait(); err != nil {
+			return fmt.Errorf("move: %w", err)
 		}
 		return nil
 	})

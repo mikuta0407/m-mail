@@ -18,6 +18,9 @@ const (
 	EventUnreadCount EventType = "unread.count"
 	EventFlagsUpdate EventType = "flags.updated"
 	EventSyncStatus  EventType = "sync.status"
+	// EventMailboxReset tells clients that cached UIDs of a mailbox are no
+	// longer valid (UIDVALIDITY changed) and the mailbox must be refetched.
+	EventMailboxReset EventType = "mailbox.reset"
 )
 
 // Event is a single SSE event.
@@ -64,6 +67,13 @@ type SyncStatusData struct {
 	AccountID string `json:"account_id"`
 	Status    string `json:"status"` // "syncing" | "idle" | "error"
 	Message   string `json:"message,omitempty"`
+}
+
+// MailboxResetData is the payload for mailbox.reset events.
+type MailboxResetData struct {
+	AccountID   string `json:"account_id"`
+	MailboxID   string `json:"mailbox_id"`
+	UIDValidity uint32 `json:"uid_validity"`
 }
 
 // Address is an email address with optional display name.
@@ -168,6 +178,13 @@ func (b *Broker) ServeHTTP(userID string, w http.ResponseWriter, r *http.Request
 
 	events, unsub := b.Subscribe(userID)
 	defer unsub()
+
+	// Commit the response right away: otherwise headers are only sent with
+	// the first event or keepalive (up to 30s later), and proxies/clients
+	// may treat the stream as not yet open or time out.
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprintf(w, ": connected\n\n")
+	flusher.Flush()
 
 	// Send a comment as a keepalive every 30s
 	keepalive := time.NewTicker(30 * time.Second)

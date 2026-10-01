@@ -120,6 +120,22 @@ func runIDLE(ctx context.Context, cfg IDLEConfig, state *idleState) error {
 	}
 
 	if int64(selectData.UIDValidity) != cfg.Mailbox.UIDValidity {
+		// A change from a previously known value means every UID clients
+		// may have cached (list pages, open messages, drafts) now refers to
+		// a different message or none: tell them to refetch.
+		if cfg.Mailbox.UIDValidity != 0 || (state.initialized && state.uidValidity != selectData.UIDValidity) {
+			slog.Warn("imap: UIDVALIDITY changed",
+				"account", cfg.Account.ID, "mailbox", cfg.Mailbox.Name,
+				"old", cfg.Mailbox.UIDValidity, "new", selectData.UIDValidity)
+			cfg.Broker.Publish(cfg.UserID, notify.Event{
+				Type: notify.EventMailboxReset,
+				Data: notify.MailboxResetData{
+					AccountID:   cfg.Account.ID,
+					MailboxID:   cfg.Mailbox.ID,
+					UIDValidity: selectData.UIDValidity,
+				},
+			})
+		}
 		_ = cfg.Database.UpdateUIDValidity(ctx, cfg.Mailbox.ID, int64(selectData.UIDValidity))
 		cfg.Mailbox.UIDValidity = int64(selectData.UIDValidity)
 	}

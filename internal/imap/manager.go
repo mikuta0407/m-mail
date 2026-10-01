@@ -123,6 +123,9 @@ func (m *AccountManager) AddIDLEMailbox(ctx context.Context, accountID, mailboxI
 	if err != nil {
 		return fmt.Errorf("get mailbox: %w", err)
 	}
+	if mailbox.AccountID != accountID {
+		return fmt.Errorf("mailbox %s does not belong to account %s", mailboxID, accountID)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -130,12 +133,6 @@ func (m *AccountManager) AddIDLEMailbox(ctx context.Context, accountID, mailboxI
 	state, ok := m.states[accountID]
 	if !ok {
 		return fmt.Errorf("account %s not started", accountID)
-	}
-	if _, exists := state.idleLoops[mailboxID]; exists {
-		return nil // already running
-	}
-	if len(state.idleLoops) >= maxIDLEConnections {
-		return fmt.Errorf("IDLE connection limit (%d) reached for account %s", maxIDLEConnections, accountID)
 	}
 	return m.startIDLELoopLocked(state, mailbox)
 }
@@ -293,9 +290,17 @@ func (m *AccountManager) publishSyncStatus(userID, accountID, status, message st
 }
 
 // startIDLELoopLocked starts an IDLE loop goroutine. Caller must hold m.mu.
+// It is a no-op if a loop already runs for the mailbox: runAccount's initial
+// start and AddIDLEMailbox (notify enabled meanwhile) can both target it.
 func (m *AccountManager) startIDLELoopLocked(state *accountState, mailbox db.Mailbox) error {
 	if m.stopped || state.ctx.Err() != nil {
 		return fmt.Errorf("account %s is stopping", state.account.ID)
+	}
+	if _, exists := state.idleLoops[mailbox.ID]; exists {
+		return nil
+	}
+	if len(state.idleLoops) >= maxIDLEConnections {
+		return fmt.Errorf("IDLE connection limit (%d) reached for account %s", maxIDLEConnections, state.account.ID)
 	}
 	password, err := m.crypto.Decrypt(state.account.EncryptedSecret)
 	if err != nil {

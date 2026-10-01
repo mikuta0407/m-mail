@@ -16,6 +16,7 @@ import (
 	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 
 	dbpkg "github.com/mikuta0407/m-mail/db"
+	"github.com/mikuta0407/m-mail/internal/auth"
 	"github.com/mikuta0407/m-mail/internal/notify"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
@@ -59,6 +60,15 @@ type testServer struct {
 
 func startServer(t *testing.T) *testServer {
 	t.Helper()
+	return startServerWithCaps(t, imap.CapSet{
+		imap.CapIMAP4rev1: {},
+		imap.CapIdle:      {},
+		imap.CapUIDPlus:   {},
+	})
+}
+
+func startServerWithCaps(t *testing.T, caps imap.CapSet) *testServer {
+	t.Helper()
 	mem := imapmemserver.New()
 	user := imapmemserver.NewUser(testUser, testPass)
 	if err := user.Create("INBOX", nil); err != nil {
@@ -70,11 +80,7 @@ func startServer(t *testing.T) *testServer {
 		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
 			return mem.NewSession(), nil, nil
 		},
-		Caps: imap.CapSet{
-			imap.CapIMAP4rev1: {},
-			imap.CapIdle:      {},
-			imap.CapUIDPlus:   {},
-		},
+		Caps:         caps,
 		InsecureAuth: true,
 		Logger:       nopLogger{},
 	})
@@ -184,6 +190,12 @@ type idleHarness struct {
 
 func startIDLE(t *testing.T, s *testServer) *idleHarness {
 	t.Helper()
+	return startIDLEWith(t, s, nil)
+}
+
+// startIDLEWith is startIDLE with a hook to adjust the config before start.
+func startIDLEWith(t *testing.T, s *testServer, adjust func(*IDLEConfig)) *idleHarness {
+	t.Helper()
 	database, err := db.New(":memory:", dbpkg.Migrations)
 	if err != nil {
 		t.Fatal(err)
@@ -205,6 +217,9 @@ func startIDLE(t *testing.T, s *testServer) *idleHarness {
 		Password: testPass,
 		Broker:   broker,
 		Database: database,
+	}
+	if adjust != nil {
+		adjust(&cfg)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -295,6 +310,23 @@ func TestIDLEReconnectsAndCatchesUp(t *testing.T) {
 	h.waitMailNew(t, "while down")
 }
 
+// A UIDVALIDITY different from the stored one must tell clients to refetch.
+func TestIDLEPublishesMailboxResetOnUIDValidityChange(t *testing.T) {
+	s := startServer(t)
+	var events <-chan notify.Event
+	startIDLEWith(t, s, func(cfg *IDLEConfig) {
+		cfg.Mailbox.UIDValidity = 999999 // stale value from before the change
+		ch, unsub := cfg.Broker.Subscribe(cfg.UserID)
+		t.Cleanup(unsub)
+		events = ch
+	})
+	h := &idleHarness{events: events}
+	ev := h.waitFor(t, func(ev notify.Event) bool { return ev.Type == notify.EventMailboxReset }, "mailbox.reset")
+	if d := ev.Data.(notify.MailboxResetData); d.MailboxID != "mb1" || d.UIDValidity == 0 {
+		t.Fatalf("unexpected payload %+v", d)
+	}
+}
+
 func TestSortedUIDsLocalFallbackUsesCache(t *testing.T) {
 	s := startServer(t)
 	a := s.admin(t)
@@ -326,5 +358,128 @@ func TestSortedUIDsLocalFallbackUsesCache(t *testing.T) {
 	}
 	if headers[len(headers)-1].Subject != "aardvark" || headers[0].Subject != "cherry" {
 		t.Fatalf("unexpected desc order: first %q last %q", headers[0].Subject, headers[len(headers)-1].Subject)
+	}
+}
+
+// flagDeleted marks the message with the given sequence number \Deleted from
+// the admin connection, as another mail client would.
+func flagDeleted(t *testing.T, a *imapclient.Client, seq uint32) {
+	t.Helper()
+	if _, err := a.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	var set imap.SeqSet
+	set.AddNum(seq)
+	if err := a.Store(set, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func inboxCount(t *testing.T, a *imapclient.Client) uint32 {
+	t.Helper()
+	data, err := a.Status("INBOX", &imap.StatusOptions{NumMessages: true}).Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *data.NumMessages
+}
+
+// DeleteMessage must only expunge its own message, never other messages that
+// a different client flagged \Deleted.
+func TestDeleteMessageExpungesOnlyTarget(t *testing.T) {
+	s := startServer(t)
+	a := s.admin(t)
+	appendMsg(t, a, "other")  // UID 1, flagged \Deleted by "another client"
+	appendMsg(t, a, "target") // UID 2
+	flagDeleted(t, a, 1)
+	a.Unselect().Wait()
+
+	c := NewClient(s.host, s.port, "none", testUser, testPass)
+	defer c.Close()
+	if err := DeleteMessage(context.Background(), c, "INBOX", 2); err != nil {
+		t.Fatal(err)
+	}
+	if n := inboxCount(t, a); n != 1 {
+		t.Fatalf("INBOX has %d messages, want 1 (the other client's \\Deleted message kept)", n)
+	}
+}
+
+func TestDeleteMessageWithoutUIDPlusRefusesExpunge(t *testing.T) {
+	s := startServerWithCaps(t, imap.CapSet{imap.CapIMAP4rev1: {}})
+	a := s.admin(t)
+	appendMsg(t, a, "other")
+	appendMsg(t, a, "target")
+	flagDeleted(t, a, 1)
+	a.Unselect().Wait()
+
+	c := NewClient(s.host, s.port, "none", testUser, testPass)
+	defer c.Close()
+	if err := DeleteMessage(context.Background(), c, "INBOX", 2); !errors.Is(err, ErrNoSafeExpunge) {
+		t.Fatalf("err = %v, want ErrNoSafeExpunge", err)
+	}
+	if n := inboxCount(t, a); n != 2 {
+		t.Fatalf("INBOX has %d messages, want 2 (nothing expunged)", n)
+	}
+	if err := MoveMessage(context.Background(), c, "INBOX", "INBOX", 2); !errors.Is(err, ErrNoSafeExpunge) {
+		t.Fatalf("move err = %v, want ErrNoSafeExpunge", err)
+	}
+}
+
+// runAccount's initial IDLE start and AddIDLEMailbox may race for the same
+// mailbox; the second start must not spawn a duplicate loop.
+func TestStartIDLELoopIsIdempotent(t *testing.T) {
+	s := startServer(t)
+	crypto, err := auth.NewCrypto(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := crypto.Encrypt([]byte(testPass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.New(":memory:", dbpkg.Migrations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	m := NewAccountManager(database, notify.NewBroker(), crypto)
+	defer m.Shutdown(context.Background())
+
+	var port int
+	fmt.Sscanf(s.port, "%d", &port)
+	ctx, cancel := context.WithCancel(m.ctx)
+	state := &accountState{
+		account: db.AccountWithSecret{
+			Account:         db.Account{ID: "acc1", IMAPHost: s.host, IMAPPort: port, IMAPTLS: "none", Username: testUser},
+			EncryptedSecret: secret,
+		},
+		opClient:  NewClient(s.host, s.port, "none", testUser, testPass),
+		idleLoops: make(map[string]context.CancelFunc),
+		ctx:       ctx,
+		cancel:    cancel,
+	}
+
+	m.mu.Lock()
+	m.states["acc1"] = state
+	mb := db.Mailbox{ID: "mb1", AccountID: "acc1", Name: "INBOX", UIDValidity: 1}
+	for i := 0; i < 2; i++ {
+		if err := m.startIDLELoopLocked(state, mb); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := len(state.idleLoops)
+	for i := 0; len(state.idleLoops) < maxIDLEConnections; i++ {
+		if err := m.startIDLELoopLocked(state, db.Mailbox{ID: fmt.Sprintf("x%d", i), AccountID: "acc1", Name: "INBOX"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	limitErr := m.startIDLELoopLocked(state, db.Mailbox{ID: "over", AccountID: "acc1", Name: "INBOX"})
+	m.mu.Unlock()
+
+	if n != 1 {
+		t.Fatalf("idle loops = %d, want 1", n)
+	}
+	if limitErr == nil {
+		t.Fatal("expected IDLE limit error")
 	}
 }

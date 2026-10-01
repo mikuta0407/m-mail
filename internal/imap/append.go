@@ -2,6 +2,7 @@ package imap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -40,7 +41,15 @@ func AppendMessage(ctx context.Context, client *Client, mailboxName string, flag
 	return uid, err
 }
 
-// DeleteMessage marks a message as \Deleted and expunges it.
+// ErrNoSafeExpunge is returned when the server supports neither UIDPLUS nor
+// MOVE, so a single message cannot be expunged without a plain EXPUNGE that
+// would also remove every other \Deleted message in the mailbox.
+var ErrNoSafeExpunge = errors.New("imap: server lacks UIDPLUS; refusing plain EXPUNGE")
+
+// DeleteMessage marks a message as \Deleted and expunges only that message
+// with UID EXPUNGE. Without UIDPLUS the message is left flagged \Deleted and
+// ErrNoSafeExpunge is returned: a plain EXPUNGE would also expunge messages
+// other clients flagged \Deleted without meaning to remove them yet.
 func DeleteMessage(ctx context.Context, client *Client, mailboxName string, uid uint32) error {
 	return client.Do(ctx, func(c *imapclient.Client) error {
 		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
@@ -56,11 +65,11 @@ func DeleteMessage(ctx context.Context, client *Client, mailboxName string, uid 
 		}, nil).Close(); err != nil {
 			return fmt.Errorf("store deleted: %w", err)
 		}
+		if !c.Caps().Has(imap.CapUIDPlus) {
+			return ErrNoSafeExpunge
+		}
 		if err := c.UIDExpunge(uidSet).Close(); err != nil {
-			// Fall back to plain EXPUNGE if UIDPLUS not supported
-			if err2 := c.Expunge().Close(); err2 != nil {
-				return fmt.Errorf("expunge: %w", err2)
-			}
+			return fmt.Errorf("uid expunge: %w", err)
 		}
 		return nil
 	})
