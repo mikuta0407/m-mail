@@ -3,6 +3,7 @@ package smtp
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	imap "github.com/emersion/go-imap/v2"
@@ -22,14 +23,29 @@ type Worker struct {
 	database *db.DB
 	crypto   *auth.Crypto
 	manager  *imappkg.AccountManager
+	// bg tracks Sent-folder appends so shutdown can wait for them.
+	bg sync.WaitGroup
 }
 
 func NewWorker(database *db.DB, crypto *auth.Crypto, manager *imappkg.AccountManager) *Worker {
 	return &Worker{database: database, crypto: crypto, manager: manager}
 }
 
-// Start begins the polling loop. Blocks until ctx is cancelled.
+// Start begins the polling loop. Blocks until ctx is cancelled and all
+// in-flight background work (Sent appends) has finished.
 func (w *Worker) Start(ctx context.Context) {
+	defer w.bg.Wait()
+
+	// Nothing else is sending at startup, so any 'sending' item was
+	// interrupted (crash / kill) and would otherwise be stuck forever.
+	// Re-queueing may re-send a message whose delivery succeeded just
+	// before the interruption; that is preferred over silently losing it.
+	if n, err := w.database.ResetStuckOutboxItems(ctx); err != nil {
+		slog.Error("outbox: reset stuck items failed", "error", err)
+	} else if n > 0 {
+		slog.Warn("outbox: re-queued interrupted items", "count", n)
+	}
+
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
@@ -50,6 +66,9 @@ func (w *Worker) processPending(ctx context.Context) error {
 		return err
 	}
 	for _, item := range items {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err := w.processOne(ctx, item); err != nil {
 			slog.Warn("outbox: processOne failed", "id", item.ID, "error", err)
 		}
@@ -58,8 +77,12 @@ func (w *Worker) processPending(ctx context.Context) error {
 }
 
 func (w *Worker) processOne(ctx context.Context, item db.OutboxItem) error {
-	if err := w.database.MarkOutboxSending(ctx, item.ID); err != nil {
+	claimed, err := w.database.MarkOutboxSending(ctx, item.ID)
+	if err != nil {
 		return err
+	}
+	if !claimed {
+		return nil
 	}
 
 	account, err := w.database.GetAccountWithSecret(ctx, item.AccountID)
@@ -73,15 +96,23 @@ func (w *Worker) processOne(ctx context.Context, item db.OutboxItem) error {
 	}
 
 	slog.Info("outbox: sent", "id", item.ID, "recipient_count", len(item.ToAddrs))
-	if err := w.database.MarkOutboxSent(ctx, item.ID); err != nil {
+	// Use a context that survives shutdown cancellation: the message has
+	// been delivered, so it must not stay 'sending' and be re-sent on restart.
+	if err := w.database.MarkOutboxSent(context.WithoutCancel(ctx), item.ID); err != nil {
 		slog.Warn("outbox: mark sent failed", "id", item.ID, "error", err)
 	}
 
+	sentCopy := item.SentMimeRaw
+	if sentCopy == nil {
+		sentCopy = item.MimeRaw
+	}
 	// Append to Sent mailbox (best effort, async — 60s timeout to prevent goroutine leak)
+	w.bg.Add(1)
 	go func() {
+		defer w.bg.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		w.appendToSent(ctx, account, item.MimeRaw)
+		w.appendToSent(ctx, account, sentCopy)
 	}()
 
 	return nil
@@ -90,14 +121,14 @@ func (w *Worker) processOne(ctx context.Context, item db.OutboxItem) error {
 func (w *Worker) handleSendError(ctx context.Context, item db.OutboxItem, sendErr error) error {
 	if item.Retries >= maxRetries-1 {
 		slog.Warn("outbox: max retries reached, marking failed", "id", item.ID)
-		return w.database.MarkOutboxFailed(ctx, item.ID, sendErr.Error())
+		return w.database.MarkOutboxFailed(context.WithoutCancel(ctx), item.ID, sendErr.Error())
 	}
 	// Exponential backoff: 30s, 60s, 120s, 240s, ... capped at 1 hour
 	delay := time.Duration(1<<uint(item.Retries)) * 30 * time.Second
 	if delay > time.Hour {
 		delay = time.Hour
 	}
-	return w.database.ScheduleOutboxRetry(ctx, item.ID, item.Retries+1, time.Now().Add(delay))
+	return w.database.ScheduleOutboxRetry(context.WithoutCancel(ctx), item.ID, item.Retries+1, time.Now().Add(delay))
 }
 
 func (w *Worker) appendToSent(ctx context.Context, account db.AccountWithSecret, mimeRaw []byte) {

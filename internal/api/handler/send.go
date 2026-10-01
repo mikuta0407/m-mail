@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	imap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-message/mail"
+	"github.com/go-chi/chi/v5"
 
 	"github.com/mikuta0407/m-mail/internal/auth"
 	imappkg "github.com/mikuta0407/m-mail/internal/imap"
@@ -79,7 +80,7 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mimeRaw, err := composeMIME(account, req.To, req.CC, req.BCC, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
+	msg, err := composeMIME(account, req.To, req.CC, req.BCC, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to build message", "INTERNAL_ERROR")
 		return
@@ -88,7 +89,9 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	allTo := append(append([]string{}, req.To...), req.CC...)
 	allTo = append(allTo, req.BCC...)
 
-	item, err := h.db.CreateOutboxItem(r.Context(), req.AccountID, mimeRaw, allTo, req.Subject)
+	// Deliver the copy without the Bcc header (otherwise every recipient
+	// would see the Bcc list); keep the full copy for the Sent folder.
+	item, err := h.db.CreateOutboxItem(r.Context(), req.AccountID, msg.Deliver, msg.Full, allTo, req.Subject)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
@@ -142,7 +145,7 @@ func (h *SendHandler) DraftCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mimeRaw, err := composeMIME(account, req.To, req.CC, req.BCC, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
+	msg, err := composeMIME(account, req.To, req.CC, req.BCC, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "build message failed", "INTERNAL_ERROR")
 		return
@@ -150,7 +153,7 @@ func (h *SendHandler) DraftCreate(w http.ResponseWriter, r *http.Request) {
 
 	draftsName, _ := imappkg.FindSpecialMailbox(r.Context(), client, h.db, account.ID, `\Drafts`, "Drafts")
 	uid, err := imappkg.AppendMessage(r.Context(), client, draftsName,
-		[]imap.Flag{imap.FlagDraft}, time.Now(), mimeRaw)
+		[]imap.Flag{imap.FlagDraft}, time.Now(), msg.Full)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "append draft failed: "+err.Error(), "IMAP_ERROR")
 		return
@@ -188,22 +191,24 @@ func (h *SendHandler) DraftUpdate(w http.ResponseWriter, r *http.Request) {
 
 	account, _ := h.db.GetAccount(r.Context(), userID, mailbox.AccountID)
 
-	mimeRaw, err := composeMIME(account, req.To, req.CC, req.BCC, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
+	msg, err := composeMIME(account, req.To, req.CC, req.BCC, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "build message failed", "INTERNAL_ERROR")
 		return
 	}
 
-	if err := imappkg.DeleteMessage(r.Context(), client, mailbox.Name, uint32(oldUID)); err != nil {
-		writeError(w, http.StatusInternalServerError, "delete old draft: "+err.Error(), "IMAP_ERROR")
-		return
-	}
-
+	// Append the new version before deleting the old one, so a failure
+	// never leaves the user without any copy of the draft.
 	newUID, err := imappkg.AppendMessage(r.Context(), client, mailbox.Name,
-		[]imap.Flag{imap.FlagDraft}, time.Now(), mimeRaw)
+		[]imap.Flag{imap.FlagDraft}, time.Now(), msg.Full)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "append draft: "+err.Error(), "IMAP_ERROR")
 		return
+	}
+
+	if err := imappkg.DeleteMessage(r.Context(), client, mailbox.Name, uint32(oldUID)); err != nil {
+		// The new draft is saved; a leftover old copy is only cosmetic.
+		slog.Warn("draft: delete old version failed", "mailbox", mailboxID, "uid", oldUID, "error", err)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -290,8 +295,15 @@ func (h *SendHandler) deleteDraftAsync(userID, mailboxID string, uid uint32) {
 	_ = imappkg.DeleteMessage(ctx, client, mailbox.Name, uid)
 }
 
+// composedMessage holds two renderings of the same message (identical
+// Message-ID and Date).
+type composedMessage struct {
+	Deliver []byte // for SMTP delivery: Bcc header removed
+	Full    []byte // for Sent/Drafts: Bcc header kept
+}
+
 // composeMIME builds a raw RFC822 message.
-func composeMIME(account db.Account, to, cc, bcc []string, subject, bodyText, bodyHTML, inReplyTo, references string) ([]byte, error) {
+func composeMIME(account db.Account, to, cc, bcc []string, subject, bodyText, bodyHTML, inReplyTo, references string) (composedMessage, error) {
 	var h mail.Header
 	h.SetDate(time.Now())
 	h.SetSubject(subject)
@@ -301,15 +313,12 @@ func composeMIME(account db.Account, to, cc, bcc []string, subject, bodyText, bo
 	if senderName == "" {
 		senderName = account.DisplayName
 	}
-	h.SetAddressList("From", []*mail.Address{{Name: senderName, Address: account.Username}})
+	h.SetAddressList("From", []*mail.Address{{Name: senderName, Address: account.FromAddress()}})
 	if len(to) > 0 {
 		h.SetAddressList("To", stringsToMailAddresses(to))
 	}
 	if len(cc) > 0 {
 		h.SetAddressList("Cc", stringsToMailAddresses(cc))
-	}
-	if len(bcc) > 0 {
-		h.SetAddressList("Bcc", stringsToMailAddresses(bcc))
 	}
 	if inReplyTo != "" {
 		h.SetMsgIDList("In-Reply-To", []string{inReplyTo})
@@ -318,6 +327,22 @@ func composeMIME(account db.Account, to, cc, bcc []string, subject, bodyText, bo
 		h.Set("References", references)
 	}
 
+	deliver, err := renderMessage(h.Copy(), bodyText, bodyHTML)
+	if err != nil {
+		return composedMessage{}, err
+	}
+	if len(bcc) == 0 {
+		return composedMessage{Deliver: deliver, Full: deliver}, nil
+	}
+	h.SetAddressList("Bcc", stringsToMailAddresses(bcc))
+	full, err := renderMessage(h, bodyText, bodyHTML)
+	if err != nil {
+		return composedMessage{}, err
+	}
+	return composedMessage{Deliver: deliver, Full: full}, nil
+}
+
+func renderMessage(h mail.Header, bodyText, bodyHTML string) ([]byte, error) {
 	var buf bytes.Buffer
 	if bodyHTML != "" {
 		iw, err := mail.CreateInlineWriter(&buf, h)

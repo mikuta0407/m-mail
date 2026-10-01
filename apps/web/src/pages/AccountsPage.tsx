@@ -20,6 +20,7 @@ const defaultForm: FormData = {
   smtp_port: 587,
   smtp_tls: 'starttls',
   username: '',
+  email_address: '',
   password: '',
 }
 
@@ -80,8 +81,14 @@ function AccountForm({
         <TextField.Root mt="1" placeholder="John Doe" value={form.sender_name} onChange={(e) => field('sender_name', e.target.value)} />
       </Box>
       <Box>
-        <Text size="2" weight="medium">Email / Username</Text>
+        <Text size="2" weight="medium">Username</Text>
+        <Text size="1" color="gray">IMAP/SMTP login name</Text>
         <TextField.Root mt="1" placeholder="you@example.com" value={form.username} onChange={(e) => field('username', e.target.value)} />
+      </Box>
+      <Box>
+        <Text size="2" weight="medium">Email Address</Text>
+        <Text size="1" color="gray">Used as the From: address (leave blank if same as username)</Text>
+        <TextField.Root mt="1" type="email" placeholder={form.username.includes('@') ? form.username : 'you@example.com'} value={form.email_address} onChange={(e) => field('email_address', e.target.value)} />
       </Box>
       <Box>
         <Text size="2" weight="medium">Password {isEdit && <Text size="1" color="gray">(leave blank to keep current)</Text>}</Text>
@@ -225,7 +232,7 @@ export default function AccountsPage() {
               <Box>
                 <Text weight="medium">{account.display_name || account.username}</Text>
                 <Text size="2" color="gray" as="p">
-                  {account.username}
+                  {account.email_address || account.username}
                   {account.sender_name && ` · ${account.sender_name}`}
                 </Text>
                 <Text size="1" color="gray">

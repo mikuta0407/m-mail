@@ -4,10 +4,21 @@ import (
 	"bytes"
 	"crypto/tls"
 	"fmt"
+	"net"
 	netsmtp "net/smtp"
+	"time"
 
 	"github.com/mikuta0407/m-mail/internal/auth"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
+)
+
+const (
+	dialTimeout = 30 * time.Second
+	// baseSessionTimeout bounds a whole SMTP session (greeting, auth,
+	// envelope, data). Large messages get extra time on top of it.
+	baseSessionTimeout = 2 * time.Minute
+	// minUploadRate is the slowest upload speed tolerated before timing out.
+	minUploadRate = 32 * 1024 // bytes/s
 )
 
 // Send sends mimeRaw via SMTP using the account's settings.
@@ -19,123 +30,132 @@ func Send(account db.AccountWithSecret, crypto *auth.Crypto, toAddrs []string, m
 	}
 
 	host := account.SMTPHost
-	port := fmt.Sprintf("%d", account.SMTPPort)
-	addr := host + ":" + port
-	username := account.Username
-	pass := string(password)
+	addr := net.JoinHostPort(host, fmt.Sprintf("%d", account.SMTPPort))
+	timeout := baseSessionTimeout + time.Duration(len(mimeRaw)/minUploadRate)*time.Second
 
-	switch account.SMTPTLS {
-	case "tls":
-		return sendImplicitTLS(host, addr, username, pass, toAddrs, mimeRaw)
-	case "starttls":
-		return sendSTARTTLS(host, addr, username, pass, toAddrs, mimeRaw)
-	case "none":
-		return sendPlain(host, addr, username, pass, toAddrs, mimeRaw)
-	default:
-		return fmt.Errorf("unknown smtp_tls mode: %q", account.SMTPTLS)
+	s := session{
+		host:     host,
+		addr:     addr,
+		username: account.Username,
+		password: string(password),
+		from:     account.FromAddress(),
+		deadline: time.Now().Add(timeout),
 	}
+
+	implicitTLS, startTLS, err := tlsFlags(account.SMTPTLS)
+	if err != nil {
+		return err
+	}
+	return s.send(implicitTLS, startTLS, toAddrs, mimeRaw)
+}
+
+type session struct {
+	host     string
+	addr     string
+	username string
+	password string
+	from     string // envelope sender (MAIL FROM)
+	deadline time.Time
 }
 
 // TestConnection connects and authenticates without sending a message.
 func TestConnection(host string, port int, tlsMode, username, password string) error {
-	addr := host + ":" + fmt.Sprintf("%d", port)
+	s := session{
+		host:     host,
+		addr:     net.JoinHostPort(host, fmt.Sprintf("%d", port)),
+		username: username,
+		password: password,
+		deadline: time.Now().Add(baseSessionTimeout),
+	}
+	implicitTLS, startTLS, err := tlsFlags(tlsMode)
+	if err != nil {
+		return err
+	}
+	c, err := s.connect(implicitTLS, startTLS)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_ = c.Quit()
+	return nil
+}
 
-	switch tlsMode {
+// tlsFlags maps an smtp_tls mode to the connect flags.
+func tlsFlags(mode string) (implicitTLS, startTLS bool, err error) {
+	switch mode {
 	case "tls":
-		c, err := dialImplicitTLS(host, addr)
-		if err != nil {
-			return err
-		}
-		defer c.Quit()
-		return authSMTP(c, host, username, password)
+		return true, false, nil
 	case "starttls":
-		c, err := netsmtp.Dial(addr)
-		if err != nil {
-			return fmt.Errorf("dial: %w", err)
-		}
-		defer c.Quit()
-		if err := c.StartTLS(&tls.Config{ServerName: host}); err != nil {
-			return fmt.Errorf("starttls: %w", err)
-		}
-		return authSMTP(c, host, username, password)
+		return false, true, nil
 	case "none":
-		c, err := netsmtp.Dial(addr)
-		if err != nil {
-			return fmt.Errorf("dial: %w", err)
-		}
-		defer c.Quit()
-		return authSMTP(c, host, username, password)
+		return false, false, nil
 	default:
-		return fmt.Errorf("unknown smtp_tls mode: %q", tlsMode)
+		return false, false, fmt.Errorf("unknown smtp_tls mode: %q", mode)
 	}
 }
 
-// sendImplicitTLS connects with implicit TLS (port 465 / SMTPS).
-func sendImplicitTLS(host, addr, username, password string, to []string, msg []byte) error {
-	c, err := dialImplicitTLS(host, addr)
+// connect dials, negotiates TLS and authenticates. implicitTLS = SMTPS
+// (port 465); startTLS = upgrade a plain connection (port 587); neither =
+// plain (local/dev only). The caller must Close the returned client.
+func (s session) connect(implicitTLS, startTLS bool) (*netsmtp.Client, error) {
+	dialer := &net.Dialer{Timeout: dialTimeout}
+	var (
+		conn net.Conn
+		err  error
+	)
+	if implicitTLS {
+		conn, err = tls.DialWithDialer(dialer, "tcp", s.addr, &tls.Config{ServerName: s.host})
+	} else {
+		conn, err = dialer.Dial("tcp", s.addr)
+	}
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("dial: %w", err)
 	}
-	defer c.Quit()
+	// A single deadline for the whole session: net/smtp has no timeouts of
+	// its own, so an unresponsive server would otherwise block forever.
+	if err := conn.SetDeadline(s.deadline); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("set deadline: %w", err)
+	}
 
-	if err := authSMTP(c, host, username, password); err != nil {
-		return err
-	}
-	return doSend(c, username, to, msg)
-}
-
-func dialImplicitTLS(host, addr string) (*netsmtp.Client, error) {
-	conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: host})
-	if err != nil {
-		return nil, fmt.Errorf("tls dial: %w", err)
-	}
-	c, err := netsmtp.NewClient(conn, host)
+	c, err := netsmtp.NewClient(conn, s.host)
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("new smtp client: %w", err)
 	}
+
+	if startTLS {
+		if err := c.StartTLS(&tls.Config{ServerName: s.host}); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("starttls: %w", err)
+		}
+	}
+	// net/smtp's PlainAuth refuses to send credentials over an unencrypted
+	// connection unless the server is localhost.
+	if s.username != "" {
+		if err := c.Auth(netsmtp.PlainAuth("", s.username, s.password, s.host)); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("auth: %w", err)
+		}
+	}
 	return c, nil
 }
 
-func authSMTP(c *netsmtp.Client, host, username, password string) error {
-	if username == "" {
-		return nil
+// send runs one SMTP session that delivers msg to the given recipients.
+func (s session) send(implicitTLS, startTLS bool, to []string, msg []byte) error {
+	c, err := s.connect(implicitTLS, startTLS)
+	if err != nil {
+		return err
 	}
-	if err := c.Auth(netsmtp.PlainAuth("", username, password, host)); err != nil {
-		return fmt.Errorf("auth: %w", err)
+	defer c.Close()
+
+	if err := doSend(c, s.from, to, msg); err != nil {
+		return err
 	}
+	// The message was accepted at the end of DATA; a failed QUIT must not
+	// be reported as a send failure (that would trigger a duplicate retry).
+	_ = c.Quit()
 	return nil
-}
-
-// sendSTARTTLS connects in plain, upgrades to TLS via STARTTLS (port 587).
-func sendSTARTTLS(host, addr, username, password string, to []string, msg []byte) error {
-	c, err := netsmtp.Dial(addr)
-	if err != nil {
-		return fmt.Errorf("dial: %w", err)
-	}
-	defer c.Quit()
-
-	if err := c.StartTLS(&tls.Config{ServerName: host}); err != nil {
-		return fmt.Errorf("starttls: %w", err)
-	}
-	if err := authSMTP(c, host, username, password); err != nil {
-		return err
-	}
-	return doSend(c, username, to, msg)
-}
-
-// sendPlain connects without encryption (port 25, for local/dev SMTP servers).
-func sendPlain(host, addr, username, password string, to []string, msg []byte) error {
-	c, err := netsmtp.Dial(addr)
-	if err != nil {
-		return fmt.Errorf("dial: %w", err)
-	}
-	defer c.Quit()
-
-	if err := authSMTP(c, host, username, password); err != nil {
-		return err
-	}
-	return doSend(c, username, to, msg)
 }
 
 func doSend(c *netsmtp.Client, from string, to []string, msg []byte) error {

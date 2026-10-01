@@ -146,7 +146,7 @@ func TestCreateOutboxItem(t *testing.T) {
 		Username: "dave", EncryptedSecret: []byte("enc"),
 	})
 
-	item, err := db.CreateOutboxItem(ctx, acc.ID, []byte("raw mime"), []string{"to@example.com"}, "Hello")
+	item, err := db.CreateOutboxItem(ctx, acc.ID, []byte("raw mime"), nil, []string{"to@example.com"}, "Hello")
 	if err != nil {
 		t.Fatalf("CreateOutboxItem: %v", err)
 	}
@@ -169,9 +169,9 @@ func TestMarkOutboxSentAndFailed(t *testing.T) {
 		Username: "eve", EncryptedSecret: []byte("enc"),
 	})
 
-	item, _ := db.CreateOutboxItem(ctx, acc.ID, []byte("mime"), []string{"to@example.com"}, "Subj")
+	item, _ := db.CreateOutboxItem(ctx, acc.ID, []byte("mime"), nil, []string{"to@example.com"}, "Subj")
 
-	if err := db.MarkOutboxSending(ctx, item.ID); err != nil {
+	if _, err := db.MarkOutboxSending(ctx, item.ID); err != nil {
 		t.Fatalf("MarkOutboxSending: %v", err)
 	}
 	if err := db.MarkOutboxSent(ctx, item.ID); err != nil {

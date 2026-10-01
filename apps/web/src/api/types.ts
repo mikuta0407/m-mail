@@ -14,6 +14,7 @@ export interface Account {
   smtp_port: number
   smtp_tls: 'tls' | 'starttls' | 'none'
   username: string
+  email_address: string
   created_at: string
 }
 
