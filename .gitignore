@@ -5,5 +5,9 @@
 data/
 apps/web/node_modules/
 apps/web/dist/
-static/dist/
-!static/dist/index.html
+# Built frontend; .gitkeep keeps `go:embed all:dist` compiling on a fresh clone
+static/dist/*
+!static/dist/.gitkeep
+
+# make build output
+bin/

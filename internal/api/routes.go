@@ -191,6 +191,16 @@ func healthz(database *db.DB) http.HandlerFunc {
 func spaHandler(fsys http.FileSystem) http.Handler {
 	fileServer := http.FileServer(fsys)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Binary built without the frontend (only the .gitkeep placeholder
+		// is embedded): say so instead of serving a directory listing.
+		index, err := fsys.Open("/index.html")
+		if err != nil {
+			http.Error(w, "frontend not built: run `make build` (or use `make dev-web` for development)",
+				http.StatusServiceUnavailable)
+			return
+		}
+		index.Close()
+
 		f, err := fsys.Open(r.URL.Path)
 		if err != nil {
 			r.URL.Path = "/"
