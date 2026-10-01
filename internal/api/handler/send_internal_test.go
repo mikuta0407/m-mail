@@ -2,18 +2,20 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/emersion/go-message/mail"
 
+	dbpkg "github.com/mikuta0407/m-mail/db"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
 func TestComposeMIME_BccOnlyInFullCopy(t *testing.T) {
 	account := db.Account{SenderName: "Alice", Username: "alice-login", EmailAddress: "alice@example.com"}
 	msg, err := composeMIME(account,
-		[]string{"to@example.com"}, nil, []string{"secret@example.com"},
+		mustRecipients(t, []string{"to@example.com"}, nil, []string{"secret@example.com"}),
 		"Hi", "body", "", "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +41,7 @@ func TestComposeMIME_BccOnlyInFullCopy(t *testing.T) {
 
 func TestComposeMIME_NoBcc(t *testing.T) {
 	msg, err := composeMIME(db.Account{Username: "a@example.com"},
-		[]string{"to@example.com"}, nil, nil, "Hi", "body", "<p>body</p>", "", "")
+		mustRecipients(t, []string{"to@example.com"}, nil, nil), "Hi", "body", "<p>body</p>", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,4 +57,128 @@ func readHeader(t *testing.T, raw []byte) mail.Header {
 		t.Fatal(err)
 	}
 	return r.Header
+}
+
+func mustRecipients(t *testing.T, to, cc, bcc []string) recipients {
+	t.Helper()
+	r, err := parseRecipients(to, cc, bcc, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// Only the account's own Drafts mailbox may be recorded for deletion after
+// sending.
+func TestIsDraftsMailbox(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.New(":memory:", dbpkg.Migrations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	h := &SendHandler{db: database}
+
+	newAccount := func(email string) db.Account {
+		user, err := database.CreateUser(ctx, email, "pw")
+		if err != nil {
+			t.Fatal(err)
+		}
+		acc, err := database.CreateAccount(ctx, user.ID, db.CreateAccountParams{
+			IMAPHost: "imap.example.com", IMAPPort: 993, IMAPTLS: "tls",
+			SMTPHost: "smtp.example.com", SMTPPort: 587, SMTPTLS: "starttls",
+			Username: email, EncryptedSecret: []byte("enc"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return acc
+	}
+	mine, other := newAccount("me@example.com"), newAccount("other@example.com")
+	upsert := func(acc db.Account, name string, attrs ...string) db.Mailbox {
+		mb, err := database.UpsertMailbox(ctx, acc.ID, db.MailboxUpsertParams{Name: name, Attributes: attrs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mb
+	}
+	myDrafts := upsert(mine, "Entw&APw-rfe", `\Drafts`)
+	myInbox := upsert(mine, "INBOX")
+	otherDrafts := upsert(other, "Drafts", `\Drafts`)
+
+	if !h.isDraftsMailbox(ctx, mine.ID, myDrafts.ID) {
+		t.Error("own Drafts mailbox rejected")
+	}
+	if h.isDraftsMailbox(ctx, mine.ID, myInbox.ID) {
+		t.Error("INBOX accepted as Drafts")
+	}
+	if h.isDraftsMailbox(ctx, mine.ID, otherDrafts.ID) {
+		t.Error("another user's Drafts accepted")
+	}
+	if h.isDraftsMailbox(ctx, mine.ID, "no-such-id") {
+		t.Error("unknown mailbox accepted")
+	}
+}
+
+func TestParseRecipients(t *testing.T) {
+	r, err := parseRecipients(
+		[]string{`"Bob Smith" <bob@example.com>`, "carol@example.com, Dave <dave@example.com>"},
+		[]string{" ", "BOB@example.com"},
+		[]string{"=?UTF-8?B?5aSq6YOO?= <taro@example.jp>"},
+		true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(r.envelope(), ",")
+	if want := "bob@example.com,carol@example.com,dave@example.com,taro@example.jp"; got != want {
+		t.Errorf("envelope = %q, want %q (bare addr-specs, deduplicated)", got, want)
+	}
+	if r.To[0].Name != "Bob Smith" || r.BCC[0].Name != "太郎" {
+		t.Errorf("display names lost: %+v %+v", r.To[0], r.BCC[0])
+	}
+
+	for _, bad := range []string{"not an address", "a@b.com>", "x@y\r\nBcc: evil@example.com"} {
+		if _, err := parseRecipients([]string{bad}, nil, nil, true); err == nil {
+			t.Errorf("parseRecipients(%q) succeeded, want error", bad)
+		}
+	}
+	// Drafts keep whatever was typed.
+	r, err = parseRecipients([]string{"half typed"}, nil, nil, false)
+	if err != nil || len(r.To) != 1 || r.To[0].Address != "half typed" {
+		t.Errorf("lenient parse = %+v, %v", r.To, err)
+	}
+}
+
+func TestComposeMIME_DisplayNameInHeader(t *testing.T) {
+	msg, err := composeMIME(db.Account{EmailAddress: "a@example.com"},
+		mustRecipients(t, []string{`"Bob Smith" <bob@example.com>`}, nil, nil), "Hi", "body", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := readHeader(t, msg.Deliver)
+	to, err := h.AddressList("To")
+	if err != nil || len(to) != 1 || to[0].Name != "Bob Smith" || to[0].Address != "bob@example.com" {
+		t.Errorf("To = %v (%v), raw %q", to, err, h.Get("To"))
+	}
+}
+
+func TestComposeMIME_ThreadingHeaders(t *testing.T) {
+	for _, tc := range []struct{ inReplyTo, refs string }{
+		{"<p@example.com>", "<r1@example.com> <p@example.com>"},
+		{"p@example.com", "r1@example.com"},
+		{"<p@example.com>", "<r1@example.com><p@example.com>"},
+	} {
+		msg, err := composeMIME(db.Account{EmailAddress: "a@example.com"},
+			mustRecipients(t, []string{"b@example.com"}, nil, nil), "Re: x", "body", "", tc.inReplyTo, tc.refs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := readHeader(t, msg.Deliver)
+		if got := h.Get("In-Reply-To"); got != "<p@example.com>" {
+			t.Errorf("%+v: In-Reply-To = %q", tc, got)
+		}
+		if got := h.Get("References"); got != "<r1@example.com> <p@example.com>" {
+			t.Errorf("%+v: References = %q", tc, got)
+		}
+	}
 }

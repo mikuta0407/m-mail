@@ -5,11 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	imap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-message/mail"
@@ -70,6 +74,16 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rcpt, err := parseRecipients(req.To, req.CC, req.BCC, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "BAD_REQUEST")
+		return
+	}
+	if len(rcpt.To) == 0 {
+		writeError(w, http.StatusBadRequest, "to and subject are required", "BAD_REQUEST")
+		return
+	}
+
 	account, err := h.db.GetAccount(r.Context(), userID, req.AccountID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -80,32 +94,49 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg, err := composeMIME(account, req.To, req.CC, req.BCC, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
+	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to build message", "INTERNAL_ERROR")
 		return
 	}
 
-	allTo := append(append([]string{}, req.To...), req.CC...)
-	allTo = append(allTo, req.BCC...)
+	// The draft is deleted by the outbox worker only after the message has
+	// actually been delivered, so a failed send never loses it.
+	var draftMailboxID string
+	if req.DraftMailboxID != "" && req.DraftUID > 0 && h.isDraftsMailbox(r.Context(), account.ID, req.DraftMailboxID) {
+		draftMailboxID = req.DraftMailboxID
+	}
 
 	// Deliver the copy without the Bcc header (otherwise every recipient
 	// would see the Bcc list); keep the full copy for the Sent folder.
-	item, err := h.db.CreateOutboxItem(r.Context(), req.AccountID, msg.Deliver, msg.Full, allTo, req.Subject)
+	item, err := h.db.CreateOutboxItemWithDraft(r.Context(), req.AccountID, msg.Deliver, msg.Full,
+		rcpt.envelope(), req.Subject, draftMailboxID, req.DraftUID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
-	}
-
-	// Delete draft asynchronously if specified
-	if req.DraftMailboxID != "" && req.DraftUID > 0 {
-		go h.deleteDraftAsync(userID, req.DraftMailboxID, req.DraftUID)
 	}
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"outbox_id": item.ID,
 		"status":    item.Status,
 	})
+}
+
+// isDraftsMailbox reports whether mailboxID is the Drafts mailbox of the
+// account (which the caller has already verified belongs to the user).
+// Anything else is ignored rather than deleted after sending.
+func (h *SendHandler) isDraftsMailbox(ctx context.Context, accountID, mailboxID string) bool {
+	mailbox, err := h.db.GetMailboxByID(ctx, mailboxID)
+	if err != nil || mailbox.AccountID != accountID {
+		slog.Warn("send: ignoring draft from a mailbox not owned by the account", "account", accountID, "mailbox", mailboxID)
+		return false
+	}
+	draftsName, _ := imappkg.FindSpecialMailbox(ctx, nil, h.db, accountID, `\Drafts`, "Drafts")
+	if mailbox.Name != draftsName {
+		slog.Warn("send: ignoring draft outside the Drafts mailbox", "account", accountID, "mailbox", mailbox.Name)
+		return false
+	}
+	return true
 }
 
 // GET /api/outbox/:id
@@ -145,7 +176,9 @@ func (h *SendHandler) DraftCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg, err := composeMIME(account, req.To, req.CC, req.BCC, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
+	// Drafts may be incomplete: unparsable addresses are kept as typed.
+	rcpt, _ := parseRecipients(req.To, req.CC, req.BCC, false)
+	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "build message failed", "INTERNAL_ERROR")
 		return
@@ -191,7 +224,9 @@ func (h *SendHandler) DraftUpdate(w http.ResponseWriter, r *http.Request) {
 
 	account, _ := h.db.GetAccount(r.Context(), userID, mailbox.AccountID)
 
-	msg, err := composeMIME(account, req.To, req.CC, req.BCC, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
+	// Drafts may be incomplete: unparsable addresses are kept as typed.
+	rcpt, _ := parseRecipients(req.To, req.CC, req.BCC, false)
+	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "build message failed", "INTERNAL_ERROR")
 		return
@@ -277,24 +312,6 @@ func (h *SendHandler) resolveMailboxForDraft(w http.ResponseWriter, r *http.Requ
 	return mailbox, client, true
 }
 
-func (h *SendHandler) deleteDraftAsync(userID, mailboxID string, uid uint32) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	mailbox, err := h.db.GetMailboxByID(ctx, mailboxID)
-	if err != nil {
-		return
-	}
-	// Verify the requesting user owns the account that owns this mailbox.
-	if _, err := h.db.GetAccount(ctx, userID, mailbox.AccountID); err != nil {
-		return
-	}
-	client := h.manager.GetOpClient(mailbox.AccountID)
-	if client == nil {
-		return
-	}
-	_ = imappkg.DeleteMessage(ctx, client, mailbox.Name, uid)
-}
-
 // composedMessage holds two renderings of the same message (identical
 // Message-ID and Date).
 type composedMessage struct {
@@ -303,7 +320,7 @@ type composedMessage struct {
 }
 
 // composeMIME builds a raw RFC822 message.
-func composeMIME(account db.Account, to, cc, bcc []string, subject, bodyText, bodyHTML, inReplyTo, references string) (composedMessage, error) {
+func composeMIME(account db.Account, rcpt recipients, subject, bodyText, bodyHTML, inReplyTo, references string) (composedMessage, error) {
 	var h mail.Header
 	h.SetDate(time.Now())
 	h.SetSubject(subject)
@@ -314,32 +331,49 @@ func composeMIME(account db.Account, to, cc, bcc []string, subject, bodyText, bo
 		senderName = account.DisplayName
 	}
 	h.SetAddressList("From", []*mail.Address{{Name: senderName, Address: account.FromAddress()}})
-	if len(to) > 0 {
-		h.SetAddressList("To", stringsToMailAddresses(to))
+	if len(rcpt.To) > 0 {
+		h.SetAddressList("To", rcpt.To)
 	}
-	if len(cc) > 0 {
-		h.SetAddressList("Cc", stringsToMailAddresses(cc))
+	if len(rcpt.CC) > 0 {
+		h.SetAddressList("Cc", rcpt.CC)
 	}
-	if inReplyTo != "" {
-		h.SetMsgIDList("In-Reply-To", []string{inReplyTo})
+	// Accept ids with or without angle brackets; SetMsgIDList adds them.
+	parents := parseMsgIDs(inReplyTo)
+	refs := parseMsgIDs(references)
+	if len(parents) > 0 {
+		h.SetMsgIDList("In-Reply-To", parents)
+		// RFC 5322 3.6.4: References = parent's References + parent's Message-ID.
+		for _, p := range parents {
+			if !slices.Contains(refs, p) {
+				refs = append(refs, p)
+			}
+		}
 	}
-	if references != "" {
-		h.Set("References", references)
+	if len(refs) > 0 {
+		h.SetMsgIDList("References", refs)
 	}
 
 	deliver, err := renderMessage(h.Copy(), bodyText, bodyHTML)
 	if err != nil {
 		return composedMessage{}, err
 	}
-	if len(bcc) == 0 {
+	if len(rcpt.BCC) == 0 {
 		return composedMessage{Deliver: deliver, Full: deliver}, nil
 	}
-	h.SetAddressList("Bcc", stringsToMailAddresses(bcc))
+	h.SetAddressList("Bcc", rcpt.BCC)
 	full, err := renderMessage(h, bodyText, bodyHTML)
 	if err != nil {
 		return composedMessage{}, err
 	}
 	return composedMessage{Deliver: deliver, Full: full}, nil
+}
+
+// parseMsgIDs splits a Message-ID list ("<a@x> <b@y>", "a@x b@y", "<a@x><b@y>",
+// comma-separated, ...) into bare ids without angle brackets.
+func parseMsgIDs(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == '<' || r == '>' || r == ',' || unicode.IsSpace(r)
+	})
 }
 
 func renderMessage(h mail.Header, bodyText, bodyHTML string) ([]byte, error) {
@@ -389,10 +423,61 @@ func writeMailPart(iw *mail.InlineWriter, contentType, body string) error {
 	return wc.Close()
 }
 
-func stringsToMailAddresses(ss []string) []*mail.Address {
-	addrs := make([]*mail.Address, len(ss))
-	for i, s := range ss {
-		addrs[i] = &mail.Address{Address: s}
+// recipients holds parsed To/Cc/Bcc addresses.
+type recipients struct {
+	To, CC, BCC []*mail.Address
+}
+
+// envelope returns the bare addr-specs for SMTP RCPT TO, without duplicates.
+func (r recipients) envelope() []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, list := range [][]*mail.Address{r.To, r.CC, r.BCC} {
+		for _, a := range list {
+			key := strings.ToLower(a.Address)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, a.Address)
+			}
+		}
 	}
-	return addrs
+	return out
+}
+
+// parseRecipients parses each entry ("a@x", "Name <a@x>", or several
+// comma-separated) with RFC 5322 rules. In strict mode an invalid entry is
+// an error; otherwise it is kept verbatim as a bare address (drafts).
+func parseRecipients(to, cc, bcc []string, strict bool) (recipients, error) {
+	var r recipients
+	var err error
+	if r.To, err = parseAddressField("to", to, strict); err != nil {
+		return recipients{}, err
+	}
+	if r.CC, err = parseAddressField("cc", cc, strict); err != nil {
+		return recipients{}, err
+	}
+	if r.BCC, err = parseAddressField("bcc", bcc, strict); err != nil {
+		return recipients{}, err
+	}
+	return r, nil
+}
+
+func parseAddressField(field string, entries []string, strict bool) ([]*mail.Address, error) {
+	var out []*mail.Address
+	for _, e := range entries {
+		e = strings.TrimSpace(e)
+		if e == "" {
+			continue
+		}
+		list, err := mail.ParseAddressList(e)
+		if err != nil {
+			if strict {
+				return nil, fmt.Errorf("invalid %s address: %q", field, e)
+			}
+			out = append(out, &mail.Address{Address: e})
+			continue
+		}
+		out = append(out, list...)
+	}
+	return out, nil
 }
