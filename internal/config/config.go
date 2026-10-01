@@ -3,7 +3,9 @@ package config
 import (
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"os"
+	"strings"
 )
 
 type Config struct {
@@ -16,6 +18,11 @@ type Config struct {
 	Secure         bool   // true in production (HTTPS); sets Secure flag on cookies
 	AppName        string // display name shown in the UI (default: m-mail)
 	AccentColor    string // Radix UI accent color token (default: blue)
+
+	// TrustedProxies lists reverse proxies whose X-Forwarded-For / X-Real-IP
+	// headers are trusted for the client IP (TRUSTED_PROXIES, comma-separated
+	// IPs or CIDRs). Empty = never trust these headers.
+	TrustedProxies []netip.Prefix
 }
 
 func Load() (*Config, error) {
@@ -27,6 +34,12 @@ func Load() (*Config, error) {
 		AppName:     getEnv("APP_NAME", "m-mail"),
 		AccentColor: getEnv("ACCENT_COLOR", "blue"),
 	}
+
+	proxies, err := parsePrefixes(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		return nil, fmt.Errorf("TRUSTED_PROXIES: %w", err)
+	}
+	cfg.TrustedProxies = proxies
 
 	secretHex := mustEnv("APP_SECRET_KEY")
 	key, err := decodeHexKey(secretHex, 32)
@@ -78,4 +91,31 @@ func decodeHexKey(s string, expectedLen int) ([]byte, error) {
 		return nil, fmt.Errorf("expected %d bytes, got %d", expectedLen, len(b))
 	}
 	return b, nil
+}
+
+// parsePrefixes parses a comma-separated list of IPs and CIDRs.
+// A bare IP is treated as a single-address prefix.
+func parsePrefixes(s string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, item := range strings.Split(s, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if strings.Contains(item, "/") {
+			p, err := netip.ParsePrefix(item)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, p.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(item)
+		if err != nil {
+			return nil, err
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
 }

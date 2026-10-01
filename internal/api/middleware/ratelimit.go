@@ -77,7 +77,7 @@ func (rl *RateLimiter) Allow(ip string) bool {
 // Limit returns a middleware that applies this rate limiter.
 func (rl *RateLimiter) Limit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// r.RemoteAddr is already set to the real client IP by chi's RealIP middleware.
+		// r.RemoteAddr is the real client IP (rewritten by RealIP only for trusted proxies).
 		// Strip the port so that connections from the same IP share one bucket.
 		ip, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil {

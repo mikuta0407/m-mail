@@ -76,16 +76,17 @@ func main() {
 	}
 
 	router, routerCleanup := api.NewRouter(api.RouterDeps{
-		DB:          database,
-		Sessions:    sessions,
-		Crypto:      crypto,
-		Broker:      broker,
-		Manager:     manager,
-		CSRFKey:     cfg.SessionAuthKey[:32],
-		Secure:      cfg.Secure,
-		FrontendFS:  distFS,
-		AppName:     cfg.AppName,
-		AccentColor: cfg.AccentColor,
+		DB:             database,
+		Sessions:       sessions,
+		Crypto:         crypto,
+		Broker:         broker,
+		Manager:        manager,
+		CSRFKey:        cfg.SessionAuthKey[:32],
+		Secure:         cfg.Secure,
+		FrontendFS:     distFS,
+		AppName:        cfg.AppName,
+		AccentColor:    cfg.AccentColor,
+		TrustedProxies: cfg.TrustedProxies,
 	})
 
 	server := &http.Server{

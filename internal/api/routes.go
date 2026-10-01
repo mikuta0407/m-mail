@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -30,6 +31,8 @@ type RouterDeps struct {
 	FrontendFS  fs.FS
 	AppName     string
 	AccentColor string
+	// TrustedProxies whose forwarding headers are trusted for the client IP.
+	TrustedProxies []netip.Prefix
 }
 
 // NewRouter builds the HTTP router and returns the handler plus a cleanup
@@ -37,7 +40,7 @@ type RouterDeps struct {
 func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
-	r.Use(chimiddleware.RealIP)
+	r.Use(apimiddleware.RealIP(deps.TrustedProxies))
 	r.Use(chimiddleware.Logger)
 	r.Use(chimiddleware.Recoverer)
 	r.Use(apimiddleware.SecurityHeaders)
