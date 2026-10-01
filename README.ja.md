@@ -76,7 +76,9 @@ curl -s -X POST http://localhost:8080/api/register \
   -d '{"email":"you@example.com","password":"yourpassword"}'
 ```
 
-インターネット公開時は、セルフサービス登録ではなく管理者/招待フローへの置き換えを検討してください。
+最初のユーザーは常に登録でき、**管理者**になります。それ以降のセルフ登録はデフォルトで許可されており、管理者が **Settings → Administration** で停止/再開できます。`ALLOW_REGISTRATION` 環境変数で固定することもできます。
+
+> **注意:** 新しいインスタンスをインターネットに公開する前に、最初の(管理者)ユーザーを登録してください。それまでは到達できる誰でも管理者になれます。
 
 ## 開発
 
@@ -139,6 +141,8 @@ cd apps/web && npm run build
 | `SECURE` | no | HTTPS配下で `true` にするとSecure Cookieを有効化 |
 | `APP_NAME` | no | UI表示用アプリ名 (デフォルト `m-mail`) |
 | `ACCENT_COLOR` | no | Radix UIアクセント色トークン (デフォルト `blue`) |
+| `ALLOW_REGISTRATION` | no | `true`/`false` で2人目以降のセルフ登録を強制的に許可/禁止。設定時はUIの管理者トグルがロックされる。未設定(デフォルト)なら管理者がUIで決定(初期状態は許可) |
+| `TRUSTED_PROXIES` | no | `X-Forwarded-For` / `X-Real-IP` を信頼するリバースプロキシのIP/CIDR(カンマ区切り、例 `127.0.0.1,10.0.0.0/8`)。未設定ならこれらのヘッダは無視。プロキシ配下では設定しないと全クライアントがログインレート制限を共有する |
 
 ## アーキテクチャ
 
@@ -288,7 +292,9 @@ curl -s -X POST http://localhost:8080/api/register \
   -d '{"email":"you@example.com","password":"yourpassword"}'
 ```
 
-インターネット公開時は、セルフサービス登録ではなく管理者/招待フローへの置き換えを検討してください。
+最初のユーザーは常に登録でき、**管理者**になります。それ以降のセルフ登録はデフォルトで許可されており、管理者が **Settings → Administration** で停止/再開できます。`ALLOW_REGISTRATION` 環境変数で固定することもできます。
+
+> **注意:** 新しいインスタンスをインターネットに公開する前に、最初の(管理者)ユーザーを登録してください。それまでは到達できる誰でも管理者になれます。
 
 ## 開発
 
@@ -351,6 +357,8 @@ cd apps/web && npm run build
 | `SECURE` | no | HTTPS配下では `true` に設定し、Secure Cookieを有効化します |
 | `APP_NAME` | no | UIのアプリ名。デフォルトは `m-mail` |
 | `ACCENT_COLOR` | no | Radix UIのアクセントカラートークン。デフォルトは `blue` |
+| `ALLOW_REGISTRATION` | no | `true`/`false` で2人目以降のセルフ登録を強制的に許可/禁止。設定時はUIの管理者トグルがロックされる。未設定(デフォルト)なら管理者がUIで決定(初期状態は許可) |
+| `TRUSTED_PROXIES` | no | `X-Forwarded-For` / `X-Real-IP` を信頼するリバースプロキシのIP/CIDR(カンマ区切り、例 `127.0.0.1,10.0.0.0/8`)。未設定ならこれらのヘッダは無視。プロキシ配下では設定しないと全クライアントがログインレート制限を共有する |
 
 ## アーキテクチャ
 

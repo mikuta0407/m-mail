@@ -18,7 +18,7 @@ As of 2026-06-18:
 ## Implemented Features
 
 - Cookie session auth with CSRF protection and login rate limiting
-- User registration endpoint for creating login users
+- User registration endpoint for creating login users; the first user becomes admin and can open/close self-registration
 - Multi-account IMAP/SMTP CRUD with IMAP and SMTP connection testing
 - SQLite database with embedded goose migrations
 - Encrypted IMAP/SMTP secrets using AES-256-GCM
@@ -40,7 +40,7 @@ As of 2026-06-18:
 
 ## Known Not-Ready Areas
 
-- `/api/register` allows self-service user creation. For internet-facing deployments, consider replacing it with a stricter admin/invite flow.
+- `/api/register` allows self-service user creation by default. For internet-facing deployments, close it in Settings → Administration (or set `ALLOW_REGISTRATION=false`), or replace it with a stricter invite flow.
 - External IMAP/SMTP compatibility has not been fully smoke-tested across providers.
 - Security and operational hardening are incomplete.
 
@@ -72,13 +72,23 @@ Open `http://localhost:8080`.
 
 The registration endpoint creates login users. Duplicate emails are rejected with `409 EMAIL_TAKEN`.
 
+Open the app and choose **Create account**. The first user of an instance
+can always register and becomes the **administrator**.
+
+After that, self-registration stays **open by default**. The admin can close
+or reopen it under **Settings → Administration**, or it can be pinned with the
+`ALLOW_REGISTRATION` environment variable (see [Configuration](#configuration)).
+
+You can also register from the command line:
+
 ```sh
 curl -s -X POST http://localhost:8080/api/register \
   -H 'Content-Type: application/json' \
   -d '{"email":"you@example.com","password":"yourpassword"}'
 ```
 
-For public deployments, consider replacing self-service registration with an admin/invite flow.
+> **Note:** Register the first (admin) user before exposing a fresh instance
+> to the internet, since until then anyone who can reach it can claim it.
 
 ## Development
 
@@ -141,6 +151,8 @@ All runtime configuration comes from environment variables or `.env`.
 | `SECURE` | no | Set to `true` behind HTTPS to enable Secure cookies |
 | `APP_NAME` | no | UI app name, default `m-mail` |
 | `ACCENT_COLOR` | no | Radix UI accent color token, default `blue` |
+| `ALLOW_REGISTRATION` | no | `true`/`false`: force self-registration on/off for users after the first. When set, the admin toggle in the UI is locked. Unset (default): the admin decides (initially open) |
+| `TRUSTED_PROXIES` | no | Comma-separated IPs/CIDRs of reverse proxies (e.g. `127.0.0.1,10.0.0.0/8`) whose `X-Forwarded-For` / `X-Real-IP` are trusted for the client IP. Unset: these headers are ignored. Set this when running behind a proxy, otherwise all clients share the proxy's login rate-limit bucket |
 
 ## Architecture
 
@@ -151,7 +163,8 @@ Browser / React SPA
 Go API server (chi)
         |-- gorilla/sessions + gorilla/csrf
         |-- SQLite via modernc.org/sqlite + embedded goose migrations
-        |-- IMAP operation connections, notification IDLE loops, and filter polling
+        |-- IMAP operation connections (serialised, auto-reconnect, command timeouts),
+        |   notification IDLE loops (reconnect + catch up), and filter polling
         |-- SMTP outbox worker
         |-- SSE broker
         `-- embedded frontend from static/dist
@@ -164,9 +177,16 @@ The MVP intentionally does not cache message bodies or attachments in the databa
 - Put the app behind HTTPS and set `SECURE=true` so session cookies use the Secure flag.
 - Persist `DB_PATH`; the Docker setup stores SQLite data in the `m-mail-data` volume at `/data/m-mail.db`.
 - Back up the SQLite database and its WAL files together while the app is stopped, or use SQLite's online backup tooling.
-- Run bootstrap registration before exposing the instance to the internet.
+- Register the first (admin) user before exposing the instance to the internet, and decide whether self-registration should stay open.
+- Behind a reverse proxy, set `TRUSTED_PROXIES` so login rate limiting sees real client IPs.
 - Treat `APP_SECRET_KEY`, `SESSION_AUTH_KEY`, and `SESSION_ENC_KEY` as long-lived secrets. Changing `APP_SECRET_KEY` makes stored account passwords undecryptable.
 - `/healthz` checks database availability and returns 503 when the DB is unavailable.
+
+## Security Notes
+
+- HTML bodies render in a sandboxed iframe with a Content-Security-Policy; with "Block remote images" on, no remote resource (including CSS `url()`) is loaded.
+- Bcc recipients are removed from the delivered message (kept only in the Sent copy).
+- Rate limiting on login and registration (10 req/min per IP; forwarding headers only honoured from `TRUSTED_PROXIES`).
 
 ## Logging Notes
 
