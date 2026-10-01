@@ -16,6 +16,7 @@ import (
 	apimw "github.com/mikuta0407/m-mail/internal/api/middleware"
 	"github.com/mikuta0407/m-mail/internal/auth"
 	imappkg "github.com/mikuta0407/m-mail/internal/imap"
+	"github.com/mikuta0407/m-mail/internal/netguard"
 	storagedb "github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
@@ -268,5 +269,25 @@ func TestTestConnection_GenericError(t *testing.T) {
 	}
 	if body := rec.Body.String(); strings.Contains(body, "127.0.0.1") || strings.Contains(body, "refused") {
 		t.Errorf("raw dial error leaked to client: %s", body)
+	}
+}
+
+func TestTestConnection_PrivateHostForbidden(t *testing.T) {
+	netguard.Configure(false)
+	t.Cleanup(func() { netguard.Configure(true) })
+
+	db := openTestDB(t)
+	manager, crypto := newTestManager(t, db)
+	h := handler.NewAccountHandler(db, newTestSessions(), crypto, manager)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/accounts/test-connection",
+		strings.NewReader(`{"imap_host":"127.0.0.1","imap_port":1,"imap_tls":"none","username":"u","password":"p"}`))
+	rec := httptest.NewRecorder()
+	h.TestConnection(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "PRIVATE_HOST_FORBIDDEN") {
+		t.Errorf("body = %s, want PRIVATE_HOST_FORBIDDEN", body)
 	}
 }

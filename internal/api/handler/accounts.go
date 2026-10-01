@@ -12,6 +12,7 @@ import (
 
 	"github.com/mikuta0407/m-mail/internal/auth"
 	imappkg "github.com/mikuta0407/m-mail/internal/imap"
+	"github.com/mikuta0407/m-mail/internal/netguard"
 	smtppkg "github.com/mikuta0407/m-mail/internal/smtp"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
@@ -216,6 +217,11 @@ func (h *AccountHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 // a network scanner (open/closed/filtered ports, banners, internal names).
 func writeConnectionFailed(w http.ResponseWriter, proto, host string, err error, code string) {
 	slog.Warn("connection test failed", "protocol", proto, "host", host, "error", err)
+	if errors.Is(err, netguard.ErrForbiddenAddress) {
+		writeError(w, http.StatusBadRequest,
+			"the server address resolves to a private or local network; set ALLOW_PRIVATE_MAIL_HOSTS=true to allow it", "PRIVATE_HOST_FORBIDDEN")
+		return
+	}
 	writeError(w, http.StatusBadRequest,
 		"could not connect or log in to the "+proto+" server; check host, port, TLS mode and credentials", code)
 }
