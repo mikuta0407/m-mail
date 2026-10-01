@@ -4,7 +4,11 @@ ifneq (,$(wildcard .env))
   export
 endif
 
-.PHONY: dev-api dev-web build build-web migrate migrate-down test lint docker-build docker-up docker-down
+# Go packages of this module. Listed explicitly because `./...` also walks
+# apps/web/node_modules, where some npm packages ship stray .go files.
+GO_PKGS := ./cmd/... ./internal/... ./db/... ./static/...
+
+.PHONY: dev-api dev-web build build-web migrate migrate-down test vet lint docker-build docker-up docker-down
 
 # Run API server (requires .env or environment variables set)
 dev-api:
@@ -32,11 +36,15 @@ migrate-down:
 
 # Run Go tests
 test:
-	go test ./...
+	go test $(GO_PKGS)
+
+# Run go vet
+vet:
+	go vet $(GO_PKGS)
 
 # Run linter (requires golangci-lint)
 lint:
-	golangci-lint run ./...
+	golangci-lint run $(GO_PKGS)
 
 # Build Docker image
 docker-build:

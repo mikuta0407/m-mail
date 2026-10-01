@@ -15,6 +15,7 @@ import (
 	"github.com/mikuta0407/m-mail/internal/auth"
 	"github.com/mikuta0407/m-mail/internal/config"
 	imapmanager "github.com/mikuta0407/m-mail/internal/imap"
+	"github.com/mikuta0407/m-mail/internal/netguard"
 	"github.com/mikuta0407/m-mail/internal/notify"
 	smtppkg "github.com/mikuta0407/m-mail/internal/smtp"
 	storagedb "github.com/mikuta0407/m-mail/internal/storage/db"
@@ -33,6 +34,12 @@ func main() {
 		slog.Error("failed to load config", "error", err)
 		os.Exit(1)
 	}
+	if !cfg.Secure {
+		slog.Warn("SECURE is not true: session and CSRF cookies are sent without the Secure flag. " +
+			"Fine for local plain-HTTP development; when serving over HTTPS (including behind a TLS-terminating proxy) set SECURE=true")
+	}
+	// Restrict IMAP/SMTP dials to public addresses unless explicitly allowed.
+	netguard.Configure(cfg.AllowPrivateMailHosts)
 
 	database, err := storagedb.New(cfg.DBPath, dbpkg.Migrations)
 	if err != nil {
@@ -81,7 +88,7 @@ func main() {
 		Crypto:            crypto,
 		Broker:            broker,
 		Manager:           manager,
-		CSRFKey:           cfg.SessionAuthKey[:32],
+		CSRFKey:           auth.DeriveCSRFKey(cfg.SessionAuthKey),
 		Secure:            cfg.Secure,
 		FrontendFS:        distFS,
 		AppName:           cfg.AppName,
@@ -94,6 +101,9 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// No WriteTimeout: it would cut off long-lived SSE streams (/api/events).
 	}
 	// Shutdown doesn't cancel in-flight requests; end SSE streams explicitly
 	// or they would hold Shutdown until its timeout.

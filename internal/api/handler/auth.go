@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/gorilla/csrf"
 	"golang.org/x/crypto/bcrypt"
@@ -29,6 +30,19 @@ func NewAuthHandler(database *db.DB, sessions *auth.SessionStore, registration *
 }
 
 const minPasswordLength = 8
+
+// bcryptCost is the work factor for stored password hashes.
+const bcryptCost = 12
+
+// dummyPasswordHash is compared against when the login email is unknown, so
+// that response time doesn't reveal whether an account exists.
+var dummyPasswordHash = sync.OnceValue(func() []byte {
+	h, err := bcrypt.GenerateFromPassword([]byte("m-mail dummy password"), bcryptCost)
+	if err != nil {
+		panic(err)
+	}
+	return h
+})
 
 // Registration decides whether self-registration is open.
 //
@@ -86,6 +100,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body", "BAD_REQUEST")
 		return
 	}
+	req.Email = db.NormalizeEmail(req.Email)
 	if req.Email == "" || req.Password == "" {
 		writeError(w, http.StatusBadRequest, "email and password required", "BAD_REQUEST")
 		return
@@ -93,6 +108,8 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 
 	user, err := h.db.GetUserByEmail(r.Context(), req.Email)
 	if errors.Is(err, db.ErrNotFound) {
+		// Burn the same bcrypt time as a real check (see dummyPasswordHash).
+		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash(), []byte(req.Password))
 		writeError(w, http.StatusUnauthorized, "invalid credentials", "INVALID_CREDENTIALS")
 		return
 	}
@@ -106,7 +123,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.sessions.SetUserID(w, r, user.ID); err != nil {
+	if err := h.sessions.SetUserID(w, r, user.ID, user.SessionGeneration); err != nil {
 		writeError(w, http.StatusInternalServerError, "session error", "INTERNAL_ERROR")
 		return
 	}
@@ -116,8 +133,16 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// POST /api/logout
+// POST /api/logout — revokes every session of the user (all devices), not
+// just the cookie of this browser.
 func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	if userID != "" {
+		if err := h.db.IncrementSessionGeneration(r.Context(), userID); err != nil && !errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+	}
 	if err := h.sessions.Clear(w, r); err != nil {
 		writeError(w, http.StatusInternalServerError, "session error", "INTERNAL_ERROR")
 		return
@@ -160,6 +185,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body", "BAD_REQUEST")
 		return
 	}
+	req.Email = db.NormalizeEmail(req.Email)
 	if req.Email == "" || req.Password == "" {
 		writeError(w, http.StatusBadRequest, "email and password required", "BAD_REQUEST")
 		return
@@ -189,7 +215,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), 12)
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcryptCost)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
@@ -212,7 +238,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Sign the new user in right away.
-	if err := h.sessions.SetUserID(w, r, user.ID); err != nil {
+	if err := h.sessions.SetUserID(w, r, user.ID, user.SessionGeneration); err != nil {
 		writeError(w, http.StatusInternalServerError, "session error", "INTERNAL_ERROR")
 		return
 	}

@@ -27,6 +27,10 @@ type Config struct {
 	// headers are trusted for the client IP (TRUSTED_PROXIES, comma-separated
 	// IPs or CIDRs). Empty = never trust these headers.
 	TrustedProxies []netip.Prefix
+	// AllowPrivateMailHosts permits IMAP/SMTP hosts that resolve to
+	// loopback/private/link-local addresses (ALLOW_PRIVATE_MAIL_HOSTS).
+	// Default false: such hosts are rejected to prevent SSRF.
+	AllowPrivateMailHosts bool
 }
 
 func Load() (*Config, error) {
@@ -37,6 +41,14 @@ func Load() (*Config, error) {
 		Secure:      os.Getenv("SECURE") == "true",
 		AppName:     getEnv("APP_NAME", "m-mail"),
 		AccentColor: getEnv("ACCENT_COLOR", "blue"),
+	}
+
+	if v := os.Getenv("ALLOW_PRIVATE_MAIL_HOSTS"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("ALLOW_PRIVATE_MAIL_HOSTS: %w", err)
+		}
+		cfg.AllowPrivateMailHosts = b
 	}
 
 	if v := os.Getenv("ALLOW_REGISTRATION"); v != "" {

@@ -113,7 +113,7 @@ func TestLogin_UnknownEmail(t *testing.T) {
 
 func TestRequireAuth_WithoutSession(t *testing.T) {
 	sessions := newTestSessions()
-	requireAuth := apimw.RequireAuth(sessions)
+	requireAuth := apimw.RequireAuth(sessions, func(*http.Request, string) (int64, error) { return 0, nil })
 
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -291,7 +291,7 @@ func TestRequireAdmin(t *testing.T) {
 		// Obtain a session cookie for the user.
 		setRec := httptest.NewRecorder()
 		setReq := httptest.NewRequest(http.MethodGet, "/", nil)
-		if err := sessions.SetUserID(setRec, setReq, tc.id); err != nil {
+		if err := sessions.SetUserID(setRec, setReq, tc.id, 0); err != nil {
 			t.Fatal(err)
 		}
 		req := httptest.NewRequest(http.MethodGet, "/api/admin/settings", nil)
@@ -313,7 +313,7 @@ func TestLogin_WithUndecodableSessionCookie(t *testing.T) {
 	// Cookie issued under a different (rotated) key.
 	oldSessions := auth.NewSessionStore(bytes.Repeat([]byte{0x02}, 64), nil, false)
 	setRec := httptest.NewRecorder()
-	if err := oldSessions.SetUserID(setRec, httptest.NewRequest(http.MethodGet, "/", nil), "stale"); err != nil {
+	if err := oldSessions.SetUserID(setRec, httptest.NewRequest(http.MethodGet, "/", nil), "stale", 0); err != nil {
 		t.Fatal(err)
 	}
 

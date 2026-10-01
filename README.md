@@ -10,7 +10,7 @@ This repository is no longer just a scaffold. The app has a working Go API, SQLi
 
 As of 2026-06-18:
 
-- Go tests pass with `go test ./...`.
+- Go tests pass with `make test`.
 - Frontend production build passes with `cd apps/web && npm run build`.
 - The application builds as a single binary with the frontend embedded into `static/dist`.
 - Core MVP functionality is implemented, but provider smoke testing and production hardening remain.
@@ -132,9 +132,14 @@ The current Vite build may warn that the main JavaScript chunk is larger than 50
 ### Test
 
 ```sh
-make test
+make test   # go test on ./cmd/... ./internal/... ./db/... ./static/...
+make vet    # go vet on the same packages
 cd apps/web && npm run build
 ```
+
+Use these targets (or the same explicit package patterns) rather than
+`go test ./...`: after `npm install`, `apps/web/node_modules` contains stray
+`.go` files from npm packages that `./...` would pick up.
 
 ## Configuration
 
@@ -148,11 +153,12 @@ All runtime configuration comes from environment variables or `.env`.
 | `DB_PATH` | no | SQLite database path, default `./m-mail.db` |
 | `LISTEN_ADDR` | no | HTTP listen address, default `:8080` |
 | `LOG_LEVEL` | no | Log level value reserved for runtime configuration |
-| `SECURE` | no | Set to `true` behind HTTPS to enable Secure cookies |
+| `SECURE` | no | Set to `true` whenever the app is reached over HTTPS — including behind a TLS-terminating reverse proxy — so session/CSRF cookies get the `Secure` flag. Leave unset only for local plain-HTTP development; the server logs a warning at startup while it is not `true` |
 | `APP_NAME` | no | UI app name, default `m-mail` |
 | `ACCENT_COLOR` | no | Radix UI accent color token, default `blue` |
 | `ALLOW_REGISTRATION` | no | `true`/`false`: force self-registration on/off for users after the first. When set, the admin toggle in the UI is locked. Unset (default): the admin decides (initially open) |
 | `TRUSTED_PROXIES` | no | Comma-separated IPs/CIDRs of reverse proxies (e.g. `127.0.0.1,10.0.0.0/8`) whose `X-Forwarded-For` / `X-Real-IP` are trusted for the client IP. Unset: these headers are ignored. Set this when running behind a proxy, otherwise all clients share the proxy's login rate-limit bucket |
+| `ALLOW_PRIVATE_MAIL_HOSTS` | no | Default `false`: IMAP/SMTP hosts that resolve to loopback, private or link-local addresses are rejected (prevents using the server to reach internal services). Set to `true` if your mail server is on the LAN or localhost |
 
 ## Architecture
 
@@ -186,7 +192,12 @@ The MVP intentionally does not cache message bodies or attachments in the databa
 
 - HTML bodies render in a sandboxed iframe with a Content-Security-Policy; with "Block remote images" on, no remote resource (including CSS `url()`) is loaded.
 - Bcc recipients are removed from the delivered message (kept only in the Sent copy).
-- Rate limiting on login and registration (10 req/min per IP; forwarding headers only honoured from `TRUSTED_PROXIES`).
+- Rate limiting on login and registration (10 req/min per IP; forwarding headers only honoured from `TRUSTED_PROXIES`), and on connection tests / account create & update (10 req/min per IP); connection errors are logged server-side and returned to the client only as a generic message.
+- IMAP/SMTP connections to loopback, private and link-local addresses are refused unless `ALLOW_PRIVATE_MAIL_HOSTS=true`.
+- Changing an account's server, port, TLS mode or username requires re-entering its password, so stored credentials can't be redirected to another host.
+- Logging out revokes all of the user's sessions (on every device); sessions also expire server-side after 7 days.
+- Login emails are case-insensitive; login takes the same time whether or not the email exists.
+- Request bodies are limited to 25 MiB.
 
 ## Logging Notes
 

@@ -7,9 +7,10 @@ import (
 )
 
 const (
-	sessionName       = "m-mail-session"
-	sessionUserIDKey  = "user_id"
-	sessionMaxAge     = 86400 * 7 // 7 days
+	sessionName          = "m-mail-session"
+	sessionUserIDKey     = "user_id"
+	sessionGenerationKey = "gen"
+	sessionMaxAge        = 86400 * 7 // 7 days
 )
 
 type SessionStore struct {
@@ -25,29 +26,42 @@ func NewSessionStore(authKey, encKey []byte, secure bool) *SessionStore {
 	}
 	store.Options = &sessions.Options{
 		Path:     "/",
-		MaxAge:   sessionMaxAge,
 		HttpOnly: true,
 		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	}
+	// Sets both the cookie Max-Age and the securecookie timestamp check, so a
+	// captured cookie value stops validating server-side after the same time.
+	store.MaxAge(sessionMaxAge)
 	return &SessionStore{store: store}
 }
 
 func (s *SessionStore) GetUserID(r *http.Request) (string, error) {
-	session, err := s.store.Get(r, sessionName)
-	if err != nil {
-		return "", err
-	}
-	userID, _ := session.Values[sessionUserIDKey].(string)
-	return userID, nil
+	userID, _, err := s.GetSession(r)
+	return userID, err
 }
 
-func (s *SessionStore) SetUserID(w http.ResponseWriter, r *http.Request, userID string) error {
+// GetSession returns the user ID and session generation stored in the
+// cookie. Sessions issued before generations existed report generation 0.
+func (s *SessionStore) GetSession(r *http.Request) (userID string, generation int64, err error) {
+	session, err := s.store.Get(r, sessionName)
+	if err != nil {
+		return "", 0, err
+	}
+	userID, _ = session.Values[sessionUserIDKey].(string)
+	generation, _ = session.Values[sessionGenerationKey].(int64)
+	return userID, generation, nil
+}
+
+// SetUserID stores the user ID and the user's current session generation
+// (users.session_generation) in the session cookie.
+func (s *SessionStore) SetUserID(w http.ResponseWriter, r *http.Request, userID string, generation int64) error {
 	// A cookie that can't be decoded (e.g. signed with a rotated key) yields
 	// an error together with a fresh session; overwrite it rather than
 	// failing, or users with a stale cookie could never log in again.
 	session, _ := s.store.Get(r, sessionName)
 	session.Values[sessionUserIDKey] = userID
+	session.Values[sessionGenerationKey] = generation
 	return session.Save(r, w)
 }
 

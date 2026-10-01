@@ -8,7 +8,7 @@ GmailライクなUIを備えた、セルフホスト型のWeb IMAP/SMTPメール
 
 2026-06-18 時点:
 
-- `go test ./...` が通ります。
+- `make test` が通ります。
 - `cd apps/web && npm run build` によるフロントエンド本番ビルドが通ります。
 - フロントエンドを `static/dist` に埋め込んだ単一バイナリとしてアプリをビルドできます。
 - MVPのコア機能は実装済みですが、プロバイダ実機スモークテストと本番向けハードニングは残っています。
@@ -143,6 +143,7 @@ cd apps/web && npm run build
 | `ACCENT_COLOR` | no | Radix UIアクセント色トークン (デフォルト `blue`) |
 | `ALLOW_REGISTRATION` | no | `true`/`false` で2人目以降のセルフ登録を強制的に許可/禁止。設定時はUIの管理者トグルがロックされる。未設定(デフォルト)なら管理者がUIで決定(初期状態は許可) |
 | `TRUSTED_PROXIES` | no | `X-Forwarded-For` / `X-Real-IP` を信頼するリバースプロキシのIP/CIDR(カンマ区切り、例 `127.0.0.1,10.0.0.0/8`)。未設定ならこれらのヘッダは無視。プロキシ配下では設定しないと全クライアントがログインレート制限を共有する |
+| `ALLOW_PRIVATE_MAIL_HOSTS` | no | デフォルト `false`: ループバック/プライベート/リンクローカルアドレスに解決されるIMAP/SMTPホストを拒否(サーバー経由で内部サービスに到達されるのを防ぐ)。メールサーバーがLAN内やlocalhostにある場合は `true` |
 
 ## アーキテクチャ
 
@@ -224,7 +225,7 @@ Gmail風のUIを備えた、セルフホスト型のWeb IMAP/SMTPメールクラ
 
 2026-06-18時点:
 
-- Goテストは `go test ./...` で通ります。
+- Goテストは `make test` で通ります。
 - フロントエンドの本番ビルドは `cd apps/web && npm run build` で通ります。
 - フロントエンドを `static/dist` に埋め込んだ単一バイナリとしてビルドできます。
 - コアMVP機能は実装済みですが、実プロバイダでのスモークテストと本番向けの堅牢化は残っています。
@@ -359,6 +360,7 @@ cd apps/web && npm run build
 | `ACCENT_COLOR` | no | Radix UIのアクセントカラートークン。デフォルトは `blue` |
 | `ALLOW_REGISTRATION` | no | `true`/`false` で2人目以降のセルフ登録を強制的に許可/禁止。設定時はUIの管理者トグルがロックされる。未設定(デフォルト)なら管理者がUIで決定(初期状態は許可) |
 | `TRUSTED_PROXIES` | no | `X-Forwarded-For` / `X-Real-IP` を信頼するリバースプロキシのIP/CIDR(カンマ区切り、例 `127.0.0.1,10.0.0.0/8`)。未設定ならこれらのヘッダは無視。プロキシ配下では設定しないと全クライアントがログインレート制限を共有する |
+| `ALLOW_PRIVATE_MAIL_HOSTS` | no | デフォルト `false`: ループバック/プライベート/リンクローカルアドレスに解決されるIMAP/SMTPホストを拒否(サーバー経由で内部サービスに到達されるのを防ぐ)。メールサーバーがLAN内やlocalhostにある場合は `true` |
 
 ## アーキテクチャ
 

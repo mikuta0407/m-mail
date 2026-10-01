@@ -2,8 +2,12 @@ package db_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"strings"
 	"testing"
+
+	"github.com/pressly/goose/v3"
 
 	dbpkg "github.com/mikuta0407/m-mail/db"
 	storagedb "github.com/mikuta0407/m-mail/internal/storage/db"
@@ -212,5 +216,138 @@ func TestUpsertMailboxAndGetByAttribute(t *testing.T) {
 	}
 	if got.ID != mb.ID || got.Name != "[Gmail]/Sent Mail" {
 		t.Errorf("got %+v, want %s", got, mb.Name)
+	}
+}
+
+func TestGetUserByEmail_CaseInsensitive(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	user, err := db.CreateUser(ctx, "  Alice@Example.COM ", "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user.Email != "alice@example.com" {
+		t.Errorf("stored email = %q, want normalised", user.Email)
+	}
+	got, err := db.GetUserByEmail(ctx, "ALICE@example.com")
+	if err != nil {
+		t.Fatalf("GetUserByEmail: %v", err)
+	}
+	if got.ID != user.ID {
+		t.Errorf("ID mismatch")
+	}
+	if _, err := db.CreateUser(ctx, "alice@EXAMPLE.com", "pw"); err == nil {
+		t.Error("expected duplicate (case-only) email to be rejected")
+	}
+}
+
+func TestSessionGeneration(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	user, _ := db.CreateUser(ctx, "gen@example.com", "pw")
+	if user.SessionGeneration != 0 {
+		t.Fatalf("initial generation = %d", user.SessionGeneration)
+	}
+	if err := db.IncrementSessionGeneration(ctx, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := db.GetSessionGeneration(ctx, user.ID)
+	if err != nil || gen != 1 {
+		t.Fatalf("generation = %d, %v; want 1", gen, err)
+	}
+	if _, err := db.GetSessionGeneration(ctx, "missing"); !errors.Is(err, storagedb.ErrNotFound) {
+		t.Errorf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestListNotifyMailboxes_OnlyOwnerPrefs(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	owner, _ := db.CreateUser(ctx, "owner@example.com", "pw")
+	other, _ := db.CreateUser(ctx, "other@example.com", "pw")
+	acc, _ := db.CreateAccount(ctx, owner.ID, storagedb.CreateAccountParams{
+		IMAPHost: "imap.example.com", IMAPPort: 993, IMAPTLS: "tls",
+		SMTPHost: "smtp.example.com", SMTPPort: 587, SMTPTLS: "starttls",
+		Username: "owner", EncryptedSecret: []byte("x"),
+	})
+	inbox, _ := db.UpsertMailbox(ctx, acc.ID, storagedb.MailboxUpsertParams{Name: "INBOX", Delimiter: "/"})
+	work, _ := db.UpsertMailbox(ctx, acc.ID, storagedb.MailboxUpsertParams{Name: "Work", Delimiter: "/"})
+
+	// A pref row written by another user must not enable IDLE.
+	if err := db.UpsertNotificationPref(ctx, other.ID, work.ID, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertNotificationPref(ctx, owner.ID, inbox.ID, true, false); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := db.ListNotifyMailboxes(ctx, acc.ID, 10)
+	if err != nil {
+		t.Fatalf("ListNotifyMailboxes: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != inbox.ID {
+		t.Errorf("got %+v, want only INBOX", got)
+	}
+
+	if _, err := db.GetNotificationPref(ctx, other.ID, inbox.ID); !errors.Is(err, storagedb.ErrNotFound) {
+		t.Errorf("GetNotificationPref for non-owner: expected ErrNotFound, got %v", err)
+	}
+}
+
+// Migration 00009 lowercases existing emails, except rows that would collide.
+func TestMigration_LowercasesEmails(t *testing.T) {
+	sqlDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+
+	goose.SetBaseFS(dbpkg.Migrations)
+	goose.SetLogger(goose.NopLogger())
+	if err := goose.SetDialect("sqlite3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.UpTo(sqlDB, "migrations", 6); err != nil {
+		t.Fatalf("migrate to 6: %v", err)
+	}
+	for _, email := range []string{"Solo@Example.com", "Dup@example.com", "dup@example.com"} {
+		if _, err := sqlDB.Exec(`INSERT INTO users (email, password_hash) VALUES (?, 'x')`, email); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := goose.Up(sqlDB, "migrations"); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+
+	rows, err := sqlDB.Query(`SELECT email FROM users ORDER BY email`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for rows.Next() {
+		var e string
+		if err := rows.Scan(&e); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, e)
+	}
+	rows.Close()
+	want := []string{"Dup@example.com", "dup@example.com", "solo@example.com"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("emails = %v, want %v", got, want)
+	}
+
+	// Of legacy rows differing only in case, the exact match wins.
+	db := &storagedb.DB{DB: sqlDB}
+	u, err := db.GetUserByEmail(context.Background(), "DUP@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Email != "dup@example.com" {
+		t.Errorf("lookup returned %q", u.Email)
 	}
 }

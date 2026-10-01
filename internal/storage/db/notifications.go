@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 )
 
@@ -64,6 +66,7 @@ func (db *DB) UpsertNotificationPref(ctx context.Context, userID, mailboxID stri
 }
 
 // GetNotificationPref returns the pref for a single mailbox (or zero-value if not set).
+// Returns ErrNotFound if the mailbox does not exist or does not belong to the user.
 func (db *DB) GetNotificationPref(ctx context.Context, userID, mailboxID string) (NotificationPref, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT m.id, m.name,
@@ -78,6 +81,9 @@ func (db *DB) GetNotificationPref(ctx context.Context, userID, mailboxID string)
 	var p NotificationPref
 	var notifyInt, desktopInt int
 	if err := row.Scan(&p.MailboxID, &p.MailboxName, &notifyInt, &desktopInt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return NotificationPref{}, ErrNotFound
+		}
 		return NotificationPref{}, fmt.Errorf("scan notification pref: %w", err)
 	}
 	p.NotifyEnabled = notifyInt != 0

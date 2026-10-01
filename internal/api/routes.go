@@ -46,6 +46,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	r.Use(chimiddleware.Logger)
 	r.Use(chimiddleware.Recoverer)
 	r.Use(apimiddleware.SecurityHeaders)
+	r.Use(apimiddleware.LimitRequestBody(apimiddleware.MaxRequestBodyBytes))
 
 	// gorilla/csrf requires PlaintextHTTPContextKey before CSRF middleware
 	// when running over plain HTTP (dev). Must be first.
@@ -77,8 +78,16 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	filterH := handler.NewFilterHandler(deps.DB, deps.Sessions, deps.Manager)
 	searchH := handler.NewSearchHandler(deps.DB, deps.Sessions, deps.Manager)
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
-	cleanup := func() { loginLimiter.Stop() }
-	requireAuth := apimiddleware.RequireAuth(deps.Sessions)
+	// Endpoints that dial a user-supplied IMAP server (connection test,
+	// account create/update): limit probing and credential guessing.
+	connTestLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
+	cleanup := func() {
+		loginLimiter.Stop()
+		connTestLimiter.Stop()
+	}
+	requireAuth := apimiddleware.RequireAuth(deps.Sessions, func(r *http.Request, userID string) (int64, error) {
+		return deps.DB.GetSessionGeneration(r.Context(), userID)
+	})
 	requireAdmin := apimiddleware.RequireAdmin(deps.Sessions, func(r *http.Request, userID string) (bool, error) {
 		user, err := deps.DB.GetUserByID(r.Context(), userID)
 		return user.IsAdmin, err
@@ -100,10 +109,10 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 			r.Get("/me", authH.Me)
 
 			// Accounts
-			r.Post("/accounts/test-connection", accountH.TestConnection)
+			r.With(connTestLimiter.Limit).Post("/accounts/test-connection", accountH.TestConnection)
 			r.Get("/accounts", accountH.List)
-			r.Post("/accounts", accountH.Create)
-			r.Put("/accounts/{accountID}", accountH.Update)
+			r.With(connTestLimiter.Limit).Post("/accounts", accountH.Create)
+			r.With(connTestLimiter.Limit).Put("/accounts/{accountID}", accountH.Update)
 			r.Delete("/accounts/{accountID}", accountH.Delete)
 
 			// Mailboxes

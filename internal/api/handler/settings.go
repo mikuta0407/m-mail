@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -49,8 +50,18 @@ func (h *SettingsHandler) NotificationUpdate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Get old pref to detect changes
-	oldPref, _ := h.db.GetNotificationPref(r.Context(), userID, mailboxID)
+	// Get old pref to detect changes. This also verifies that the mailbox
+	// belongs to the user (mailbox -> account -> user) before anything is
+	// written or any IDLE connection is touched.
+	oldPref, err := h.db.GetNotificationPref(r.Context(), userID, mailboxID)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "mailbox not found", "NOT_FOUND")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
 
 	if err := h.db.UpsertNotificationPref(r.Context(), userID, mailboxID, req.NotifyEnabled, req.DesktopEnabled); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")

@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
-	"time"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 
@@ -20,6 +21,11 @@ type AccountHandler struct {
 	sessions *auth.SessionStore
 	crypto   *auth.Crypto
 	manager  *imappkg.AccountManager
+
+	// lifecycleMu serialises bringing the manager in line with the DB
+	// (see syncManager), so a create/update racing a delete can never leave
+	// a deleted account running or a stale version of an account running.
+	lifecycleMu sync.Mutex
 }
 
 func NewAccountHandler(database *db.DB, sessions *auth.SessionStore, crypto *auth.Crypto, manager *imappkg.AccountManager) *AccountHandler {
@@ -52,21 +58,18 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify IMAP credentials before saving
-	imapPort := portStr(req.IMAPPort)
 	if err := imappkg.TestConnection(
-		req.IMAPHost, imapPort, req.IMAPTLS,
+		req.IMAPHost, portStr(req.IMAPPort), req.IMAPTLS,
 		req.Username, req.Password,
 	); err != nil {
-		writeError(w, http.StatusBadRequest,
-			"IMAP connection failed: "+err.Error(), "IMAP_CONNECTION_FAILED")
+		writeConnectionFailed(w, "IMAP", req.IMAPHost, err, "IMAP_CONNECTION_FAILED")
 		return
 	}
 	if err := smtppkg.TestConnection(
 		req.SMTPHost, req.SMTPPort, req.SMTPTLS,
 		req.Username, req.Password,
 	); err != nil {
-		writeError(w, http.StatusBadRequest,
-			"SMTP connection failed: "+err.Error(), "SMTP_CONNECTION_FAILED")
+		writeConnectionFailed(w, "SMTP", req.SMTPHost, err, "SMTP_CONNECTION_FAILED")
 		return
 	}
 
@@ -84,19 +87,9 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Start IMAP sync for the new account in the background.
-	// Use a 2-minute timeout so the goroutine does not run indefinitely.
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		full, err := h.db.GetAccountWithSecret(ctx, account.ID)
-		if err != nil {
-			return
-		}
-		if err := h.manager.AddAccount(ctx, full, userID); err != nil {
-			_ = err // logged by manager
-		}
-	}()
+	// Start IMAP sync for the new account (non-blocking: the manager
+	// connects in the background).
+	h.syncManager(account.ID)
 
 	writeJSON(w, http.StatusCreated, account)
 }
@@ -115,48 +108,44 @@ func (h *AccountHandler) Update(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error(), "BAD_REQUEST")
 		return
 	}
-	if _, err := h.db.GetAccount(r.Context(), userID, accountID); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "account not found", "NOT_FOUND")
-			return
-		}
+
+	current, err := h.db.GetAccount(r.Context(), userID, accountID)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "account not found", "NOT_FOUND")
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
 	}
 
-	password := req.Password
-	if password == "" {
-		full, err := h.db.GetAccountWithSecret(r.Context(), accountID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
-			return
-		}
-		decrypted, err := h.crypto.Decrypt(full.EncryptedSecret)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
-			return
-		}
-		password = string(decrypted)
-	}
-
-	// Always test the edited connection settings before saving.
-	if err := imappkg.TestConnection(
-		req.IMAPHost, portStr(req.IMAPPort), req.IMAPTLS,
-		req.Username, password,
-	); err != nil {
-		writeError(w, http.StatusBadRequest, "IMAP connection failed: "+err.Error(), "IMAP_CONNECTION_FAILED")
-		return
-	}
-	if err := smtppkg.TestConnection(
-		req.SMTPHost, req.SMTPPort, req.SMTPTLS,
-		req.Username, password,
-	); err != nil {
-		writeError(w, http.StatusBadRequest, "SMTP connection failed: "+err.Error(), "SMTP_CONNECTION_FAILED")
+	// Changing where (or as whom) the stored password is sent requires
+	// re-entering it; otherwise the saved credentials could be redirected
+	// to an arbitrary server.
+	if serverSettingsChanged(current, req) && req.Password == "" {
+		writeError(w, http.StatusBadRequest,
+			"password is required when changing server, port, TLS or username settings", "PASSWORD_REQUIRED")
 		return
 	}
 
-	// If password provided, re-encrypt it after validation.
+	// Test the connection and re-encrypt whenever a password is given.
+	// Server settings can only change together with a password (see above),
+	// so every edited connection setting is verified before it is saved.
 	if req.Password != "" {
+		if err := imappkg.TestConnection(
+			req.IMAPHost, portStr(req.IMAPPort), req.IMAPTLS,
+			req.Username, req.Password,
+		); err != nil {
+			writeConnectionFailed(w, "IMAP", req.IMAPHost, err, "IMAP_CONNECTION_FAILED")
+			return
+		}
+		if err := smtppkg.TestConnection(
+			req.SMTPHost, req.SMTPPort, req.SMTPTLS,
+			req.Username, req.Password,
+		); err != nil {
+			writeConnectionFailed(w, "SMTP", req.SMTPHost, err, "SMTP_CONNECTION_FAILED")
+			return
+		}
 		encrypted, err := h.crypto.Encrypt([]byte(req.Password))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
@@ -175,19 +164,18 @@ func (h *AccountHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Restart IMAP sync for updated account
-	go func() {
-		full, err := h.db.GetAccountWithSecret(context.Background(), account.ID)
-		if err != nil {
-			return
-		}
-		// AddAccount replaces (and stops) any running instance.
-		if err := h.manager.AddAccount(context.Background(), full, userID); err != nil {
-			_ = err
-		}
-	}()
+	// Restart IMAP sync with the updated settings.
+	h.syncManager(account.ID)
 
 	writeJSON(w, http.StatusOK, account)
+}
+
+// serverSettingsChanged reports whether the update changes any field that
+// determines where the stored password is sent.
+func serverSettingsChanged(cur db.Account, req db.UpdateAccountParams) bool {
+	return cur.IMAPHost != req.IMAPHost || cur.IMAPPort != req.IMAPPort || cur.IMAPTLS != req.IMAPTLS ||
+		cur.SMTPHost != req.SMTPHost || cur.SMTPPort != req.SMTPPort || cur.SMTPTLS != req.SMTPTLS ||
+		cur.Username != req.Username
 }
 
 // POST /api/accounts/test-connection
@@ -210,17 +198,26 @@ func (h *AccountHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 		req.IMAPHost, portStr(req.IMAPPort), req.IMAPTLS,
 		req.Username, req.Password,
 	); err != nil {
-		writeError(w, http.StatusBadRequest, "connection failed: "+err.Error(), "CONNECTION_FAILED")
+		writeConnectionFailed(w, "IMAP", req.IMAPHost, err, "CONNECTION_FAILED")
 		return
 	}
 	if err := smtppkg.TestConnection(
 		req.SMTPHost, req.SMTPPort, req.SMTPTLS,
 		req.Username, req.Password,
 	); err != nil {
-		writeError(w, http.StatusBadRequest, "connection failed: "+err.Error(), "CONNECTION_FAILED")
+		writeConnectionFailed(w, "SMTP", req.SMTPHost, err, "CONNECTION_FAILED")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// writeConnectionFailed logs the detailed IMAP/SMTP error and returns a
+// generic message: echoing raw dial/TLS errors would turn the endpoint into
+// a network scanner (open/closed/filtered ports, banners, internal names).
+func writeConnectionFailed(w http.ResponseWriter, proto, host string, err error, code string) {
+	slog.Warn("connection test failed", "protocol", proto, "host", host, "error", err)
+	writeError(w, http.StatusBadRequest,
+		"could not connect or log in to the "+proto+" server; check host, port, TLS mode and credentials", code)
 }
 
 // DELETE /api/accounts/:accountID
@@ -237,8 +234,34 @@ func (h *AccountHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Close the IMAP connections and stop IDLE loops of the deleted account.
-	if h.manager != nil {
-		h.manager.StopAccount(accountID)
-	}
+	h.syncManager(accountID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// syncManager makes the IMAP manager reflect the account's current DB row:
+// (re)started with the latest settings if it exists, stopped if it doesn't.
+// Re-reading the row under lifecycleMu means concurrent create/update/delete
+// requests always converge on the final DB state, whatever order they
+// finish in. AddAccount only registers the account (connections are made in
+// the background), so holding the lock here is cheap.
+func (h *AccountHandler) syncManager(accountID string) {
+	if h.manager == nil {
+		return
+	}
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+
+	full, err := h.db.GetAccountWithSecret(context.Background(), accountID)
+	if errors.Is(err, db.ErrNotFound) {
+		h.manager.StopAccount(accountID)
+		return
+	}
+	if err != nil {
+		slog.Error("account: load for manager failed", "account", accountID, "error", err)
+		return
+	}
+	// AddAccount replaces (and stops) any running instance.
+	if err := h.manager.AddAccount(context.Background(), full, full.UserID); err != nil {
+		slog.Warn("account: start failed", "account", accountID, "error", err)
+	}
 }

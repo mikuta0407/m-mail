@@ -116,13 +116,15 @@ func (db *DB) GetMailboxByID(ctx context.Context, mailboxID string) (Mailbox, er
 }
 
 // ListNotifyMailboxes returns mailboxes with notify_enabled=true for an account,
-// up to maxCount (for IDLE connection limit).
+// up to maxCount (for IDLE connection limit). Only prefs of the account's
+// owner count.
 func (db *DB) ListNotifyMailboxes(ctx context.Context, accountID string, maxCount int) ([]Mailbox, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT m.id, m.account_id, m.name, m.delimiter, m.attributes,
 		       m.uid_validity, m.last_uid, m.last_sync_at, m.unread_count
 		FROM mailboxes m
-		JOIN mailbox_notification_prefs p ON p.mailbox_id = m.id
+		JOIN accounts a ON a.id = m.account_id
+		JOIN mailbox_notification_prefs p ON p.mailbox_id = m.id AND p.user_id = a.user_id
 		WHERE m.account_id = ? AND p.notify_enabled = 1
 		ORDER BY m.name ASC
 		LIMIT ?`,
