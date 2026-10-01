@@ -186,3 +186,31 @@ func TestMarkOutboxSentAndFailed(t *testing.T) {
 		t.Errorf("Status = %q, want sent", got.Status)
 	}
 }
+
+func TestUpsertMailboxAndGetByAttribute(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	user, _ := db.CreateUser(ctx, "frank@example.com", "pw")
+	acc, err := db.CreateAccount(ctx, user.ID, storagedb.CreateAccountParams{
+		IMAPHost: "imap.example.com", IMAPPort: 993, IMAPTLS: "tls",
+		SMTPHost: "smtp.example.com", SMTPPort: 587, SMTPTLS: "starttls",
+		Username: "frank@example.com", EncryptedSecret: []byte("x"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mb, err := db.UpsertMailbox(ctx, acc.ID, storagedb.MailboxUpsertParams{
+		Name: "[Gmail]/Sent Mail", Delimiter: "/", Attributes: []string{`\Sent`, `\HasNoChildren`},
+	})
+	if err != nil {
+		t.Fatalf("UpsertMailbox: %v", err)
+	}
+	got, err := db.GetMailboxByAttribute(ctx, acc.ID, `\Sent`)
+	if err != nil {
+		t.Fatalf("GetMailboxByAttribute: %v", err)
+	}
+	if got.ID != mb.ID || got.Name != "[Gmail]/Sent Mail" {
+		t.Errorf("got %+v, want %s", got, mb.Name)
+	}
+}
