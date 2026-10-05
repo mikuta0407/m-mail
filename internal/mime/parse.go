@@ -3,27 +3,16 @@ package mime
 import (
 	"bufio"
 	"bytes"
-	"encoding/base64"
-	"errors"
 	"fmt"
 	"html"
 	"io"
-	"mime"
 	"mime/quotedprintable"
-	"net/url"
-	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/emersion/go-message"
-	gmcharset "github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
 	"github.com/emersion/go-message/textproto"
-	"golang.org/x/net/html/charset"
-	"golang.org/x/text/encoding"
-	"golang.org/x/text/encoding/charmap"
-	"golang.org/x/text/encoding/japanese"
 )
 
 // Address is an email address with optional display name.
@@ -87,12 +76,16 @@ type otherPart struct {
 // The body is made of the inline text/plain and text/html parts: within a
 // multipart/alternative only the last (richest) representation of each kind
 // counts, while the parts of any other multipart (mixed, related, ...) are
-// concatenated in order. A part with a Content-ID referenced as "cid:" from
-// the HTML body is an inline; every other non-body part is an attachment.
+// concatenated in order. A part with a Content-ID referenced from an
+// <img src="cid:..."> that survives SanitizeHTML is an inline (the client
+// only rewrites those); every other non-body part, including one only
+// referenced from CSS, is an attachment.
 //
-// Parsing is lenient: a part with an unknown charset or transfer encoding is
-// kept with its raw (undecoded) body, and a malformed multipart structure
-// (e.g. a missing closing boundary) ends parsing with the parts read so far.
+// Parsing is lenient: a part with an unknown charset is decoded by guessing
+// (see decodeCharset), one with an unknown transfer encoding is kept with
+// its raw body, broken base64 is decoded as far as possible, and a
+// malformed multipart structure (e.g. a missing closing boundary) ends
+// parsing with the parts read so far.
 func Parse(raw []byte) (*ParsedMessage, error) {
 	msg := &ParsedMessage{
 		Attachments: []PartInfo{},
@@ -117,14 +110,25 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 		// A single-part message is its own body even if it names a file.
 		if isText && p.disp != "attachment" && (filename == "" || p.node.parent == nil) {
 			body, _ := io.ReadAll(p.body)
-			p.node.body = &bodyText{
-				html: p.contentType == "text/html",
-				text: decodeText(body, p.ctParams["charset"], p.contentType == "text/html", p.encodingErr),
+			text := decodeText(body, p.ctParams["charset"], p.contentType == "text/html", p.encodingErr)
+			if p.contentType == "text/plain" && strings.EqualFold(p.ctParams["format"], "flowed") {
+				text = decodeFlowed(text, strings.EqualFold(p.ctParams["delsp"], "yes"))
 			}
+			p.node.body = &bodyText{html: p.contentType == "text/html", text: text}
 			return true
 		}
-		// Only the size is needed here: don't hold attachments in memory.
-		size, _ := io.Copy(io.Discard, p.body)
+		// Only the size is needed here: don't hold attachments in memory
+		// (except the head of an attached message, for its file name).
+		var size int64
+		if isMessagePart(p.contentType) && filename == "" {
+			var head bytes.Buffer
+			n, _ := io.Copy(&head, io.LimitReader(p.body, maxEmbeddedHeader))
+			rest, _ := io.Copy(io.Discard, p.body)
+			size = n + rest
+			filename = embeddedMessageFilename(head.Bytes())
+		} else {
+			size, _ = io.Copy(io.Discard, p.body)
+		}
 		others = append(others, otherPart{
 			info: PartInfo{
 				PartID:      p.partID,
@@ -146,7 +150,7 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 		msg.TextBody, msg.HTMLBody = r.plain, r.html
 	}
 
-	referenced := referencedCIDs(msg.HTMLBody)
+	referenced := imgCIDRefs(SanitizeHTML(msg.HTMLBody))
 	for _, o := range others {
 		if o.disp != "attachment" && o.cid != "" && referenced[strings.ToLower(o.cid)] {
 			msg.Inlines = append(msg.Inlines, InlineInfo{
@@ -161,21 +165,27 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 	return msg, nil
 }
 
-// cidRefRe matches "cid:" URLs in an HTML body.
-var cidRefRe = regexp.MustCompile(`(?i)cid:([^"'\s<>()]+)`)
+// maxEmbeddedHeader bounds how much of an attached message is read to name
+// it after its subject.
+const maxEmbeddedHeader = 64 << 10
 
-// referencedCIDs returns the Content-IDs (lower-cased, without angle
-// brackets) referenced as "cid:" URLs from htmlBody.
-func referencedCIDs(htmlBody string) map[string]bool {
-	refs := make(map[string]bool)
-	for _, m := range cidRefRe.FindAllStringSubmatch(htmlBody, -1) {
-		id := html.UnescapeString(m[1])
-		if u, err := url.PathUnescape(id); err == nil {
-			id = u
-		}
-		refs[strings.ToLower(strings.Trim(id, "<>"))] = true
+func isMessagePart(ct string) bool {
+	return ct == "message/rfc822" || ct == "message/global"
+}
+
+// embeddedMessageFilename names an attached message (message/rfc822 without
+// a file name) "<subject>.eml", or "message.eml".
+func embeddedMessageFilename(head []byte) string {
+	// Cut at the end of the header so a truncated body is not parsed.
+	if i := bytes.Index(head, []byte("\r\n\r\n")); i >= 0 {
+		head = head[:i+4]
+	} else if i := bytes.Index(head, []byte("\n\n")); i >= 0 {
+		head = head[:i+2]
 	}
-	return refs
+	if subject := strings.TrimSpace(Subject(head)); subject != "" {
+		return subject + ".eml"
+	}
+	return "message.eml"
 }
 
 // rendered is the body text contributed by a MIME subtree.
@@ -247,82 +257,25 @@ func (n *mimeNode) render() rendered {
 
 // decodeText converts a text part's body to UTF-8. declared is the charset
 // parameter ("" if absent). A body whose transfer encoding could not be
-// decoded, or whose charset is unknown, is returned as is.
+// decoded is returned as is.
 func decodeText(body []byte, declared string, isHTML, encodingErr bool) string {
 	if encodingErr {
-		return string(body)
+		return strings.ToValidUTF8(string(body), "\uFFFD")
 	}
-	if declared != "" {
-		r, err := gmcharset.Reader(declared, bytes.NewReader(body))
-		if err != nil {
-			return string(body)
-		}
-		out, err := io.ReadAll(r)
-		if err != nil {
-			return string(body)
-		}
-		return string(out)
-	}
-	return decodeUnlabeled(body, isHTML)
+	return decodeCharset(body, declared, isHTML)
 }
 
-// decodeUnlabeled guesses the charset of a text part without a charset
-// parameter: an HTML <meta charset> declaration wins; otherwise ISO-2022-JP
-// escape sequences, valid UTF-8, then the Japanese multibyte charsets are
-// tried, falling back to Windows-1252.
-func decodeUnlabeled(body []byte, isHTML bool) string {
-	if isHTML {
-		enc, name, _ := charset.DetermineEncoding(body, "text/html")
-		// "windows-1252" is also DetermineEncoding's guess when nothing is
-		// declared; only an explicit declaration is trusted here.
-		if enc != nil && name != "utf-8" && name != "windows-1252" {
-			if s, ok := decodeWith(enc, body); ok {
-				return s
-			}
-		}
-	}
-	if bytes.Contains(body, []byte("\x1b$B")) || bytes.Contains(body, []byte("\x1b$@")) {
-		if s, ok := decodeWith(japanese.ISO2022JP, body); ok {
-			return s
-		}
-	}
-	if utf8.Valid(body) {
-		return string(body)
-	}
-	for _, enc := range []encoding.Encoding{japanese.ShiftJIS, japanese.EUCJP} {
-		if s, ok := decodeWith(enc, body); ok && !strings.ContainsRune(s, utf8.RuneError) {
-			return s
-		}
-	}
-	if s, ok := decodeWith(charmap.Windows1252, body); ok {
-		return s
-	}
-	return string(body)
-}
-
-func decodeWith(enc encoding.Encoding, body []byte) (string, bool) {
-	out, err := enc.NewDecoder().Bytes(body)
-	if err != nil {
-		return "", false
-	}
-	return string(out), true
-}
-
-// partFilename returns a part's file name: RFC 2231 extended parameters
-// (filename*, decoded by mime.ParseMediaType) are preferred, and RFC 2047
-// encoded-words, which many mailers use instead, are decoded.
+// partFilename returns a part's file name: the Content-Disposition
+// filename, else the Content-Type name. RFC 2231 extended values
+// (filename*=charset'lang'value) are already decoded into these keys by
+// parseMediaHeader; RFC 2047 encoded-words, which many mailers use instead,
+// are decoded here.
 func partFilename(ctParams, dispParams map[string]string) string {
-	filename := dispParams["filename*"]
-	if filename == "" {
-		filename = dispParams["filename"]
-	}
-	if filename == "" {
-		filename = ctParams["name*"]
-	}
+	filename := dispParams["filename"]
 	if filename == "" {
 		filename = ctParams["name"]
 	}
-	return decodeRFC2047(filename)
+	return DecodeHeader(filename)
 }
 
 // Part is a single decoded part of a message.
@@ -337,8 +290,8 @@ type Part struct {
 // GetPart extracts the nth part (1-based partID string, as assigned by
 // Parse) from a raw message.
 func GetPart(raw []byte, partID string) (Part, error) {
-	var target int
-	if _, err := fmt.Sscanf(partID, "%d", &target); err != nil || target < 1 {
+	target, ok := parsePartIndex(partID)
+	if !ok {
 		return Part{}, fmt.Errorf("invalid part id: %q", partID)
 	}
 
@@ -356,6 +309,9 @@ func GetPart(raw []byte, partID string) (Part, error) {
 		part.ContentType = p.contentType
 		part.Filename = partFilename(p.ctParams, p.dispParams)
 		part.Data, readErr = io.ReadAll(p.body)
+		if part.Filename == "" && isMessagePart(p.contentType) {
+			part.Filename = embeddedMessageFilename(part.Data[:min(len(part.Data), maxEmbeddedHeader)])
+		}
 		found = true
 		return false
 	})
@@ -371,7 +327,25 @@ func GetPart(raw []byte, partID string) (Part, error) {
 	return part, nil
 }
 
+// parsePartIndex parses a part ID as assigned by Parse: a positive decimal
+// integer and nothing else ("2.1", "2abc" and "+2" are not part IDs).
+func parsePartIndex(s string) (int, bool) {
+	if s == "" || len(s) > 9 {
+		return 0, false
+	}
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, n >= 1
+}
+
 // GetPartByCID finds a part by its Content-ID (without angle brackets).
+// Content-IDs are matched case-insensitively, as Parse does when it decides
+// which parts are inlines.
 func GetPartByCID(raw []byte, cid string) ([]byte, string, error) {
 	var (
 		body  []byte
@@ -379,7 +353,7 @@ func GetPartByCID(raw []byte, cid string) ([]byte, string, error) {
 		found bool
 	)
 	_, err := walkParts(raw, nil, func(p *leafPart) bool {
-		if p.cid != cid {
+		if p.cid == "" || !strings.EqualFold(p.cid, cid) {
 			return true
 		}
 		ct = p.contentType
@@ -450,6 +424,7 @@ func walkParts(raw []byte, onHeader func(mail.Header), onPart func(*leafPart) bo
 	if err != nil {
 		return nil, fmt.Errorf("read message: %w", err)
 	}
+	fixHeaderBytes(&h)
 	if onHeader != nil {
 		onHeader(mail.Header{Header: message.Header{Header: h}})
 	}
@@ -478,6 +453,7 @@ func walkParts(raw []byte, onHeader func(mail.Header), onPart func(*leafPart) bo
 			// Malformed structure: keep what was read so far.
 			return root, nil
 		}
+		fixHeaderBytes(&p.Header)
 		ct, ctParams := parseContentType(p.Header.Get("Content-Type"), top.node.subtype)
 		if isMultipart(ct, ctParams) {
 			// Too deep: skip the nested multipart (NextPart of the parent
@@ -530,40 +506,12 @@ func transferDecoder(enc string, r io.Reader) (io.Reader, bool) {
 	case "quoted-printable":
 		return quotedprintable.NewReader(r), true
 	case "base64":
-		return base64.NewDecoder(base64.StdEncoding, &blankStrippingReader{r: r}), true
+		return newLenientBase64Reader(r), true
 	case "7bit", "8bit", "binary", "":
 		return r, true
 	default:
 		return r, false
 	}
-}
-
-// blankStrippingReader drops spaces and tabs, which some mailers put into
-// base64 bodies (e.g. as a continuation indent) and the decoder rejects.
-type blankStrippingReader struct {
-	r io.Reader
-}
-
-func (b *blankStrippingReader) Read(p []byte) (int, error) {
-	for {
-		n, err := b.r.Read(p)
-		j := 0
-		for _, c := range p[:n] {
-			if c != ' ' && c != '\t' {
-				p[j] = c
-				j++
-			}
-		}
-		if j > 0 || err != nil || n == 0 {
-			return j, err
-		}
-	}
-}
-
-// isDecodeError reports whether err only means that a charset or transfer
-// encoding could not be decoded; the entity returned alongside is usable.
-func isDecodeError(err error) bool {
-	return message.IsUnknownCharset(err) || message.IsUnknownEncoding(err)
 }
 
 // msgIDHeader returns a Message-ID style header normalised to
@@ -588,7 +536,9 @@ func convertAddressList(addrs []*mail.Address, _ error) []Address {
 // parseContentType returns the lower-cased media type and parameters of a
 // Content-Type header. Without one, RFC 2045 5.2 / RFC 2046 5.1.5 defaults
 // apply: text/plain, or message/rfc822 inside a multipart/digest
-// (parentSubtype is the enclosing multipart subtype, "" if none).
+// (parentSubtype is the enclosing multipart subtype, "" if none). A
+// malformed type becomes application/octet-stream; malformed parameters
+// are recovered as far as possible (parseMediaHeader).
 func parseContentType(raw, parentSubtype string) (string, map[string]string) {
 	if strings.TrimSpace(raw) == "" {
 		if parentSubtype == "digest" {
@@ -596,45 +546,33 @@ func parseContentType(raw, parentSubtype string) (string, map[string]string) {
 		}
 		return "text/plain", nil
 	}
-	t, params, err := mime.ParseMediaType(raw)
-	if errors.Is(err, mime.ErrInvalidMediaParameter) {
-		return strings.ToLower(t), params
+	t, params, ok := parseMediaHeader(raw, true)
+	if !ok {
+		return "application/octet-stream", params
 	}
-	if err != nil {
-		return "application/octet-stream", nil
-	}
-	return strings.ToLower(t), params
+	return t, params
 }
 
 func parseContentDisposition(raw string) (string, map[string]string) {
 	if strings.TrimSpace(raw) == "" {
 		return "", nil
 	}
-	disp, params, err := mime.ParseMediaType(raw)
-	if err != nil && !errors.Is(err, mime.ErrInvalidMediaParameter) {
-		// e.g. an unquoted file name with spaces: keep the type at least.
-		disp, _, _ = strings.Cut(raw, ";")
-		return strings.ToLower(strings.TrimSpace(disp)), nil
+	disp, params, ok := parseMediaHeader(raw, false)
+	if !ok {
+		// Keep the parameters (e.g. the file name) even if the type is odd.
+		return "", params
 	}
-	return strings.ToLower(disp), params
-}
-
-func decodeRFC2047(s string) string {
-	dec := mime.WordDecoder{CharsetReader: charset.NewReaderLabel}
-	decoded, err := dec.DecodeHeader(s)
-	if err != nil {
-		return s
-	}
-	return decoded
+	return disp, params
 }
 
 // Subject returns the decoded Subject header of raw without parsing the body.
 func Subject(raw []byte) string {
-	entity, err := message.Read(bytes.NewReader(raw))
-	if err != nil && !isDecodeError(err) {
+	h, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
+	if err != nil {
 		return ""
 	}
-	h := mail.Header{Header: entity.Header}
-	subject, _ := h.Subject()
+	fixHeaderBytes(&h)
+	mh := mail.Header{Header: message.Header{Header: h}}
+	subject, _ := mh.Subject()
 	return subject
 }
