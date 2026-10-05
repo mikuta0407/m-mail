@@ -167,7 +167,7 @@ func (w *Worker) processOne(ctx context.Context, item db.OutboxItem) error {
 		if !retryExhausted(item) {
 			// Delivered to the others; retry only the deferred recipients.
 			slog.Warn("outbox: some recipients were deferred, retrying them", "id", item.ID, "deferred_count", len(res.Deferred))
-			return w.database.RequeueOutbox(context.WithoutCancel(ctx), item.ID, db.RequeueOutboxParams{
+			return w.requeuePartial(ctx, account, item, db.RequeueOutboxParams{
 				Retries:     item.Retries + 1,
 				NextRetry:   time.Now().Add(retryDelay(item.Retries)),
 				Error:       "temporarily refused, will retry: " + strings.Join(res.Deferred, ", "),
@@ -184,8 +184,40 @@ func (w *Worker) processOne(ctx context.Context, item db.OutboxItem) error {
 	return w.recordDelivered(ctx, account, item, rejected)
 }
 
+// requeuePartial records a delivery that reached some recipients while
+// others were refused temporarily: those are retried (p), and if this is
+// the first delivery of the message the post-delivery work starts right
+// away rather than after the last recipient (which can take up to
+// maxRetryAge): the Sent copy and draft deletion must not wait, or the
+// user may send the message again from the draft.
+func (w *Worker) requeuePartial(ctx context.Context, account db.AccountWithSecret, item db.OutboxItem, p db.RequeueOutboxParams) error {
+	first := len(item.DeliveredTo) == 0
+	if first {
+		p.StartPostDelivery = true
+		p.PostAt = time.Now().Add(postClaimWindow)
+	}
+	// Like markDelivered: the message reached someone, so this must be
+	// recorded even during shutdown (else the next attempt re-sends it to
+	// them).
+	if err := w.database.RequeueOutbox(context.WithoutCancel(ctx), item.ID, p); err != nil {
+		return err
+	}
+	if !first {
+		// Started with the first delivery; processPostDelivery retries
+		// whatever is left of it.
+		return nil
+	}
+	item.Status = "pending"
+	item.DeliveredTo = p.DeliveredTo
+	item.SentCopyPending = true
+	item.OriginalFlagPending = item.Original.MailboxID != ""
+	w.runPostDeliver(account, item)
+	return nil
+}
+
 // recordDelivered records that the message has been delivered (to some
-// recipients at least) and starts the post-delivery work.
+// recipients at least) and starts the post-delivery work, unless that was
+// started when it was first partially delivered.
 func (w *Worker) recordDelivered(ctx context.Context, account db.AccountWithSecret, item db.OutboxItem, rejected []string) error {
 	// The message has been delivered: it must not stay 'sending' and be
 	// re-sent on restart, so recording that is retried (surviving shutdown
@@ -197,6 +229,11 @@ func (w *Worker) recordDelivered(ctx context.Context, account db.AccountWithSecr
 		slog.Error("outbox: could not record delivery; message may be re-sent after restart",
 			"id", item.ID, "error", err)
 		return err
+	}
+	if len(item.DeliveredTo) > 0 {
+		// Started by requeuePartial; processPostDelivery retries what is
+		// left of it.
+		return nil
 	}
 	item.Status = "sent"
 	item.SentCopyPending = true
@@ -502,13 +539,33 @@ func (w *Worker) deleteDraft(ctx context.Context, account db.AccountWithSecret, 
 	if client == nil {
 		return fmt.Errorf("account %s not connected", account.ID)
 	}
-	err = imappkg.DeleteMessage(ctx, client, mailbox.Name, item.DraftUID, item.DraftUIDValidity)
-	if errors.Is(err, imappkg.ErrUIDValidityChanged) || errors.Is(err, imappkg.ErrMessageNotFound) {
-		// The UID now names another message, or nothing.
-		slog.Warn("outbox: draft is gone or the mailbox was renumbered, not deleting", "id", item.ID)
-		return nil
+	uids, uidValidity := []uint32{item.DraftUID}, item.DraftUIDValidity
+	if item.DraftUID == 0 {
+		// The UID was unknown when the message was queued (no UIDPLUS):
+		// find the draft by its Message-ID now.
+		if item.DraftMessageID == "" {
+			return nil
+		}
+		uids, uidValidity, err = imappkg.FindByMessageID(ctx, client, mailbox.Name, item.DraftMessageID)
+		if err != nil {
+			return fmt.Errorf("find draft by Message-ID: %w", err)
+		}
+		if len(uids) == 0 {
+			slog.Warn("outbox: draft not found by Message-ID, not deleting", "id", item.ID)
+		}
 	}
-	return err
+	for _, uid := range uids {
+		err := imappkg.DeleteMessage(ctx, client, mailbox.Name, uid, uidValidity)
+		if errors.Is(err, imappkg.ErrUIDValidityChanged) || errors.Is(err, imappkg.ErrMessageNotFound) {
+			// The UID now names another message, or nothing.
+			slog.Warn("outbox: draft is gone or the mailbox was renumbered, not deleting", "id", item.ID)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // saveFailedToDrafts stores a message that could not be sent in the

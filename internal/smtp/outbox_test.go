@@ -413,6 +413,7 @@ func TestWorkerRetriesOnlyDeferredRecipients(t *testing.T) {
 	if err := f.w.processOne(context.Background(), item); err != nil {
 		t.Fatal(err)
 	}
+	f.w.bg.Wait()
 	got := f.get(t, item.ID)
 	if got.Status != "pending" || strings.Join(got.ToAddrs, ",") != "grey@x" ||
 		strings.Join(got.DeliveredTo, ",") != "ok@x" || strings.Join(got.RejectedRecipients, ",") != "bad@x" {
@@ -420,6 +421,18 @@ func TestWorkerRetriesOnlyDeferredRecipients(t *testing.T) {
 	}
 	if !strings.Contains(got.Error, "grey@x") {
 		t.Fatalf("error = %q", got.Error)
+	}
+	// The post-delivery work started with the first delivery (and stays
+	// pending here, IMAP being unavailable) instead of waiting for grey@x.
+	if !got.SentCopyPending || got.PostAttempts != 1 || got.FollowUpDone() {
+		t.Fatalf("post-delivery after partial delivery: pending=%v attempts=%d", got.SentCopyPending, got.PostAttempts)
+	}
+	if err := f.db.ScheduleOutboxPostRetry(context.Background(), item.ID, 1, time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	due, err := f.db.GetPostDeliveryOutboxItems(context.Background(), maxPostAttempts)
+	if err != nil || len(due) != 1 || due[0].ID != item.ID {
+		t.Fatalf("follow-up items = %+v %v, want the partially delivered item", due, err)
 	}
 
 	if err := f.w.processOne(context.Background(), got); err != nil {
@@ -432,6 +445,46 @@ func TestWorkerRetriesOnlyDeferredRecipients(t *testing.T) {
 	}
 	if got.Status != "sent" || strings.Join(got.RejectedRecipients, ",") != "bad@x" {
 		t.Fatalf("after retry: status=%s rejected=%v", got.Status, got.RejectedRecipients)
+	}
+	// The last delivery neither restarts nor re-runs the follow-up work.
+	if !got.SentCopyPending || got.PostAttempts != 1 {
+		t.Fatalf("follow-up after final delivery: pending=%v attempts=%d, want left as it was",
+			got.SentCopyPending, got.PostAttempts)
+	}
+}
+
+// A partial delivery starts the post-delivery work once: further partial
+// deliveries (another deferred recipient accepting) don't restart it.
+func TestWorkerPartialDeliveryStartsFollowUpOnce(t *testing.T) {
+	f := newWorkerFixture(t)
+	f.w.send = func(_ db.AccountWithSecret, _ *auth.Crypto, to []string, _ []byte) (Result, error) {
+		return Result{Deferred: to[1:]}, nil
+	}
+	item, err := f.db.CreateOutboxItem(context.Background(), f.accID, []byte("mime"), nil, []string{"a@x", "b@x", "c@x"}, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.w.processOne(context.Background(), item); err != nil {
+		t.Fatal(err)
+	}
+	f.w.bg.Wait()
+	got := f.get(t, item.ID)
+	if got.PostAttempts != 1 || !got.SentCopyPending {
+		t.Fatalf("first partial delivery: %+v", got)
+	}
+	if err := f.db.CompleteOutboxSentCopy(context.Background(), item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.w.processOne(context.Background(), f.get(t, item.ID)); err != nil {
+		t.Fatal(err)
+	}
+	f.w.bg.Wait()
+	got = f.get(t, item.ID)
+	if got.Status != "pending" || strings.Join(got.DeliveredTo, ",") != "a@x,b@x" || strings.Join(got.ToAddrs, ",") != "c@x" {
+		t.Fatalf("second partial delivery: %+v", got)
+	}
+	if got.SentCopyPending || got.PostAttempts != 1 || !got.FollowUpDone() {
+		t.Fatalf("follow-up restarted: pending=%v attempts=%d", got.SentCopyPending, got.PostAttempts)
 	}
 }
 
