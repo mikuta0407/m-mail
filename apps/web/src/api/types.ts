@@ -125,6 +125,16 @@ export interface SendRequest {
   original_uid?: number
   original_uid_validity?: number
   original_action?: 'reply' | 'forward'
+  /** Another copy of the draft to read the original from (without original_*). */
+  source_draft?: DraftSource
+}
+
+/** An earlier copy of a draft: by uid, or by message_id while uid is 0. */
+export interface DraftSource {
+  mailbox_id: string
+  uid: number
+  uid_validity?: number
+  message_id?: string
 }
 
 export interface SendResponse {
@@ -141,6 +151,15 @@ export interface OutboxItem {
   draft_saved?: boolean
   /** Recipients the SMTP server refused (delivered to the rest). */
   rejected_recipients?: string[]
+  /** Already delivered to while others are still being retried. */
+  delivered_to?: string[]
+  /** Still to be delivered to (while pending / sending). */
+  pending_recipients?: string[]
+  /**
+   * The work after the outcome is over: Sent copy stored, draft deleted,
+   * original flagged (after a failure: the Drafts copy saved).
+   */
+  post_delivery_done?: boolean
 }
 
 export interface DraftRequest {
@@ -158,6 +177,8 @@ export interface DraftRequest {
   original_uid?: number
   original_uid_validity?: number
   original_action?: 'reply' | 'forward'
+  /** The copy this draft replaces: without original_*, its original is kept. */
+  source_draft?: DraftSource
 }
 
 export interface DraftResponse {
