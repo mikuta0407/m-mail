@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -29,6 +30,11 @@ type Config struct {
 	// headers are trusted for the client IP (TRUSTED_PROXIES, comma-separated
 	// IPs or CIDRs). Empty = never trust these headers.
 	TrustedProxies []netip.Prefix
+	// TrustedOrigins lists extra origins (as host[:port]) whose cross-origin
+	// mutations pass the CSRF origin check (TRUSTED_ORIGINS, comma-separated
+	// hosts or origins). Needed when a reverse proxy rewrites the Host header,
+	// so the browser's Origin no longer matches the request host.
+	TrustedOrigins []string
 	// AllowPrivateMailHosts permits IMAP/SMTP hosts that resolve to
 	// loopback/private/link-local addresses (ALLOW_PRIVATE_MAIL_HOSTS).
 	// Default false: such hosts are rejected to prevent SSRF.
@@ -102,6 +108,12 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("TRUSTED_PROXIES: %w", err)
 	}
 	cfg.TrustedProxies = proxies
+
+	origins, err := parseOrigins(os.Getenv("TRUSTED_ORIGINS"))
+	if err != nil {
+		return nil, fmt.Errorf("TRUSTED_ORIGINS: %w", err)
+	}
+	cfg.TrustedOrigins = origins
 
 	secretHex := mustEnv("APP_SECRET_KEY")
 	key, err := decodeHexKey(secretHex, 32)
@@ -203,6 +215,43 @@ func parsePrefixes(s string) ([]netip.Prefix, error) {
 		}
 		addr = addr.Unmap()
 		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
+}
+
+// parseOrigins parses a comma-separated list of hosts ("mail.example.com",
+// "mail.example.com:8443") or origins ("https://mail.example.com") into the
+// host[:port] form gorilla/csrf compares against the Origin header's host.
+func parseOrigins(s string) ([]string, error) {
+	var out []string
+	for _, item := range strings.Split(s, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		raw := item
+		if !strings.Contains(raw, "://") {
+			raw = "https://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid origin %q: %w", item, err)
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return nil, fmt.Errorf("invalid origin %q: scheme must be http or https", item)
+		}
+		if u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("invalid origin %q: want a host or scheme://host[:port]", item)
+		}
+		host := strings.ToLower(u.Host)
+		// Browsers omit the default port from Origin.
+		if (u.Scheme == "https" && u.Port() == "443") || (u.Scheme == "http" && u.Port() == "80") {
+			host = strings.ToLower(u.Hostname())
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+		}
+		out = append(out, host)
 	}
 	return out, nil
 }

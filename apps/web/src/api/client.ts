@@ -77,11 +77,13 @@ export function handleUnauthorized(path: string): boolean {
   return true
 }
 
-// gorilla/csrf's default failure handler replies 403 with a plain-text body
-// like "Forbidden - CSRF token invalid" / "Forbidden - CSRF token not found
-// in request". Only these token failures are worth a retry with a fresh token
-// (origin/referer failures would fail again).
-const CSRF_TOKEN_FAILURE = /CSRF token/i
+// The server answers CSRF failures with 403 and code CSRF_INVALID (missing or
+// stale token: worth one retry with a fresh token) or CSRF_ORIGIN_INVALID
+// (Origin/Referer mismatch, which would fail again).
+async function isCSRFTokenFailure(res: Response): Promise<boolean> {
+  const body = await res.clone().json().catch(() => null)
+  return body?.code === 'CSRF_INVALID'
+}
 
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method ?? 'GET').toUpperCase()
@@ -99,8 +101,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   let res = await fetch(path, { ...init, headers })
 
   if (res.status === 403 && mutating) {
-    const text = await res.clone().text().catch(() => '')
-    if (CSRF_TOKEN_FAILURE.test(text)) {
+    if (await isCSRFTokenFailure(res)) {
       // The token is stale (e.g. the CSRF cookie was rotated or expired):
       // fetch a fresh one and retry exactly once.
       clearCSRFToken()

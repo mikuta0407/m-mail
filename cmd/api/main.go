@@ -106,6 +106,7 @@ func main() {
 		AccentColor:       cfg.AccentColor,
 		AllowRegistration: cfg.AllowRegistration,
 		TrustedProxies:    cfg.TrustedProxies,
+		TrustedOrigins:    cfg.TrustedOrigins,
 		MaxAccounts:       cfg.MaxAccountsPerUser,
 	})
 
