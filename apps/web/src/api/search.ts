@@ -41,6 +41,15 @@ export interface SearchResponse {
   failed_mailboxes?: string[]
 }
 
+/** The browser's IANA time zone (e.g. "Asia/Tokyo"), '' if unknown. */
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone ?? ''
+  } catch {
+    return ''
+  }
+}
+
 export function searchMessages(params: SearchParams): Promise<SearchResponse> {
   const q = new URLSearchParams()
   q.set('account_id', params.accountId)
@@ -53,5 +62,8 @@ export function searchMessages(params: SearchParams): Promise<SearchResponse> {
   if (params.before) q.set('before', params.before)
   if (params.offset != null) q.set('offset', String(params.offset))
   if (params.limit != null) q.set('limit', String(params.limit))
+  // since / before are local calendar days: the server needs the zone.
+  const tz = browserTimeZone()
+  if (tz) q.set('tz', tz)
   return apiFetch(`/api/search?${q.toString()}`)
 }

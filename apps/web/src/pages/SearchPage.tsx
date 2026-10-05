@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Box, Flex, Text, Button, TextField, Heading, Spinner,
   Badge, Separator, Callout,
@@ -30,6 +30,12 @@ function searchErrorMessage(error: unknown): string {
     return 'The account is not connected to the mail server. Try again later.'
   }
   return error instanceof Error ? error.message : 'please try again.'
+}
+
+/** Whether two search param sets are equal, regardless of their order. */
+function sameParams(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ka = Object.keys(a)
+  return ka.length === Object.keys(b).length && ka.every((k) => b[k] === a[k])
 }
 
 function formatDate(dateStr: string): string {
@@ -87,11 +93,29 @@ export default function SearchPage() {
   // Set default accountId when accounts load
   const effectiveAccountId = accountId || accounts[0]?.id || ''
 
-  const { data: mailboxes = [] } = useQuery({
+  const { data: mailboxes = [], isSuccess: mailboxesLoaded } = useQuery({
     queryKey: ['mailboxes', effectiveAccountId],
     queryFn: () => listMailboxes(effectiveAccountId),
     enabled: !!effectiveAccountId,
   })
+
+  // A folder (from the URL or a stale form) the account no longer has: the
+  // select would show "All folders" while searching the unknown id. Fall
+  // back to all folders for real, in the form and in the URL.
+  const unknownMailbox = mailboxesLoaded && !!mailboxId && !mailboxes.some((m) => m.id === mailboxId)
+  if (unknownMailbox) setMailboxId('')
+  const urlMailboxId = searchParams.get('mailbox_id') ?? ''
+  const unknownUrlMailbox = mailboxesLoaded && !!urlMailboxId &&
+    (searchParams.get('account_id') ?? '') === effectiveAccountId &&
+    !mailboxes.some((m) => m.id === urlMailboxId)
+  useEffect(() => {
+    if (!unknownUrlMailbox) return
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      next.delete('mailbox_id')
+      return next
+    }, { replace: true })
+  }, [unknownUrlMailbox, setSearchParams])
 
   // Folders of the searched account (may differ from the form's selection).
   const resultAccountId = submitted?.account_id ?? ''
@@ -103,7 +127,7 @@ export default function SearchPage() {
 
   const hasQuery = submitted && (submitted.q || submitted.from || submitted.subject || submitted.to || submitted.since || submitted.before)
 
-  const { data: results, isLoading, isError, error } = useQuery({
+  const { data: results, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['search', submitted],
     queryFn: () => searchMessages({
       accountId: submitted!.account_id,
@@ -120,6 +144,16 @@ export default function SearchPage() {
     enabled: !!hasQuery,
   })
 
+  // The searched folder is gone: refresh the folder list, which then drops
+  // the folder from the search (see unknownUrlMailbox).
+  const queryClient = useQueryClient()
+  const searchedGoneFolder = isAPIError(error, 'MAILBOX_NOT_FOUND')
+  useEffect(() => {
+    if (searchedGoneFolder && resultAccountId) {
+      queryClient.invalidateQueries({ queryKey: ['mailboxes', resultAccountId] })
+    }
+  }, [searchedGoneFolder, resultAccountId, queryClient])
+
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     const aid = effectiveAccountId
@@ -134,6 +168,12 @@ export default function SearchPage() {
     if (mailboxId) params.mailbox_id = mailboxId
     params.offset = '0'
     params.limit = String(SEARCH_PAGE_SIZE)
+    // The same search again: the URL (and so the query) doesn't change,
+    // run it anew instead.
+    if (submitted && sameParams(submitted, params)) {
+      if (hasQuery) void refetch()
+      return
+    }
     setSearchParams(params)
   }
 
@@ -292,6 +332,9 @@ export default function SearchPage() {
               <Text size="2" color="gray" style={{ display: 'block' }}>
                 {results.total === 0
                   ? '0 results'
+                  : results.results.length === 0
+                  // A page past the end (e.g. an old link): no range to show.
+                  ? `${results.total} results`
                   : `Showing ${results.offset + 1}-${results.offset + results.results.length} of ${results.total}`}
               </Text>
               <Flex gap="2">
@@ -315,7 +358,14 @@ export default function SearchPage() {
                 </Button>
               </Flex>
             </Flex>
-            {results.results.length === 0 ? (
+            {results.results.length === 0 && results.total > 0 ? (
+              <Flex align="center" gap="2">
+                <Text color="gray" size="2">No messages on this page.</Text>
+                <Button size="1" variant="ghost" onClick={() => handlePage(0)}>
+                  Go to the first page
+                </Button>
+              </Flex>
+            ) : results.results.length === 0 ? (
               <Text color="gray" size="2">No messages found.</Text>
             ) : (
               <Flex direction="column" gap="0">
