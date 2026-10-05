@@ -75,6 +75,18 @@ func TestSanitizeHTML_AllowsSafeFormatting(t *testing.T) {
 	}
 }
 
+func TestAttachmentDisposition(t *testing.T) {
+	if got := AttachmentDisposition("report.pdf"); got != "attachment; filename=report.pdf" {
+		t.Errorf("ascii: %q", got)
+	}
+	if got := AttachmentDisposition("報告書.pdf"); !strings.Contains(got, "filename*=utf-8''%E5%A0%B1") {
+		t.Errorf("non-ascii: %q, want RFC 2231 filename*", got)
+	}
+	if got := AttachmentDisposition(`a "quoted" name.txt`); got != `attachment; filename="a \"quoted\" name.txt"` {
+		t.Errorf("quoted: %q", got)
+	}
+}
+
 func TestSanitizeFilename(t *testing.T) {
 	cases := []struct {
 		input string
@@ -87,6 +99,9 @@ func TestSanitizeFilename(t *testing.T) {
 		{"file\x00name.txt", "filename.txt"},
 		{"", "attachment"},
 		{"   ", "attachment"},
+		{"invoice\u202efdp.exe", "invoicefdp.exe"},
+		{"a\u200bb\x7fc\u0085d.txt", "abcd.txt"},
+		{"報告書.pdf", "報告書.pdf"},
 	}
 	for _, tc := range cases {
 		got := SanitizeFilename(tc.input)

@@ -46,35 +46,44 @@ func (db *DB) ListSignatures(ctx context.Context, userID string) ([]Signature, e
 }
 
 func (db *DB) CreateSignature(ctx context.Context, userID, name, body string, isDefault bool) (Signature, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return Signature{}, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback()
+
 	if isDefault {
-		if _, err := db.ExecContext(ctx,
-			`UPDATE signatures SET is_default = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE user_id = ?`,
-			userID,
-		); err != nil {
-			return Signature{}, fmt.Errorf("clear defaults: %w", err)
+		if err := clearDefaultSignatures(ctx, tx, userID, ""); err != nil {
+			return Signature{}, err
 		}
 	}
 
-	row := db.QueryRowContext(ctx,
+	row := tx.QueryRowContext(ctx,
 		`INSERT INTO signatures (user_id, name, body, is_default)
 		 VALUES (?, ?, ?, ?)
 		 RETURNING id, user_id, name, body, is_default, created_at, updated_at`,
 		userID, name, body, boolToInt(isDefault),
 	)
-	return scanSignature(row)
+	s, err := scanSignature(row)
+	if err != nil {
+		return Signature{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Signature{}, fmt.Errorf("commit: %w", err)
+	}
+	return s, nil
 }
 
+// UpdateSignature updates a signature of the user. The default flag of the
+// user's other signatures is only cleared if the update itself succeeds.
 func (db *DB) UpdateSignature(ctx context.Context, userID, id, name, body string, isDefault bool) (Signature, error) {
-	if isDefault {
-		if _, err := db.ExecContext(ctx,
-			`UPDATE signatures SET is_default = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE user_id = ? AND id != ?`,
-			userID, id,
-		); err != nil {
-			return Signature{}, fmt.Errorf("clear defaults: %w", err)
-		}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return Signature{}, fmt.Errorf("begin: %w", err)
 	}
+	defer tx.Rollback()
 
-	row := db.QueryRowContext(ctx,
+	row := tx.QueryRowContext(ctx,
 		`UPDATE signatures SET name = ?, body = ?, is_default = ?,
 		  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
 		 WHERE id = ? AND user_id = ?
@@ -85,7 +94,31 @@ func (db *DB) UpdateSignature(ctx context.Context, userID, id, name, body string
 	if errors.Is(err, sql.ErrNoRows) {
 		return Signature{}, ErrNotFound
 	}
-	return s, err
+	if err != nil {
+		return Signature{}, err
+	}
+	if isDefault {
+		if err := clearDefaultSignatures(ctx, tx, userID, id); err != nil {
+			return Signature{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Signature{}, fmt.Errorf("commit: %w", err)
+	}
+	return s, nil
+}
+
+// clearDefaultSignatures unsets is_default on the user's signatures except
+// exceptID ("" = all).
+func clearDefaultSignatures(ctx context.Context, tx *sql.Tx, userID, exceptID string) error {
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE signatures SET is_default = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+		 WHERE user_id = ? AND id != ? AND is_default = 1`,
+		userID, exceptID,
+	); err != nil {
+		return fmt.Errorf("clear defaults: %w", err)
+	}
+	return nil
 }
 
 func (db *DB) DeleteSignature(ctx context.Context, userID, id string) error {

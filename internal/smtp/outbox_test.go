@@ -73,7 +73,7 @@ func newWorkerFixture(t *testing.T) *workerFixture {
 func (f *workerFixture) enqueue(t *testing.T, draftMailboxID string, draftUID uint32) db.OutboxItem {
 	t.Helper()
 	item, err := f.db.CreateOutboxItemWithDraft(context.Background(), f.accID,
-		[]byte("mime"), nil, []string{"to@example.com"}, "s", draftMailboxID, draftUID)
+		[]byte("mime"), nil, []string{"to@example.com"}, "s", draftMailboxID, draftUID, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

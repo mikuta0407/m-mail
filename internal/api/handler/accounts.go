@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -22,6 +23,10 @@ type AccountHandler struct {
 	sessions *auth.SessionStore
 	crypto   *auth.Crypto
 	manager  *imappkg.AccountManager
+
+	// MaxAccounts limits the mail accounts per user (<= 0: unlimited).
+	// Every account keeps IMAP connections and goroutines running.
+	MaxAccounts int
 
 	// lifecycleMu serialises bringing the manager in line with the DB
 	// (see syncManager), so a create/update racing a delete can never leave
@@ -57,6 +62,18 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error(), "BAD_REQUEST")
 		return
 	}
+	// Checked again atomically on insert; this saves the connection tests.
+	if h.MaxAccounts > 0 {
+		n, err := h.db.CountAccounts(r.Context(), userID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+		if n >= h.MaxAccounts {
+			writeAccountLimitReached(w, h.MaxAccounts)
+			return
+		}
+	}
 
 	// Verify IMAP credentials before saving
 	if err := imappkg.TestConnection(
@@ -82,7 +99,11 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	req.EncryptedSecret = encrypted
 
-	account, err := h.db.CreateAccount(r.Context(), userID, req)
+	account, err := h.db.CreateAccountLimited(r.Context(), userID, req, h.MaxAccounts)
+	if errors.Is(err, db.ErrAccountLimitReached) {
+		writeAccountLimitReached(w, h.MaxAccounts)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
@@ -93,6 +114,11 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 	h.syncManager(account.ID)
 
 	writeJSON(w, http.StatusCreated, account)
+}
+
+func writeAccountLimitReached(w http.ResponseWriter, max int) {
+	writeError(w, http.StatusConflict,
+		fmt.Sprintf("you can register up to %d mail accounts", max), "ACCOUNT_LIMIT_REACHED")
 }
 
 // PUT /api/accounts/:accountID
@@ -180,20 +206,57 @@ func serverSettingsChanged(cur db.Account, req db.UpdateAccountParams) bool {
 }
 
 // POST /api/accounts/test-connection
+//
+// With account_id and an empty password, the account's stored password is
+// used, as long as the server settings match the stored ones (it must never
+// be sent anywhere else).
 func (h *AccountHandler) TestConnection(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
 	var req struct {
-		IMAPHost string `json:"imap_host"`
-		IMAPPort int    `json:"imap_port"`
-		IMAPTLS  string `json:"imap_tls"`
-		SMTPHost string `json:"smtp_host"`
-		SMTPPort int    `json:"smtp_port"`
-		SMTPTLS  string `json:"smtp_tls"`
-		Username string `json:"username"`
-		Password string `json:"password"`
+		AccountID string `json:"account_id"`
+		IMAPHost  string `json:"imap_host"`
+		IMAPPort  int    `json:"imap_port"`
+		IMAPTLS   string `json:"imap_tls"`
+		SMTPHost  string `json:"smtp_host"`
+		SMTPPort  int    `json:"smtp_port"`
+		SMTPTLS   string `json:"smtp_tls"`
+		Username  string `json:"username"`
+		Password  string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body", "BAD_REQUEST")
 		return
+	}
+	if req.Password == "" && req.AccountID != "" {
+		current, err := h.db.GetAccount(r.Context(), userID, req.AccountID)
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "account not found", "NOT_FOUND")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+		if serverSettingsChanged(current, db.UpdateAccountParams{
+			IMAPHost: req.IMAPHost, IMAPPort: req.IMAPPort, IMAPTLS: req.IMAPTLS,
+			SMTPHost: req.SMTPHost, SMTPPort: req.SMTPPort, SMTPTLS: req.SMTPTLS,
+			Username: req.Username,
+		}) {
+			writeError(w, http.StatusBadRequest,
+				"password is required when changing server, port, TLS or username settings", "PASSWORD_REQUIRED")
+			return
+		}
+		full, err := h.db.GetAccountWithSecret(r.Context(), current.ID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+		password, err := h.crypto.Decrypt(full.EncryptedSecret)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+		req.Password = string(password)
 	}
 	if err := imappkg.TestConnection(
 		req.IMAPHost, portStr(req.IMAPPort), req.IMAPTLS,

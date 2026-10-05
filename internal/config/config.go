@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"strconv"
@@ -31,6 +33,12 @@ type Config struct {
 	// loopback/private/link-local addresses (ALLOW_PRIVATE_MAIL_HOSTS).
 	// Default false: such hosts are rejected to prevent SSRF.
 	AllowPrivateMailHosts bool
+	// MaxAccountsPerUser limits the mail accounts each user can add
+	// (MAX_ACCOUNTS_PER_USER, default 3; 0 = unlimited).
+	MaxAccountsPerUser int
+	// MaxMessageSize is the largest message (bytes) the server loads to
+	// display or download it (MAX_MESSAGE_SIZE_MB, default 50).
+	MaxMessageSize int64
 }
 
 func Load() (*Config, error) {
@@ -42,6 +50,27 @@ func Load() (*Config, error) {
 		AppName:     getEnv("APP_NAME", "m-mail"),
 		AccentColor: getEnv("ACCENT_COLOR", "blue"),
 	}
+
+	switch strings.ToLower(cfg.LogLevel) {
+	case "debug", "info", "warn", "error":
+	default:
+		return nil, fmt.Errorf("LOG_LEVEL: must be debug, info, warn or error, got %q", cfg.LogLevel)
+	}
+
+	maxAccounts, err := getNonNegativeInt("MAX_ACCOUNTS_PER_USER", 3)
+	if err != nil {
+		return nil, err
+	}
+	cfg.MaxAccountsPerUser = maxAccounts
+
+	maxMessageMB, err := getNonNegativeInt("MAX_MESSAGE_SIZE_MB", 50)
+	if err != nil {
+		return nil, err
+	}
+	if maxMessageMB == 0 {
+		return nil, fmt.Errorf("MAX_MESSAGE_SIZE_MB: must be at least 1")
+	}
+	cfg.MaxMessageSize = int64(maxMessageMB) << 20
 
 	if v := os.Getenv("ALLOW_PRIVATE_MAIL_HOSTS"); v != "" {
 		b, err := strconv.ParseBool(v)
@@ -114,7 +143,32 @@ func decodeHexKey(s string, expectedLen int) ([]byte, error) {
 	if len(b) != expectedLen {
 		return nil, fmt.Errorf("expected %d bytes, got %d", expectedLen, len(b))
 	}
+	// Reject keys that are obviously placeholders (such as the all-zero
+	// values in .env.example), which would make secrets and sessions
+	// trivially forgeable.
+	if bytes.Count(b, b[:1]) == len(b) {
+		return nil, fmt.Errorf("key consists of a single repeated byte; generate one with `openssl rand -hex %d`", expectedLen)
+	}
 	return b, nil
+}
+
+func getNonNegativeInt(key string, defaultVal int) (int, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultVal, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s: must be a non-negative integer, got %q", key, v)
+	}
+	return n, nil
+}
+
+// SlogLevel returns LogLevel as a slog.Level (validated by Load).
+func (c *Config) SlogLevel() slog.Level {
+	var l slog.Level
+	_ = l.UnmarshalText([]byte(c.LogLevel))
+	return l
 }
 
 // parsePrefixes parses a comma-separated list of IPs and CIDRs.

@@ -336,7 +336,7 @@ func TestSortedUIDsLocalFallbackUsesCache(t *testing.T) {
 
 	c := NewClient(s.host, s.port, "none", testUser, testPass)
 	defer c.Close()
-	headers, total, err := FetchHeaders(context.Background(), c, "INBOX", 1, 50, "subject", "asc")
+	headers, total, _, err := FetchHeaders(context.Background(), c, "INBOX", 1, 50, "subject", "asc")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestSortedUIDsLocalFallbackUsesCache(t *testing.T) {
 	}
 
 	appendMsg(t, a, "aardvark")
-	headers, _, err = FetchHeaders(context.Background(), c, "INBOX", 1, 50, "subject", "desc")
+	headers, _, _, err = FetchHeaders(context.Background(), c, "INBOX", 1, 50, "subject", "desc")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +396,7 @@ func TestDeleteMessageExpungesOnlyTarget(t *testing.T) {
 
 	c := NewClient(s.host, s.port, "none", testUser, testPass)
 	defer c.Close()
-	if err := DeleteMessage(context.Background(), c, "INBOX", 2); err != nil {
+	if err := DeleteMessage(context.Background(), c, "INBOX", 2, 0); err != nil {
 		t.Fatal(err)
 	}
 	if n := inboxCount(t, a); n != 1 {
@@ -414,13 +414,13 @@ func TestDeleteMessageWithoutUIDPlusRefusesExpunge(t *testing.T) {
 
 	c := NewClient(s.host, s.port, "none", testUser, testPass)
 	defer c.Close()
-	if err := DeleteMessage(context.Background(), c, "INBOX", 2); !errors.Is(err, ErrNoSafeExpunge) {
+	if err := DeleteMessage(context.Background(), c, "INBOX", 2, 0); !errors.Is(err, ErrNoSafeExpunge) {
 		t.Fatalf("err = %v, want ErrNoSafeExpunge", err)
 	}
 	if n := inboxCount(t, a); n != 2 {
 		t.Fatalf("INBOX has %d messages, want 2 (nothing expunged)", n)
 	}
-	if err := MoveMessage(context.Background(), c, "INBOX", "INBOX", 2); !errors.Is(err, ErrNoSafeExpunge) {
+	if err := MoveMessage(context.Background(), c, "INBOX", "INBOX", 2, 0); !errors.Is(err, ErrNoSafeExpunge) {
 		t.Fatalf("move err = %v, want ErrNoSafeExpunge", err)
 	}
 }

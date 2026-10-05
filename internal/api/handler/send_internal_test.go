@@ -3,10 +3,13 @@ package handler
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/emersion/go-message/mail"
+	"github.com/go-chi/chi/v5"
 
 	dbpkg "github.com/mikuta0407/m-mail/db"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
@@ -117,6 +120,75 @@ func TestIsDraftsMailbox(t *testing.T) {
 	}
 	if h.isDraftsMailbox(ctx, mine.ID, "no-such-id") {
 		t.Error("unknown mailbox accepted")
+	}
+}
+
+// Draft update/delete expunge without Trash, so they must refuse any
+// mailbox but the account's Drafts.
+func TestResolveMailboxForDraftRejectsOtherMailboxes(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.New(":memory:", dbpkg.Migrations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	user, _ := database.CreateUser(ctx, "me@example.com", "pw")
+	acc, err := database.CreateAccount(ctx, user.ID, db.CreateAccountParams{
+		IMAPHost: "imap.example.com", IMAPPort: 993, IMAPTLS: "tls",
+		SMTPHost: "smtp.example.com", SMTPPort: 587, SMTPTLS: "starttls",
+		Username: "me@example.com", EncryptedSecret: []byte("enc"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbox, _ := database.UpsertMailbox(ctx, acc.ID, db.MailboxUpsertParams{Name: "INBOX"})
+	_, _ = database.UpsertMailbox(ctx, acc.ID, db.MailboxUpsertParams{Name: "Drafts", Attributes: []string{`\Drafts`}})
+
+	h := &SendHandler{db: database}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/api/drafts/"+inbox.ID+"/1", nil)
+	if _, _, ok := h.resolveMailboxForDraft(rec, req, user.ID, inbox.ID); ok {
+		t.Fatal("INBOX accepted as a draft mailbox")
+	}
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "NOT_DRAFTS_MAILBOX") {
+		t.Fatalf("status %d body %s", rec.Code, rec.Body)
+	}
+}
+
+func TestParseUIDRejectsZero(t *testing.T) {
+	for uid, wantOK := range map[string]bool{"0": false, "1": true, "-1": false, "4294967296": false, "x": false} {
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("uid", uid)
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+		if _, ok := parseUID(httptest.NewRecorder(), req); ok != wantOK {
+			t.Errorf("parseUID(%q) ok = %v, want %v", uid, ok, wantOK)
+		}
+	}
+}
+
+func TestValidFlag(t *testing.T) {
+	for flag, want := range map[string]bool{
+		`\Seen`: true, `\flagged`: true, "$Label1": true, "Junk": true,
+		`\Recent`: false, `\Custom`: false, "a b": false, "": false, "x(y": false, "日本": false,
+	} {
+		if got := validFlag(flag); got != want {
+			t.Errorf("validFlag(%q) = %v, want %v", flag, got, want)
+		}
+	}
+}
+
+// The Message-ID must use the sender's domain, not the server's hostname.
+func TestComposeMIME_MessageIDUsesSenderDomain(t *testing.T) {
+	msg, err := composeMIME(db.Account{EmailAddress: "a@example.org"},
+		mustRecipients(t, []string{"b@example.com"}, nil, nil), "Hi", "body", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := readHeader(t, msg.Deliver)
+	id, err := h.MessageID()
+	if err != nil || !strings.HasSuffix(id, "@example.org") {
+		t.Fatalf("Message-ID = %q (%v), want ...@example.org", id, err)
 	}
 }
 

@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,19 +41,22 @@ type addressInfo struct {
 }
 
 type messageListResponse struct {
-	Messages []imappkg.MessageHeader `json:"messages"`
-	Total    int                     `json:"total"`
-	Page     int                     `json:"page"`
-	PageSize int                     `json:"page_size"`
+	Messages    []imappkg.MessageHeader `json:"messages"`
+	Total       int                     `json:"total"`
+	Page        int                     `json:"page"`
+	PageSize    int                     `json:"page_size"`
+	UIDValidity uint32                  `json:"uid_validity"`
 }
 
 type messageDetailResponse struct {
 	UID         uint32               `json:"uid"`
+	UIDValidity uint32               `json:"uid_validity"`
 	Flags       []string             `json:"flags"`
 	Subject     string               `json:"subject"`
 	From        []addressInfo        `json:"from"`
 	To          []addressInfo        `json:"to"`
 	CC          []addressInfo        `json:"cc"`
+	BCC         []addressInfo        `json:"bcc"`
 	ReplyTo     []addressInfo        `json:"reply_to"`
 	Date        time.Time            `json:"date"`
 	TextBody    string               `json:"text_body,omitempty"`
@@ -82,9 +87,9 @@ func (h *MessageHandler) List(w http.ResponseWriter, r *http.Request) {
 	sortDir := r.URL.Query().Get("dir")
 	const pageSize = 50
 
-	headers, total, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, page, pageSize, sortField, sortDir)
+	headers, total, uidValidity, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, page, pageSize, sortField, sortDir)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "fetch failed: "+err.Error(), "FETCH_ERROR")
+		writeIMAPError(w, "list messages", err)
 		return
 	}
 
@@ -94,10 +99,11 @@ func (h *MessageHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, messageListResponse{
-		Messages: headers,
-		Total:    total,
-		Page:     page,
-		PageSize: pageSize,
+		Messages:    headers,
+		Total:       total,
+		Page:        page,
+		PageSize:    pageSize,
+		UIDValidity: uidValidity,
 	})
 }
 
@@ -105,11 +111,13 @@ func (h *MessageHandler) List(w http.ResponseWriter, r *http.Request) {
 func (h *MessageHandler) Get(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	mailboxID := chi.URLParam(r, "mailboxID")
-	uidStr := chi.URLParam(r, "uid")
 
-	uid, err := strconv.ParseUint(uidStr, 10, 32)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+	uid, ok := parseUID(w, r)
+	if !ok {
+		return
+	}
+	uidValidity, ok := parseUIDValidity(w, r)
+	if !ok {
 		return
 	}
 
@@ -118,13 +126,13 @@ func (h *MessageHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, flags, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uint32(uid))
+	fetched, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uid, uidValidity)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "message not found", "NOT_FOUND")
+		writeIMAPError(w, "fetch message", err)
 		return
 	}
 
-	parsed, err := mimepkg.Parse(raw)
+	parsed, err := mimepkg.Parse(fetched.Raw)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "parse failed", "PARSE_ERROR")
 		return
@@ -136,12 +144,14 @@ func (h *MessageHandler) Get(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := messageDetailResponse{
-		UID:         uint32(uid),
-		Flags:       flags,
+		UID:         uid,
+		UIDValidity: fetched.UIDValidity,
+		Flags:       fetched.Flags,
 		Subject:     parsed.Subject,
 		From:        toAddressInfos(parsed.From),
 		To:          toAddressInfos(parsed.To),
 		CC:          toAddressInfos(parsed.CC),
+		BCC:         toAddressInfos(parsed.BCC),
 		ReplyTo:     toAddressInfos(parsed.ReplyTo),
 		Date:        parsed.Date,
 		TextBody:    parsed.TextBody,
@@ -162,12 +172,14 @@ func (h *MessageHandler) Get(w http.ResponseWriter, r *http.Request) {
 func (h *MessageHandler) AttachmentGet(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	mailboxID := chi.URLParam(r, "mailboxID")
-	uidStr := chi.URLParam(r, "uid")
 	partID := chi.URLParam(r, "partID")
 
-	uid, err := strconv.ParseUint(uidStr, 10, 32)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+	uid, ok := parseUID(w, r)
+	if !ok {
+		return
+	}
+	uidValidity, ok := parseUIDValidity(w, r)
+	if !ok {
 		return
 	}
 
@@ -176,44 +188,35 @@ func (h *MessageHandler) AttachmentGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := imappkg.FetchPartRaw(r.Context(), client, mailbox.Name, uint32(uid))
+	fetched, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uid, uidValidity)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "message not found", "NOT_FOUND")
+		writeIMAPError(w, "fetch attachment", err)
 		return
 	}
 
-	data, _, err := mimepkg.GetPart(raw, partID)
+	part, err := mimepkg.GetPart(fetched.Raw, partID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "part not found", "NOT_FOUND")
 		return
 	}
-
-	// Derive filename from parsed attachment metadata
 	filename := "attachment"
-	parsed, parseErr := mimepkg.Parse(raw)
-	if parseErr == nil {
-		for _, att := range parsed.Attachments {
-			if att.PartID == partID && att.Filename != "" {
-				filename = mimepkg.SanitizeFilename(att.Filename)
-				break
-			}
-		}
+	if part.Filename != "" {
+		filename = mimepkg.SanitizeFilename(part.Filename)
 	}
 
 	// Force safe Content-Type and prevent MIME sniffing
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Content-Disposition", mimepkg.AttachmentDisposition(filename))
+	w.Header().Set("Content-Length", strconv.Itoa(len(part.Data)))
 	w.WriteHeader(http.StatusOK)
-	w.Write(data)
+	w.Write(part.Data)
 }
 
 // GET /api/mailboxes/:mailboxID/messages/:uid/inline/:cid
 func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	mailboxID := chi.URLParam(r, "mailboxID")
-	uidStr := chi.URLParam(r, "uid")
 	// chi matches on the raw (escaped) path when one exists, so the param can
 	// still be percent-encoded — e.g. "@", present in nearly every CID.
 	cid, err := url.PathUnescape(chi.URLParam(r, "cid"))
@@ -222,9 +225,12 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	uid, err := strconv.ParseUint(uidStr, 10, 32)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+	uid, ok := parseUID(w, r)
+	if !ok {
+		return
+	}
+	uidValidity, ok := parseUIDValidity(w, r)
+	if !ok {
 		return
 	}
 
@@ -233,13 +239,13 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := imappkg.FetchPartRaw(r.Context(), client, mailbox.Name, uint32(uid))
+	fetched, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uid, uidValidity)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "message not found", "NOT_FOUND")
+		writeIMAPError(w, "fetch inline part", err)
 		return
 	}
 
-	data, ct, err := mimepkg.GetPartByCID(raw, cid)
+	data, ct, err := mimepkg.GetPartByCID(fetched.Raw, cid)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "inline not found", "NOT_FOUND")
 		return
@@ -275,11 +281,13 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 func (h *MessageHandler) Move(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	mailboxID := chi.URLParam(r, "mailboxID")
-	uidStr := chi.URLParam(r, "uid")
 
-	uid, err := strconv.ParseUint(uidStr, 10, 32)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+	uid, ok := parseUID(w, r)
+	if !ok {
+		return
+	}
+	uidValidity, ok := parseUIDValidity(w, r)
+	if !ok {
 		return
 	}
 
@@ -308,12 +316,86 @@ func (h *MessageHandler) Move(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := imappkg.MoveMessage(r.Context(), client, srcMailbox.Name, dstMailbox.Name, uint32(uid)); err != nil {
-		writeError(w, http.StatusInternalServerError, "move failed: "+err.Error(), "MOVE_ERROR")
+	if err := imappkg.MoveMessage(r.Context(), client, srcMailbox.Name, dstMailbox.Name, uid, uidValidity); err != nil {
+		writeIMAPError(w, "move message", err)
+		return
+	}
+	h.refreshUnread(r.Context(), userID, client, srcMailbox)
+	h.refreshUnread(r.Context(), userID, client, dstMailbox)
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// DELETE /api/mailboxes/:mailboxID/messages/:uid[?permanent=1]
+//
+// Moves the message to the account's Trash. A message already in Trash (or
+// in an account without one) is removed permanently, which requires
+// permanent=1; without it the client gets CONFIRM_PERMANENT_DELETE so it can
+// ask the user first.
+func (h *MessageHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	mailboxID := chi.URLParam(r, "mailboxID")
+
+	uid, ok := parseUID(w, r)
+	if !ok {
+		return
+	}
+	uidValidity, ok := parseUIDValidity(w, r)
+	if !ok {
+		return
+	}
+	permanent := r.URL.Query().Get("permanent") == "1"
+
+	mailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
+	if !ok {
 		return
 	}
 
-	w.WriteHeader(http.StatusNoContent)
+	trashName, err := imappkg.FindSpecialMailbox(r.Context(), h.db, mailbox.AccountID, `\Trash`)
+	if err != nil && !errors.Is(err, imappkg.ErrSpecialMailboxNotFound) {
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
+	if err == nil && trashName != mailbox.Name {
+		trash, err := h.db.GetMailboxByName(r.Context(), mailbox.AccountID, trashName)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+		if err := imappkg.MoveMessage(r.Context(), client, mailbox.Name, trash.Name, uid, uidValidity); err != nil {
+			writeIMAPError(w, "move message to trash", err)
+			return
+		}
+		h.refreshUnread(r.Context(), userID, client, mailbox)
+		h.refreshUnread(r.Context(), userID, client, trash)
+		writeJSON(w, http.StatusOK, map[string]string{"result": "trashed", "target_mailbox_id": trash.ID})
+		return
+	}
+
+	if !permanent {
+		writeError(w, http.StatusConflict, "the message will be deleted permanently", "CONFIRM_PERMANENT_DELETE")
+		return
+	}
+	if err := imappkg.DeleteMessage(r.Context(), client, mailbox.Name, uid, uidValidity); err != nil {
+		writeIMAPError(w, "delete message", err)
+		return
+	}
+	h.refreshUnread(r.Context(), userID, client, mailbox)
+	writeJSON(w, http.StatusOK, map[string]string{"result": "deleted"})
+}
+
+// refreshUnread re-reads a mailbox's unread count, caches it and notifies
+// the user's clients. Failures only leave the cached count stale.
+func (h *MessageHandler) refreshUnread(ctx context.Context, userID string, client *imappkg.Client, mailbox db.Mailbox) {
+	unseen, err := imappkg.FetchUnseenCount(ctx, client, mailbox.Name)
+	if err != nil {
+		return
+	}
+	_ = h.db.UpdateUnreadCount(ctx, mailbox.ID, unseen)
+	h.broker.Publish(userID, notify.Event{
+		Type: notify.EventUnreadCount,
+		Data: notify.UnreadCountData{MailboxID: mailbox.ID, UnreadCount: uint32(unseen)},
+	})
 }
 
 // POST /api/mailboxes/:mailboxID/sync
@@ -327,8 +409,8 @@ func (h *MessageHandler) Sync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Re-fetch latest headers and update unread count.
-	if _, _, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, 1, 1, "date", "desc"); err != nil {
-		writeError(w, http.StatusInternalServerError, "sync failed: "+err.Error(), "SYNC_ERROR")
+	if _, _, _, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, 1, 1, "date", "desc"); err != nil {
+		writeIMAPError(w, "sync mailbox", err)
 		return
 	}
 	if unseen, err := imappkg.FetchUnseenCount(r.Context(), client, mailbox.Name); err == nil {
@@ -348,7 +430,7 @@ func (h *MessageHandler) MarkAllRead(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := imappkg.MarkAllRead(r.Context(), client, mailbox.Name); err != nil {
-		writeError(w, http.StatusInternalServerError, "mark all read failed: "+err.Error(), "MARK_ALL_READ_ERROR")
+		writeIMAPError(w, "mark all read", err)
 		return
 	}
 
@@ -363,11 +445,13 @@ func (h *MessageHandler) MarkAllRead(w http.ResponseWriter, r *http.Request) {
 func (h *MessageHandler) RawGet(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	mailboxID := chi.URLParam(r, "mailboxID")
-	uidStr := chi.URLParam(r, "uid")
 
-	uid, err := strconv.ParseUint(uidStr, 10, 32)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+	uid, ok := parseUID(w, r)
+	if !ok {
+		return
+	}
+	uidValidity, ok := parseUIDValidity(w, r)
+	if !ok {
 		return
 	}
 
@@ -376,16 +460,17 @@ func (h *MessageHandler) RawGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, _, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uint32(uid))
+	fetched, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uid, uidValidity)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "message not found", "NOT_FOUND")
+		writeIMAPError(w, "fetch raw message", err)
 		return
 	}
+	raw := fetched.Raw
 
-	// Build a safe filename from the subject
+	// Build a safe filename from the subject (only the header is needed).
 	filename := "message.eml"
-	if parsed, parseErr := mimepkg.Parse(raw); parseErr == nil && parsed.Subject != "" {
-		filename = mimepkg.SanitizeFilename(parsed.Subject) + ".eml"
+	if subject := mimepkg.Subject(raw); subject != "" {
+		filename = mimepkg.SanitizeFilename(subject) + ".eml"
 	}
 
 	// ?source=1 → serve as text/plain for in-browser source view
@@ -398,7 +483,7 @@ func (h *MessageHandler) RawGet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "message/rfc822")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
+	w.Header().Set("Content-Disposition", mimepkg.AttachmentDisposition(filename))
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
@@ -409,11 +494,13 @@ func (h *MessageHandler) RawGet(w http.ResponseWriter, r *http.Request) {
 func (h *MessageHandler) FlagsUpdate(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	mailboxID := chi.URLParam(r, "mailboxID")
-	uidStr := chi.URLParam(r, "uid")
 
-	uid, err := strconv.ParseUint(uidStr, 10, 32)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid uid", "BAD_REQUEST")
+	uid, ok := parseUID(w, r)
+	if !ok {
+		return
+	}
+	uidValidity, ok := parseUIDValidity(w, r)
+	if !ok {
 		return
 	}
 
@@ -425,6 +512,16 @@ func (h *MessageHandler) FlagsUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body", "BAD_REQUEST")
 		return
 	}
+	if len(req.Add)+len(req.Remove) > maxFlagsPerRequest {
+		writeError(w, http.StatusBadRequest, "too many flags", "BAD_REQUEST")
+		return
+	}
+	for _, f := range append(slices.Clone(req.Add), req.Remove...) {
+		if !validFlag(f) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid flag: %q", f), "BAD_REQUEST")
+			return
+		}
+	}
 
 	mailbox, client, ok := h.resolveMailbox(w, r, userID, mailboxID)
 	if !ok {
@@ -434,9 +531,9 @@ func (h *MessageHandler) FlagsUpdate(w http.ResponseWriter, r *http.Request) {
 	addFlags := stringsToFlags(req.Add)
 	removeFlags := stringsToFlags(req.Remove)
 
-	currentFlags, err := imappkg.StoreAndFetchFlags(r.Context(), client, mailbox.Name, uint32(uid), addFlags, removeFlags)
+	currentFlags, err := imappkg.StoreAndFetchFlags(r.Context(), client, mailbox.Name, uid, uidValidity, addFlags, removeFlags)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "store flags failed: "+err.Error(), "STORE_ERROR")
+		writeIMAPError(w, "store flags", err)
 		return
 	}
 
@@ -454,7 +551,7 @@ func (h *MessageHandler) FlagsUpdate(w http.ResponseWriter, r *http.Request) {
 		Type: notify.EventFlagsUpdate,
 		Data: notify.FlagsUpdatedData{
 			MailboxID: mailboxID,
-			UID:       uint32(uid),
+			UID:       uid,
 			Flags:     currentFlags,
 		},
 	})

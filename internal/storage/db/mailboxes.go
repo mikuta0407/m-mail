@@ -58,6 +58,16 @@ func (db *DB) UpdateUIDValidity(ctx context.Context, mailboxID string, uidValidi
 	return err
 }
 
+// ResetMailboxUIDs records a new UIDVALIDITY together with the last UID the
+// filter pass has handled: UIDs cached under the old UIDVALIDITY are void.
+func (db *DB) ResetMailboxUIDs(ctx context.Context, mailboxID string, uidValidity, lastUID int64) error {
+	_, err := db.ExecContext(ctx,
+		`UPDATE mailboxes SET uid_validity = ?, last_uid = ? WHERE id = ?`,
+		uidValidity, lastUID, mailboxID,
+	)
+	return err
+}
+
 // ListMailboxes returns all mailboxes for the given account.
 func (db *DB) ListMailboxes(ctx context.Context, accountID string) ([]Mailbox, error) {
 	rows, err := db.QueryContext(ctx, `

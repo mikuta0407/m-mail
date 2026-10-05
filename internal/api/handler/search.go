@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +28,7 @@ type searchResultItem struct {
 	MailboxName string            `json:"mailbox_name"`
 	AccountID   string            `json:"account_id"`
 	UID         uint32            `json:"uid"`
+	UIDValidity uint32            `json:"uid_validity"`
 	Subject     string            `json:"subject"`
 	From        []imappkg.Address `json:"from"`
 	To          []imappkg.Address `json:"to"`
@@ -38,6 +41,10 @@ type searchResultItem struct {
 const (
 	defaultSearchLimit = 50
 	maxSearchLimit     = 100
+	// maxSearchOffset bounds paging: every page re-fetches offset+limit
+	// candidates from each mailbox, so deep pages get expensive. Users are
+	// expected to refine the search instead.
+	maxSearchOffset = 1000
 )
 
 // Search handles GET /api/search
@@ -58,6 +65,11 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	}
 	if limit > maxSearchLimit {
 		limit = maxSearchLimit
+	}
+	if offset > maxSearchOffset {
+		writeError(w, http.StatusBadRequest,
+			fmt.Sprintf("offset must not exceed %d; refine the search", maxSearchOffset), "BAD_REQUEST")
+		return
 	}
 
 	// Verify user owns this account
@@ -124,7 +136,7 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	total := 0
 	candidateLimit := offset + limit
 	for _, mb := range mailboxes {
-		headers, mailboxTotal, err := imappkg.SearchMessages(r.Context(), client, mb.Name, crit, imappkg.SearchOptions{Limit: candidateLimit})
+		headers, mailboxTotal, uidValidity, err := imappkg.SearchMessages(r.Context(), client, mb.Name, crit, imappkg.SearchOptions{Limit: candidateLimit})
 		if err != nil {
 			// Skip mailboxes that fail (e.g. not selectable)
 			continue
@@ -136,6 +148,7 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 				MailboxName: mb.Name,
 				AccountID:   accountID,
 				UID:         h.UID,
+				UIDValidity: uidValidity,
 				Subject:     h.Subject,
 				From:        h.From,
 				To:          h.To,
@@ -148,11 +161,7 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Sort all results by date desc
-	for i := 1; i < len(results); i++ {
-		for j := i; j > 0 && results[j].Date.After(results[j-1].Date); j-- {
-			results[j], results[j-1] = results[j-1], results[j]
-		}
-	}
+	sort.SliceStable(results, func(i, j int) bool { return results[i].Date.After(results[j].Date) })
 
 	if results == nil {
 		results = []searchResultItem{}
@@ -171,7 +180,7 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 		"total":    total,
 		"offset":   offset,
 		"limit":    limit,
-		"has_more": offset+len(results) < total,
+		"has_more": offset+len(results) < total && offset+limit <= maxSearchOffset,
 	})
 }
 

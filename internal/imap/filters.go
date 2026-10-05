@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/textproto"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,12 +40,15 @@ type FilterMoveResult struct {
 	UID             uint32
 }
 
-func RunFilterLoop(ctx context.Context, accountID, userID string, client *Client, database *db.DB, broker *notify.Broker) {
+// RunFilterLoop periodically applies the account's filters to new mail.
+// Mailboxes for which skip returns true are left out: their IDLE loop
+// already filters new mail as it arrives (skip may be nil).
+func RunFilterLoop(ctx context.Context, accountID, userID string, client *Client, database *db.DB, broker *notify.Broker, skip func(mailboxID string) bool) {
 	ticker := time.NewTicker(filterPollInterval)
 	defer ticker.Stop()
 
 	for {
-		if err := ApplyAccountFilters(ctx, accountID, userID, client, database, broker); err != nil {
+		if err := ApplyAccountFilters(ctx, accountID, userID, client, database, broker, skip); err != nil {
 			slog.Warn("imap: filter pass failed", "account", accountID, "error", err)
 		}
 
@@ -56,7 +60,7 @@ func RunFilterLoop(ctx context.Context, accountID, userID string, client *Client
 	}
 }
 
-func ApplyAccountFilters(ctx context.Context, accountID, userID string, client *Client, database *db.DB, broker *notify.Broker) error {
+func ApplyAccountFilters(ctx context.Context, accountID, userID string, client *Client, database *db.DB, broker *notify.Broker, skip func(mailboxID string) bool) error {
 	filters, err := database.ListEnabledFiltersForAccount(ctx, accountID)
 	if err != nil {
 		return err
@@ -77,39 +81,64 @@ func ApplyAccountFilters(ctx context.Context, accountID, userID string, client *
 	sourceIDs := sourceMailboxIDs(filters)
 	for _, sourceID := range sourceIDs {
 		sourceMailbox, ok := mailboxByID[sourceID]
-		if !ok {
+		if !ok || (skip != nil && skip(sourceID)) {
 			continue
 		}
-		candidates, latestUID, err := FetchFilterCandidates(ctx, client, sourceMailbox.Name, sourceMailbox.LastUID, maxFilterCandidatesBatch)
+		batch, err := FetchFilterCandidates(ctx, client, sourceMailbox.Name, sourceMailbox.LastUID, uint32(sourceMailbox.UIDValidity), maxFilterCandidatesBatch)
 		if err != nil {
 			slog.Warn("imap: fetch filter candidates failed", "mailbox", sourceMailbox.Name, "error", err)
 			continue
 		}
-		for _, candidate := range candidates {
-			if _, err := ApplyFiltersToCandidate(ctx, client, database, broker, userID, sourceMailbox, mailboxByID, filters, candidate); err != nil {
+		switch {
+		case batch.UIDValidityChanged:
+			// last_uid refers to the old UIDs: restart from the current end.
+			_ = database.ResetMailboxUIDs(ctx, sourceMailbox.ID, int64(batch.UIDValidity), batch.LatestUID)
+			continue
+		case sourceMailbox.UIDValidity == 0:
+			_ = database.UpdateUIDValidity(ctx, sourceMailbox.ID, int64(batch.UIDValidity))
+		}
+		for _, candidate := range batch.Candidates {
+			if _, err := ApplyFiltersToCandidate(ctx, client, database, broker, userID, sourceMailbox, batch.UIDValidity, mailboxByID, filters, candidate); err != nil {
 				slog.Warn("imap: apply filter failed", "mailbox", sourceMailbox.Name, "uid", candidate.UID, "error", err)
 			}
 		}
-		if latestUID > sourceMailbox.LastUID {
-			_ = database.UpdateLastUID(ctx, sourceMailbox.ID, latestUID)
+		if batch.LatestUID > sourceMailbox.LastUID {
+			_ = database.UpdateLastUID(ctx, sourceMailbox.ID, batch.LatestUID)
 		}
 	}
 	return nil
 }
 
-func FetchFilterCandidates(ctx context.Context, client *Client, mailboxName string, lastUID int64, limit int) ([]FilterCandidate, int64, error) {
+// FilterBatch is the result of FetchFilterCandidates.
+type FilterBatch struct {
+	Candidates []FilterCandidate
+	// LatestUID is the new filter pass position (highest UID handled).
+	LatestUID   int64
+	UIDValidity uint32
+	// UIDValidityChanged is set (with no candidates and LatestUID at the
+	// end of the mailbox) when the mailbox's UIDVALIDITY differs from the
+	// non-zero knownUIDValidity, so lastUID is meaningless.
+	UIDValidityChanged bool
+}
+
+// FetchFilterCandidates fetches up to limit messages with UID > lastUID.
+// knownUIDValidity is the UIDVALIDITY lastUID refers to (0 = unknown).
+func FetchFilterCandidates(ctx context.Context, client *Client, mailboxName string, lastUID int64, knownUIDValidity uint32, limit int) (FilterBatch, error) {
 	var candidates []FilterCandidate
 	latestUID := lastUID
+	var uidValidity uint32
+	var changed bool
 
 	err := client.Do(ctx, func(c *imapclient.Client) error {
-		selectData, err := c.Select(mailboxName, &imap.SelectOptions{ReadOnly: true}).Wait()
+		selectData, err := selectMailbox(c, mailboxName, true, 0)
 		if err != nil {
-			return fmt.Errorf("select %s: %w", mailboxName, err)
+			return err
 		}
-		if lastUID <= 0 {
-			uidNext := int64(selectData.UIDNext)
-			if uidNext > 0 {
-				latestUID = uidNext - 1
+		uidValidity = selectData.UIDValidity
+		changed = knownUIDValidity != 0 && uidValidity != knownUIDValidity
+		if lastUID <= 0 || changed {
+			if selectData.UIDNext > 0 {
+				latestUID = int64(selectData.UIDNext) - 1
 			}
 			return nil
 		}
@@ -120,7 +149,8 @@ func FetchFilterCandidates(ctx context.Context, client *Client, mailboxName stri
 		if err != nil {
 			return fmt.Errorf("uid search new: %w", err)
 		}
-		uids := searchData.AllUIDs()
+		// "n:*" always matches the last message, even if its UID < n.
+		uids := slices.DeleteFunc(searchData.AllUIDs(), func(uid imap.UID) bool { return int64(uid) <= lastUID })
 		if len(uids) == 0 {
 			uidNext := int64(selectData.UIDNext)
 			if uidNext > 0 && uidNext-1 > latestUID {
@@ -168,7 +198,7 @@ func FetchFilterCandidates(ctx context.Context, client *Client, mailboxName stri
 	if candidates == nil {
 		candidates = []FilterCandidate{}
 	}
-	return candidates, latestUID, err
+	return FilterBatch{Candidates: candidates, LatestUID: latestUID, UIDValidity: uidValidity, UIDValidityChanged: changed}, err
 }
 
 func ApplyFiltersToCandidate(
@@ -178,6 +208,7 @@ func ApplyFiltersToCandidate(
 	broker *notify.Broker,
 	userID string,
 	sourceMailbox db.Mailbox,
+	uidValidity uint32,
 	mailboxByID map[string]db.Mailbox,
 	filters []db.MailFilter,
 	candidate FilterCandidate,
@@ -197,7 +228,7 @@ func ApplyFiltersToCandidate(
 			continue
 		}
 
-		if err := MoveMessage(ctx, client, sourceMailbox.Name, targetMailbox.Name, candidate.UID); err != nil {
+		if err := MoveMessage(ctx, client, sourceMailbox.Name, targetMailbox.Name, candidate.UID, uidValidity); err != nil {
 			return FilterMoveResult{}, err
 		}
 		publishMailboxChanged(ctx, database, broker, userID, client, sourceMailbox)

@@ -1,11 +1,14 @@
 package notify
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -82,53 +85,82 @@ type Address struct {
 	Address string `json:"address"`
 }
 
+// EventResync tells a client that events for it were dropped (it read too
+// slowly), so it must refetch everything instead of relying on events.
+const EventResync EventType = "resync"
+
+// MaxConnectionsPerUser bounds the concurrent SSE streams of one user.
+const MaxConnectionsPerUser = 10
+
+// ErrTooManyConnections is returned when a user has MaxConnectionsPerUser
+// streams open already.
+var ErrTooManyConnections = errors.New("notify: too many SSE connections")
+
+// subscriber is one SSE connection.
+type subscriber struct {
+	ch chan Event
+	// dropped is set when an event could not be queued for this subscriber.
+	dropped atomic.Bool
+}
+
 // Broker dispatches SSE events to connected clients per user.
 type Broker struct {
 	mu       sync.RWMutex
-	clients  map[string][]chan Event // userID -> channels
+	clients  map[string][]*subscriber // userID -> connections
 	shutdown bool
 }
 
 func NewBroker() *Broker {
-	return &Broker{clients: make(map[string][]chan Event)}
+	return &Broker{clients: make(map[string][]*subscriber)}
 }
 
 // Subscribe registers a channel for the given user.
 // The returned function must be called to unsubscribe (e.g. defer unsub()).
-// After Shutdown, the returned channel is already closed.
+// After Shutdown or DisconnectUser, the returned channel is closed.
 func (b *Broker) Subscribe(userID string) (<-chan Event, func()) {
-	ch := make(chan Event, 16)
+	sub, unsub, _ := b.subscribe(userID, 0)
+	return sub.ch, unsub
+}
+
+// subscribe registers a subscriber. With limit > 0, it fails if the user
+// already has limit subscribers.
+func (b *Broker) subscribe(userID string, limit int) (*subscriber, func(), error) {
+	sub := &subscriber{ch: make(chan Event, 16)}
 	b.mu.Lock()
 	if b.shutdown {
 		b.mu.Unlock()
-		close(ch)
-		return ch, func() {}
+		close(sub.ch)
+		return sub, func() {}, nil
 	}
-	b.clients[userID] = append(b.clients[userID], ch)
+	if limit > 0 && len(b.clients[userID]) >= limit {
+		b.mu.Unlock()
+		return nil, nil, ErrTooManyConnections
+	}
+	b.clients[userID] = append(b.clients[userID], sub)
 	b.mu.Unlock()
 
 	unsub := func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		chs := b.clients[userID]
-		for i, c := range chs {
-			if c == ch {
+		subs := b.clients[userID]
+		for i, c := range subs {
+			if c == sub {
 				// Build a new slice instead of shifting in place, so the
 				// backing array is never mutated under a concurrent reader.
-				rest := make([]chan Event, 0, len(chs)-1)
-				rest = append(rest, chs[:i]...)
-				rest = append(rest, chs[i+1:]...)
+				rest := make([]*subscriber, 0, len(subs)-1)
+				rest = append(rest, subs[:i]...)
+				rest = append(rest, subs[i+1:]...)
 				if len(rest) == 0 {
 					delete(b.clients, userID)
 				} else {
 					b.clients[userID] = rest
 				}
-				close(ch)
+				close(sub.ch)
 				break
 			}
 		}
 	}
-	return ch, unsub
+	return sub, unsub, nil
 }
 
 // Publish sends an event to all SSE connections for the given user.
@@ -138,13 +170,26 @@ func (b *Broker) Publish(userID string, event Event) {
 	// non-blocking, so the lock is held only briefly.
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	for _, ch := range b.clients[userID] {
+	for _, sub := range b.clients[userID] {
 		select {
-		case ch <- event:
+		case sub.ch <- event:
 		default:
-			// slow consumer: drop rather than block
+			// Slow consumer: drop rather than block, and have the
+			// connection tell its client to resync.
+			sub.dropped.Store(true)
 		}
 	}
+}
+
+// DisconnectUser ends every SSE stream of the user, e.g. when their sessions
+// are revoked by logout.
+func (b *Broker) DisconnectUser(userID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, sub := range b.clients[userID] {
+		close(sub.ch)
+	}
+	delete(b.clients, userID)
 }
 
 // Shutdown closes every subscriber channel, which ends all open SSE streams.
@@ -154,30 +199,42 @@ func (b *Broker) Shutdown() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.shutdown = true
-	for userID, chs := range b.clients {
-		for _, ch := range chs {
-			close(ch)
+	for userID, subs := range b.clients {
+		for _, sub := range subs {
+			close(sub.ch)
 		}
 		delete(b.clients, userID)
 	}
 }
 
+// keepaliveInterval is how often an idle stream gets a keepalive comment
+// (and its authorization is re-checked). A variable so tests can shorten it.
+var keepaliveInterval = 30 * time.Second
+
 // ServeHTTP handles a `GET /api/events` request as an SSE stream.
-// The caller is responsible for authentication before reaching this handler.
-func (b *Broker) ServeHTTP(userID string, w http.ResponseWriter, r *http.Request) {
+// The caller is responsible for authentication before reaching this handler;
+// authorized, if non-nil, is re-checked with every keepalive and the stream
+// ends once it returns false (e.g. the session was revoked).
+func (b *Broker) ServeHTTP(userID string, w http.ResponseWriter, r *http.Request, authorized func(context.Context) bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
 
+	sub, unsub, err := b.subscribe(userID, MaxConnectionsPerUser)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"error":"too many open event streams","code":"TOO_MANY_CONNECTIONS"}`))
+		return
+	}
+	defer unsub()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-
-	events, unsub := b.Subscribe(userID)
-	defer unsub()
 
 	// Commit the response right away: otherwise headers are only sent with
 	// the first event or keepalive (up to 30s later), and proxies/clients
@@ -186,8 +243,7 @@ func (b *Broker) ServeHTTP(userID string, w http.ResponseWriter, r *http.Request
 	fmt.Fprintf(w, ": connected\n\n")
 	flusher.Flush()
 
-	// Send a comment as a keepalive every 30s
-	keepalive := time.NewTicker(30 * time.Second)
+	keepalive := time.NewTicker(keepaliveInterval)
 	defer keepalive.Stop()
 
 	for {
@@ -195,9 +251,11 @@ func (b *Broker) ServeHTTP(userID string, w http.ResponseWriter, r *http.Request
 		case <-r.Context().Done():
 			return
 		case <-keepalive.C:
+			if authorized != nil && !authorized(r.Context()) {
+				return
+			}
 			fmt.Fprintf(w, ": keepalive\n\n")
-			flusher.Flush()
-		case ev, ok := <-events:
+		case ev, ok := <-sub.ch:
 			if !ok {
 				return
 			}
@@ -207,7 +265,10 @@ func (b *Broker) ServeHTTP(userID string, w http.ResponseWriter, r *http.Request
 				continue
 			}
 			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, data)
-			flusher.Flush()
 		}
+		if sub.dropped.Swap(false) {
+			fmt.Fprintf(w, "event: %s\ndata: {}\n\n", EventResync)
+		}
+		flusher.Flush()
 	}
 }

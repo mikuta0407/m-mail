@@ -1,7 +1,9 @@
 package mime
 
 import (
+	"mime"
 	"strings"
+	"unicode"
 
 	"github.com/microcosm-cc/bluemonday"
 )
@@ -46,16 +48,32 @@ func SanitizeFilename(name string) string {
 	name = strings.ReplaceAll(name, "/", "_")
 	name = strings.ReplaceAll(name, "\\", "_")
 	name = strings.ReplaceAll(name, "..", "_")
-	// Strip control characters (0x00–0x1F)
-	var b strings.Builder
-	for _, r := range name {
-		if r >= 0x20 {
-			b.WriteRune(r)
-		}
-	}
-	result := strings.TrimSpace(b.String())
+	result := strings.TrimSpace(StripUnsafeRunes(name))
 	if result == "" {
 		return "attachment"
 	}
 	return result
+}
+
+// StripUnsafeRunes removes control characters (C0, DEL, C1) and Unicode
+// format characters such as bidi overrides (U+202E) and zero-width
+// characters, which can disguise a file name ("invoice\u202Efdp.exe" is
+// displayed as "invoiceexe.pdf").
+func StripUnsafeRunes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// AttachmentDisposition returns a Content-Disposition header value for
+// downloading a file named filename (already sanitized). Non-ASCII names are
+// encoded as RFC 2231 filename* (which RFC 6266 user agents understand).
+func AttachmentDisposition(filename string) string {
+	if v := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); v != "" {
+		return v
+	}
+	return "attachment"
 }

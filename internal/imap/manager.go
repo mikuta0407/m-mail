@@ -147,6 +147,18 @@ func (m *AccountManager) GetOpClient(accountID string) *Client {
 	return nil
 }
 
+// hasIDLELoop reports whether an IDLE loop runs for the mailbox.
+func (m *AccountManager) hasIDLELoop(accountID, mailboxID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	state, ok := m.states[accountID]
+	if !ok {
+		return false
+	}
+	_, ok = state.idleLoops[mailboxID]
+	return ok
+}
+
 // RemoveIDLEMailbox stops the IDLE loop for a mailbox (called when notify_enabled → false).
 func (m *AccountManager) RemoveIDLEMailbox(accountID, mailboxID string) {
 	m.mu.Lock()
@@ -257,7 +269,8 @@ func (m *AccountManager) runAccount(state *accountState) {
 			}
 		}
 		m.goLocked(func() {
-			RunFilterLoop(ctx, accountID, state.userID, state.opClient, m.database, m.broker)
+			RunFilterLoop(ctx, accountID, state.userID, state.opClient, m.database, m.broker,
+				func(mailboxID string) bool { return m.hasIDLELoop(accountID, mailboxID) })
 		})
 	}
 	idleCount := len(state.idleLoops)

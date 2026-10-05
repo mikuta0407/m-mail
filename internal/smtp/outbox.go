@@ -270,8 +270,11 @@ func (w *Worker) appendToSent(ctx context.Context, account db.AccountWithSecret,
 	if client == nil {
 		return fmt.Errorf("account %s not connected", account.ID)
 	}
-	mailboxName, _ := imappkg.FindSpecialMailbox(ctx, client, w.database, account.ID, `\Sent`, "Sent")
-	_, err := imappkg.AppendMessage(ctx, client, mailboxName, []imap.Flag{imap.FlagSeen}, time.Now(), mimeRaw)
+	mailboxName, err := imappkg.FindSpecialMailbox(ctx, w.database, account.ID, `\Sent`)
+	if err != nil {
+		return fmt.Errorf("find Sent mailbox: %w", err)
+	}
+	_, _, err = imappkg.AppendMessage(ctx, client, mailboxName, []imap.Flag{imap.FlagSeen}, time.Now(), mimeRaw)
 	return err
 }
 
@@ -293,7 +296,12 @@ func (w *Worker) deleteDraft(ctx context.Context, account db.AccountWithSecret, 
 	if client == nil {
 		return fmt.Errorf("account %s not connected", account.ID)
 	}
-	err = imappkg.DeleteMessage(ctx, client, mailbox.Name, item.DraftUID)
+	err = imappkg.DeleteMessage(ctx, client, mailbox.Name, item.DraftUID, item.DraftUIDValidity)
+	if errors.Is(err, imappkg.ErrUIDValidityChanged) || errors.Is(err, imappkg.ErrMessageNotFound) {
+		// The UID now names another message, or nothing.
+		slog.Warn("outbox: draft is gone or the mailbox was renumbered, not deleting", "id", item.ID)
+		return nil
+	}
 	if errors.Is(err, imappkg.ErrNoSafeExpunge) {
 		// Flagged \Deleted; the server cannot expunge it alone. Retrying
 		// will not change that.

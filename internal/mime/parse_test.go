@@ -228,7 +228,7 @@ func TestParse_TruncatedMultipartReturns(t *testing.T) {
 		if !strings.Contains(msg.TextBody, "first part") {
 			t.Errorf("TextBody = %q, want parts read before the error kept", msg.TextBody)
 		}
-		if _, _, err := GetPart(raw, "9"); err == nil {
+		if _, err := GetPart(raw, "9"); err == nil {
 			t.Error("GetPart(9) should fail")
 		}
 		if _, _, err := GetPartByCID(raw, "missing"); err == nil {
@@ -299,11 +299,40 @@ func TestParse_ThreadingHeaders(t *testing.T) {
 
 func TestGetPart_IDsMatchParse(t *testing.T) {
 	raw := buildMultipartMessage("ids", "plain", "<b>html</b>")
-	body, ct, err := GetPart(raw, "2")
+	part, err := GetPart(raw, "2")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ct != "text/html" || !strings.Contains(string(body), "<b>html</b>") {
-		t.Errorf("GetPart(2) = %q (%s)", body, ct)
+	if part.ContentType != "text/html" || !strings.Contains(string(part.Data), "<b>html</b>") {
+		t.Errorf("GetPart(2) = %q (%s)", part.Data, part.ContentType)
+	}
+}
+
+// A deeply nested multipart must not make parsing quadratic: multiparts
+// below maxMultipartDepth are skipped, while parts above it are still found.
+func TestParse_DeepNestingIsBounded(t *testing.T) {
+	const depth = maxMultipartDepth + 10
+	var b strings.Builder
+	b.WriteString("From: a@example.com\r\nSubject: deep\r\nMIME-Version: 1.0\r\n")
+	b.WriteString("Content-Type: multipart/mixed; boundary=\"b0\"\r\n\r\n")
+	b.WriteString("--b0\r\nContent-Type: text/plain\r\n\r\ntop text\r\n")
+	for i := 0; i < depth; i++ {
+		fmt.Fprintf(&b, "--b%d\r\nContent-Type: multipart/mixed; boundary=\"b%d\"\r\n\r\n", i, i+1)
+	}
+	fmt.Fprintf(&b, "--b%d\r\nContent-Type: application/octet-stream\r\n"+
+		"Content-Disposition: attachment; filename=\"deep.bin\"\r\n\r\ndeepest\r\n", depth)
+	for i := depth; i >= 0; i-- {
+		fmt.Fprintf(&b, "--b%d--\r\n", i)
+	}
+
+	msg, err := Parse([]byte(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg.TextBody, "top text") {
+		t.Errorf("TextBody = %q, want the top-level part", msg.TextBody)
+	}
+	if len(msg.Attachments) != 0 {
+		t.Errorf("attachments = %+v, want the part nested beyond the depth limit skipped", msg.Attachments)
 	}
 }

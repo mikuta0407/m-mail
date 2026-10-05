@@ -20,6 +20,19 @@ type AuthHandler struct {
 	db           *db.DB
 	sessions     *auth.SessionStore
 	registration *Registration
+	// OnLogout, if set, is called after a user's sessions were revoked.
+	OnLogout func(userID string)
+	// LoginFailures, if set, limits failed logins per email address, on
+	// top of the per-IP limit (which a distributed guesser can sidestep).
+	LoginFailures FailureLimiter
+}
+
+// FailureLimiter counts failures per key (see middleware.RateLimiter).
+type FailureLimiter interface {
+	// Blocked reports whether key has no attempts left.
+	Blocked(key string) bool
+	// Allow records an attempt for key.
+	Allow(key string) bool
 }
 
 func NewAuthHandler(database *db.DB, sessions *auth.SessionStore, registration *Registration) *AuthHandler {
@@ -30,6 +43,9 @@ func NewAuthHandler(database *db.DB, sessions *auth.SessionStore, registration *
 }
 
 const minPasswordLength = 8
+
+// maxPasswordLength is bcrypt's input limit (72 bytes).
+const maxPasswordLength = 72
 
 // bcryptCost is the work factor for stored password hashes.
 const bcryptCost = 12
@@ -105,12 +121,22 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "email and password required", "BAD_REQUEST")
 		return
 	}
+	if h.LoginFailures != nil && h.LoginFailures.Blocked(req.Email) {
+		writeError(w, http.StatusTooManyRequests, "too many failed login attempts; try again later", "RATE_LIMITED")
+		return
+	}
+	loginFailed := func() {
+		if h.LoginFailures != nil {
+			h.LoginFailures.Allow(req.Email)
+		}
+		writeError(w, http.StatusUnauthorized, "invalid credentials", "INVALID_CREDENTIALS")
+	}
 
 	user, err := h.db.GetUserByEmail(r.Context(), req.Email)
 	if errors.Is(err, db.ErrNotFound) {
 		// Burn the same bcrypt time as a real check (see dummyPasswordHash).
 		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash(), []byte(req.Password))
-		writeError(w, http.StatusUnauthorized, "invalid credentials", "INVALID_CREDENTIALS")
+		loginFailed()
 		return
 	}
 	if err != nil {
@@ -119,7 +145,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid credentials", "INVALID_CREDENTIALS")
+		loginFailed()
 		return
 	}
 
@@ -141,6 +167,9 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 		if err := h.db.IncrementSessionGeneration(r.Context(), userID); err != nil && !errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 			return
+		}
+		if h.OnLogout != nil {
+			h.OnLogout(userID)
 		}
 	}
 	if err := h.sessions.Clear(w, r); err != nil {
@@ -193,6 +222,11 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	if len(req.Password) < minPasswordLength {
 		writeError(w, http.StatusBadRequest,
 			fmt.Sprintf("password must be at least %d characters", minPasswordLength), "BAD_REQUEST")
+		return
+	}
+	if len(req.Password) > maxPasswordLength {
+		writeError(w, http.StatusBadRequest,
+			fmt.Sprintf("password must be at most %d bytes", maxPasswordLength), "PASSWORD_TOO_LONG")
 		return
 	}
 

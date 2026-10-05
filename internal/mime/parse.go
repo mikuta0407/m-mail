@@ -41,6 +41,7 @@ type ParsedMessage struct {
 	From        []Address    `json:"from"`
 	To          []Address    `json:"to"`
 	CC          []Address    `json:"cc"`
+	BCC         []Address    `json:"bcc"` // only present in drafts and sent copies
 	ReplyTo     []Address    `json:"reply_to"`
 	Date        time.Time    `json:"date"`
 	TextBody    string       `json:"text_body,omitempty"`
@@ -72,6 +73,7 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 		msg.From = convertAddressList(h.AddressList("From"))
 		msg.To = convertAddressList(h.AddressList("To"))
 		msg.CC = convertAddressList(h.AddressList("Cc"))
+		msg.BCC = convertAddressList(h.AddressList("Bcc"))
 		msg.ReplyTo = convertAddressList(h.AddressList("Reply-To"))
 		msg.MessageID = msgIDHeader(h, "Message-Id")
 		msg.InReplyTo = msgIDHeader(h, "In-Reply-To")
@@ -84,13 +86,13 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 		disp, dispParams := parseContentDisposition(p.Header.Get("Content-Disposition"))
 		cid := strings.Trim(p.Header.Get("Content-Id"), " <>")
 
-		body, _ := io.ReadAll(p.Body)
-
 		switch {
 		case ct == "text/plain" && disp != "attachment" && msg.TextBody == "":
+			body, _ := io.ReadAll(p.Body)
 			msg.TextBody = string(body)
 
 		case ct == "text/html" && disp != "attachment" && msg.HTMLBody == "":
+			body, _ := io.ReadAll(p.Body)
 			msg.HTMLBody = string(body)
 
 		case cid != "" || disp == "inline":
@@ -103,22 +105,13 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 		default:
 			// Prefer RFC 5987 extended parameter (filename*) over filename.
 			// mime.ParseMediaType handles the charset/language prefix decoding.
-			filename := dispParams["filename*"]
-			if filename == "" {
-				filename = dispParams["filename"]
-			}
-			if filename == "" {
-				filename = ctParams["name*"]
-			}
-			if filename == "" {
-				filename = ctParams["name"]
-			}
-			filename = decodeRFC2047(filename)
+			// Only the size is needed here: don't hold attachments in memory.
+			size, _ := io.Copy(io.Discard, p.Body)
 			msg.Attachments = append(msg.Attachments, PartInfo{
 				PartID:      partID,
-				Filename:    filename,
+				Filename:    StripUnsafeRunes(partFilename(ctParams, dispParams)),
 				ContentType: ct,
-				Size:        len(body),
+				Size:        int(size),
 			})
 		}
 		return true
@@ -129,17 +122,40 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 	return msg, nil
 }
 
-// GetPart extracts the nth part (1-based partID string) from a raw message.
-// Returns the decoded bytes and content type.
-func GetPart(raw []byte, partID string) ([]byte, string, error) {
+// partFilename returns a part's file name: RFC 2231 extended parameters
+// (filename*, decoded by mime.ParseMediaType) are preferred, and RFC 2047
+// encoded-words, which many mailers use instead, are decoded.
+func partFilename(ctParams, dispParams map[string]string) string {
+	filename := dispParams["filename*"]
+	if filename == "" {
+		filename = dispParams["filename"]
+	}
+	if filename == "" {
+		filename = ctParams["name*"]
+	}
+	if filename == "" {
+		filename = ctParams["name"]
+	}
+	return decodeRFC2047(filename)
+}
+
+// Part is a single decoded part of a message.
+type Part struct {
+	Data        []byte
+	ContentType string
+	Filename    string // as declared by the message, not sanitized ("" if none)
+}
+
+// GetPart extracts the nth part (1-based partID string, as assigned by
+// Parse) from a raw message.
+func GetPart(raw []byte, partID string) (Part, error) {
 	var target int
 	if _, err := fmt.Sscanf(partID, "%d", &target); err != nil || target < 1 {
-		return nil, "", fmt.Errorf("invalid part id: %q", partID)
+		return Part{}, fmt.Errorf("invalid part id: %q", partID)
 	}
 
 	var (
-		body    []byte
-		ct      string
+		part    Part
 		readErr error
 		found   bool
 	)
@@ -149,21 +165,24 @@ func GetPart(raw []byte, partID string) ([]byte, string, error) {
 		if idx != target {
 			return true // unread bodies are skipped by the multipart reader
 		}
-		ct, _ = parseContentType(p.Header.Get("Content-Type"))
-		body, readErr = io.ReadAll(p.Body)
+		var ctParams map[string]string
+		part.ContentType, ctParams = parseContentType(p.Header.Get("Content-Type"))
+		_, dispParams := parseContentDisposition(p.Header.Get("Content-Disposition"))
+		part.Filename = partFilename(ctParams, dispParams)
+		part.Data, readErr = io.ReadAll(p.Body)
 		found = true
 		return false
 	})
 	if err != nil {
-		return nil, "", err
+		return Part{}, err
 	}
 	if !found {
-		return nil, "", fmt.Errorf("part %s not found", partID)
+		return Part{}, fmt.Errorf("part %s not found", partID)
 	}
 	if readErr != nil {
-		return nil, "", readErr
+		return Part{}, readErr
 	}
-	return body, ct, nil
+	return part, nil
 }
 
 // GetPartByCID finds a part by its Content-ID (without angle brackets).
@@ -191,6 +210,15 @@ func GetPartByCID(raw []byte, cid string) ([]byte, string, error) {
 	return body, ct, nil
 }
 
+// Limits on the multipart structure walkParts follows. Every nesting level
+// adds a buffered reader that each byte below it passes through, so the cost
+// of a deeply nested message grows quadratically with its depth; real mail
+// rarely nests more than a handful of levels.
+const (
+	maxMultipartDepth = 32
+	maxParts          = 1000
+)
+
 // walkParts visits the leaf (non-multipart) parts of raw in depth-first
 // order, the same order mail.Reader uses. onHeader, if non-nil, receives the
 // top-level header first. onPart returns false to stop early.
@@ -198,7 +226,9 @@ func GetPartByCID(raw []byte, cid string) ([]byte, string, error) {
 // Unlike mail.Reader, parts with an unknown charset or transfer encoding are
 // still visited (their body is left undecoded), and any other multipart error
 // stops the walk instead of being returned again on every call, which would
-// otherwise loop forever (e.g. on a missing closing boundary).
+// otherwise loop forever (e.g. on a missing closing boundary). Multiparts
+// nested deeper than maxMultipartDepth are skipped, and the walk stops after
+// maxParts parts.
 func walkParts(raw []byte, onHeader func(mail.Header), onPart func(*message.Entity) bool) error {
 	root, err := message.Read(bytes.NewReader(raw))
 	if err != nil && !isDecodeError(err) {
@@ -214,7 +244,10 @@ func walkParts(raw []byte, onHeader func(mail.Header), onPart func(*message.Enti
 		return nil
 	}
 	stack := []message.MultipartReader{mr}
-	for len(stack) > 0 {
+	for parts := 0; len(stack) > 0; parts++ {
+		if parts >= maxParts {
+			return nil
+		}
 		top := stack[len(stack)-1]
 		p, err := top.NextPart()
 		if err == io.EOF {
@@ -226,7 +259,11 @@ func walkParts(raw []byte, onHeader func(mail.Header), onPart func(*message.Enti
 			return nil
 		}
 		if pmr := p.MultipartReader(); pmr != nil {
-			stack = append(stack, pmr)
+			if len(stack) < maxMultipartDepth {
+				stack = append(stack, pmr)
+			}
+			// Too deep: skip the nested multipart (NextPart of the parent
+			// discards its unread body).
 			continue
 		}
 		if !onPart(p) {
@@ -290,4 +327,15 @@ func decodeRFC2047(s string) string {
 		return s
 	}
 	return decoded
+}
+
+// Subject returns the decoded Subject header of raw without parsing the body.
+func Subject(raw []byte) string {
+	entity, err := message.Read(bytes.NewReader(raw))
+	if err != nil && !isDecodeError(err) {
+		return ""
+	}
+	h := mail.Header{Header: entity.Header}
+	subject, _ := h.Subject()
+	return subject
 }

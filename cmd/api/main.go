@@ -23,7 +23,8 @@ import (
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logLevel := new(slog.LevelVar)
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -34,12 +35,14 @@ func main() {
 		slog.Error("failed to load config", "error", err)
 		os.Exit(1)
 	}
+	logLevel.Set(cfg.SlogLevel())
 	if !cfg.Secure {
 		slog.Warn("SECURE is not true: session and CSRF cookies are sent without the Secure flag. " +
 			"Fine for local plain-HTTP development; when serving over HTTPS (including behind a TLS-terminating proxy) set SECURE=true")
 	}
 	// Restrict IMAP/SMTP dials to public addresses unless explicitly allowed.
 	netguard.Configure(cfg.AllowPrivateMailHosts)
+	imapmanager.MaxMessageSize = cfg.MaxMessageSize
 
 	database, err := storagedb.New(cfg.DBPath, dbpkg.Migrations)
 	if err != nil {
@@ -95,6 +98,7 @@ func main() {
 		AccentColor:       cfg.AccentColor,
 		AllowRegistration: cfg.AllowRegistration,
 		TrustedProxies:    cfg.TrustedProxies,
+		MaxAccounts:       cfg.MaxAccountsPerUser,
 	})
 
 	server := &http.Server{

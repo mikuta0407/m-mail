@@ -26,24 +26,27 @@ type OutboxItem struct {
 	SentCopyPending bool   `json:"-"` // Sent-folder APPEND still to do
 	DraftMailboxID  string `json:"-"` // draft to delete after delivery ("" = none)
 	DraftUID        uint32 `json:"-"`
-	PostAttempts    int    `json:"-"`
+	// DraftUIDValidity is the UIDVALIDITY DraftUID belongs to (0 = unknown).
+	DraftUIDValidity uint32 `json:"-"`
+	PostAttempts     int    `json:"-"`
 }
 
 // outboxColumns is the column list read by scanOutbox.
 const outboxColumns = `id, account_id, status, mime_raw, sent_mime_raw, to_addrs, subject, error, retries, next_retry_at, created_at,
-		sent_copy_pending, draft_mailbox_id, draft_uid, post_attempts`
+		sent_copy_pending, draft_mailbox_id, draft_uid, draft_uid_validity, post_attempts`
 
 // CreateOutboxItem queues a message. sentMimeRaw is the copy appended to the
 // Sent folder after delivery; pass nil to reuse mimeRaw.
 func (db *DB) CreateOutboxItem(ctx context.Context, accountID string, mimeRaw, sentMimeRaw []byte, toAddrs []string, subject string) (OutboxItem, error) {
-	return db.CreateOutboxItemWithDraft(ctx, accountID, mimeRaw, sentMimeRaw, toAddrs, subject, "", 0)
+	return db.CreateOutboxItemWithDraft(ctx, accountID, mimeRaw, sentMimeRaw, toAddrs, subject, "", 0, 0)
 }
 
 // CreateOutboxItemWithDraft is CreateOutboxItem that also records a draft
-// (mailbox ID + UID) to delete once the message has been delivered. Pass
-// draftMailboxID "" for none. The caller must have verified that the draft
-// mailbox belongs to the account.
-func (db *DB) CreateOutboxItemWithDraft(ctx context.Context, accountID string, mimeRaw, sentMimeRaw []byte, toAddrs []string, subject, draftMailboxID string, draftUID uint32) (OutboxItem, error) {
+// (mailbox ID + UID, and the UIDVALIDITY the UID belongs to, 0 if unknown)
+// to delete once the message has been delivered. Pass draftMailboxID "" for
+// none. The caller must have verified that the draft mailbox belongs to the
+// account.
+func (db *DB) CreateOutboxItemWithDraft(ctx context.Context, accountID string, mimeRaw, sentMimeRaw []byte, toAddrs []string, subject, draftMailboxID string, draftUID, draftUIDValidity uint32) (OutboxItem, error) {
 	toJSON, err := json.Marshal(toAddrs)
 	if err != nil {
 		return OutboxItem{}, fmt.Errorf("marshal to_addrs: %w", err)
@@ -53,10 +56,10 @@ func (db *DB) CreateOutboxItemWithDraft(ctx context.Context, accountID string, m
 		draftMB, draftU = draftMailboxID, int64(draftUID)
 	}
 	row := db.QueryRowContext(ctx, `
-		INSERT INTO outbox (account_id, mime_raw, sent_mime_raw, to_addrs, subject, draft_mailbox_id, draft_uid)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO outbox (account_id, mime_raw, sent_mime_raw, to_addrs, subject, draft_mailbox_id, draft_uid, draft_uid_validity)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		RETURNING `+outboxColumns,
-		accountID, mimeRaw, sentMimeRaw, string(toJSON), subject, draftMB, draftU,
+		accountID, mimeRaw, sentMimeRaw, string(toJSON), subject, draftMB, draftU, int64(draftUIDValidity),
 	)
 	return scanOutboxItem(row)
 }
@@ -64,7 +67,7 @@ func (db *DB) CreateOutboxItemWithDraft(ctx context.Context, accountID string, m
 func (db *DB) GetOutboxItem(ctx context.Context, userID, id string) (OutboxItem, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT o.id, o.account_id, o.status, o.mime_raw, o.sent_mime_raw, o.to_addrs, o.subject, o.error, o.retries, o.next_retry_at, o.created_at,
-		       o.sent_copy_pending, o.draft_mailbox_id, o.draft_uid, o.post_attempts
+		       o.sent_copy_pending, o.draft_mailbox_id, o.draft_uid, o.draft_uid_validity, o.post_attempts
 		FROM outbox o
 		JOIN accounts a ON a.id = o.account_id
 		WHERE o.id = ? AND a.user_id = ?`,
@@ -252,11 +255,12 @@ func scanOutbox(sc outboxScanner) (OutboxItem, error) {
 	var item OutboxItem
 	var errMsg, draftMB sql.NullString
 	var draftUID sql.NullInt64
+	var draftUIDValidity int64
 	var toJSON string
 	err := sc.Scan(
 		&item.ID, &item.AccountID, &item.Status, &item.MimeRaw, &item.SentMimeRaw, &toJSON,
 		&item.Subject, &errMsg, &item.Retries, &item.NextRetryAt, &item.CreatedAt,
-		&item.SentCopyPending, &draftMB, &draftUID, &item.PostAttempts,
+		&item.SentCopyPending, &draftMB, &draftUID, &draftUIDValidity, &item.PostAttempts,
 	)
 	if err != nil {
 		return OutboxItem{}, fmt.Errorf("scan outbox: %w", err)
@@ -267,6 +271,7 @@ func scanOutbox(sc outboxScanner) (OutboxItem, error) {
 	if draftMB.Valid && draftUID.Valid {
 		item.DraftMailboxID = draftMB.String
 		item.DraftUID = uint32(draftUID.Int64)
+		item.DraftUIDValidity = uint32(draftUIDValidity)
 	}
 	if err := json.Unmarshal([]byte(toJSON), &item.ToAddrs); err != nil {
 		item.ToAddrs = []string{}

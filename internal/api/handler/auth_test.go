@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/crypto/bcrypt"
@@ -327,5 +328,46 @@ func TestLogin_WithUndecodableSessionCookie(t *testing.T) {
 	h.Login(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Failed logins are limited per email address, independent of the client IP.
+func TestLogin_FailuresLimitedPerEmail(t *testing.T) {
+	db := openTestDB(t)
+	createTestUser(t, db, "victim@example.com", "correct-password")
+	h := handler.NewAuthHandler(db, newTestSessions(), nil)
+	limiter := apimw.NewRateLimiter(2, time.Minute)
+	defer limiter.Stop()
+	h.LoginFailures = limiter
+
+	login := func(password string) int {
+		body := `{"email":"Victim@example.com","password":"` + password + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.Login(rec, req)
+		return rec.Code
+	}
+	if c := login("wrong1"); c != http.StatusUnauthorized {
+		t.Fatalf("first failure: %d", c)
+	}
+	if c := login("wrong2"); c != http.StatusUnauthorized {
+		t.Fatalf("second failure: %d", c)
+	}
+	if c := login("correct-password"); c != http.StatusTooManyRequests {
+		t.Fatalf("after the limit: %d, want 429", c)
+	}
+}
+
+func TestRegister_PasswordTooLong(t *testing.T) {
+	db := openTestDB(t)
+	h := handler.NewAuthHandler(db, newTestSessions(), nil)
+	body := `{"email":"long@example.com","password":"` + strings.Repeat("x", 73) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/register", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.Register(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "PASSWORD_TOO_LONG") {
+		t.Fatalf("status %d body %s, want 400 PASSWORD_TOO_LONG", rec.Code, rec.Body)
 	}
 }

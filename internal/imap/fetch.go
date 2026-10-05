@@ -2,6 +2,7 @@ package imap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"mime"
 	"slices"
@@ -32,11 +33,54 @@ type MessageHeader struct {
 	Seen    bool      `json:"seen"`
 }
 
+var (
+	// ErrUIDValidityChanged means the mailbox's UIDVALIDITY differs from the
+	// one the caller's UIDs came from: they may now name other messages.
+	ErrUIDValidityChanged = errors.New("imap: mailbox UIDVALIDITY changed")
+	// ErrMessageNotFound means no message has the requested UID.
+	ErrMessageNotFound = errors.New("imap: message not found")
+	// ErrMessageTooLarge means the message exceeds MaxMessageSize.
+	ErrMessageTooLarge = errors.New("imap: message too large")
+)
+
+// MaxMessageSize bounds the size of a message FetchRaw loads into memory
+// (parsing roughly doubles it). Set from config at startup.
+var MaxMessageSize int64 = 50 << 20
+
+// selectMailbox selects name and, if wantUIDValidity is non-zero, checks
+// that the mailbox still has that UIDVALIDITY.
+func selectMailbox(c *imapclient.Client, name string, readOnly bool, wantUIDValidity uint32) (*imap.SelectData, error) {
+	var opts *imap.SelectOptions
+	if readOnly {
+		opts = &imap.SelectOptions{ReadOnly: true}
+	}
+	data, err := c.Select(name, opts).Wait()
+	if err != nil {
+		return nil, fmt.Errorf("select %s: %w", name, err)
+	}
+	if wantUIDValidity != 0 && data.UIDValidity != wantUIDValidity {
+		return nil, ErrUIDValidityChanged
+	}
+	return data, nil
+}
+
+// singleUID returns the set {uid}. uid must be non-zero: go-imap encodes 0
+// as "*", i.e. the last message of the mailbox.
+func singleUID(uid uint32) (imap.UIDSet, error) {
+	if uid == 0 {
+		return nil, ErrMessageNotFound
+	}
+	var set imap.UIDSet
+	set.AddNum(imap.UID(uid))
+	return set, nil
+}
+
 // FetchHeaders retrieves a paginated list of message headers from a mailbox.
 // sortField: "date" | "from" | "subject" (default "date")
 // sortDir:   "asc"  | "desc"             (default "desc")
-// page is 1-based. Returns the slice of headers and the total message count.
-func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page, pageSize int, sortField, sortDir string) ([]MessageHeader, int, error) {
+// page is 1-based. Returns the slice of headers, the total message count and
+// the mailbox's UIDVALIDITY.
+func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page, pageSize int, sortField, sortDir string) ([]MessageHeader, int, uint32, error) {
 	if sortField == "" {
 		sortField = "date"
 	}
@@ -46,12 +90,14 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 
 	var headers []MessageHeader
 	var total int
+	var uidValidity uint32
 
 	err := client.Do(ctx, func(c *imapclient.Client) error {
-		selectData, err := c.Select(mailboxName, &imap.SelectOptions{ReadOnly: true}).Wait()
+		selectData, err := selectMailbox(c, mailboxName, true, 0)
 		if err != nil {
-			return fmt.Errorf("select %s: %w", mailboxName, err)
+			return err
 		}
+		uidValidity = selectData.UIDValidity
 
 		searchData, err := c.UIDSearch(&imap.SearchCriteria{}, nil).Wait()
 		if err != nil {
@@ -153,103 +199,98 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 	if headers == nil {
 		headers = []MessageHeader{}
 	}
-	return headers, total, err
+	return headers, total, uidValidity, err
 }
 
-// FetchUnseenCount issues a STATUS command to retrieve the number of unseen
-// messages in the given mailbox. Returns -1 on error.
+// FetchUnseenCount returns the number of unseen messages in the mailbox.
 func FetchUnseenCount(ctx context.Context, client *Client, mailboxName string) (int, error) {
 	var count int
 	err := client.Do(ctx, func(c *imapclient.Client) error {
-		data, err := c.Status(mailboxName, &imap.StatusOptions{NumUnseen: true}).Wait()
-		if err != nil {
-			return err
-		}
-		if data.NumUnseen != nil {
-			count = int(*data.NumUnseen)
-		}
-		return nil
+		var err error
+		count, err = unseenCount(c, mailboxName)
+		return err
 	})
 	return count, err
 }
 
-// FetchRaw fetches the full raw RFC822 bytes for a single message by UID.
-// Also returns the current flags for the message.
-func FetchRaw(ctx context.Context, client *Client, mailboxName string, uid uint32) ([]byte, []string, error) {
-	var raw []byte
-	var flags []string
+// unseenCount counts unseen messages with STATUS, or with SEARCH UNSEEN if
+// the mailbox is the selected one: RFC 3501 6.3.10 says STATUS SHOULD NOT
+// be used on the selected mailbox, and some servers answer it with stale
+// counts.
+func unseenCount(c *imapclient.Client, mailboxName string) (int, error) {
+	if sel := c.Mailbox(); sel != nil && sel.Name == mailboxName {
+		data, err := c.UIDSearch(&imap.SearchCriteria{NotFlag: []imap.Flag{imap.FlagSeen}}, nil).Wait()
+		if err != nil {
+			return 0, fmt.Errorf("search unseen: %w", err)
+		}
+		return len(data.AllUIDs()), nil
+	}
+	data, err := c.Status(mailboxName, &imap.StatusOptions{NumUnseen: true}).Wait()
+	if err != nil {
+		return 0, fmt.Errorf("status: %w", err)
+	}
+	if data.NumUnseen == nil {
+		return 0, nil
+	}
+	return int(*data.NumUnseen), nil
+}
 
-	err := client.Do(ctx, func(c *imapclient.Client) error {
-		if _, err := c.Select(mailboxName, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
-			return fmt.Errorf("select: %w", err)
+// RawMessage is a full message as fetched from the server.
+type RawMessage struct {
+	Raw         []byte
+	Flags       []string
+	UIDValidity uint32
+}
+
+// FetchRaw fetches the full raw RFC822 bytes and flags of a single message.
+// uidValidity, if non-zero, must match the mailbox's (ErrUIDValidityChanged
+// otherwise). Messages larger than MaxMessageSize are refused with
+// ErrMessageTooLarge before their body is transferred.
+func FetchRaw(ctx context.Context, client *Client, mailboxName string, uid, uidValidity uint32) (RawMessage, error) {
+	var msg RawMessage
+	uidSet, err := singleUID(uid)
+	if err != nil {
+		return msg, err
+	}
+
+	err = client.Do(ctx, func(c *imapclient.Client) error {
+		selectData, err := selectMailbox(c, mailboxName, true, uidValidity)
+		if err != nil {
+			return err
+		}
+		msg.UIDValidity = selectData.UIDValidity
+
+		meta, err := c.Fetch(uidSet, &imap.FetchOptions{UID: true, Flags: true, RFC822Size: true}).Collect()
+		if err != nil {
+			return fmt.Errorf("uid fetch size: %w", err)
+		}
+		if len(meta) == 0 {
+			return ErrMessageNotFound
+		}
+		if meta[0].RFC822Size > MaxMessageSize {
+			return ErrMessageTooLarge
+		}
+		msg.Flags = msg.Flags[:0]
+		for _, f := range meta[0].Flags {
+			msg.Flags = append(msg.Flags, string(f))
 		}
 
-		var uidSet imap.UIDSet
-		uidSet.AddNum(imap.UID(uid))
-
 		msgs, err := c.Fetch(uidSet, &imap.FetchOptions{
-			UID:   true,
-			Flags: true,
-			BodySection: []*imap.FetchItemBodySection{
-				{Peek: true},
-			},
+			UID:         true,
+			BodySection: []*imap.FetchItemBodySection{{Peek: true}},
 		}).Collect()
 		if err != nil {
 			return fmt.Errorf("uid fetch raw: %w", err)
 		}
 		if len(msgs) == 0 {
-			return fmt.Errorf("message not found")
+			return ErrMessageNotFound
 		}
-		m := msgs[0]
-		for _, f := range m.Flags {
-			flags = append(flags, string(f))
-		}
-		if len(m.BodySection) > 0 {
-			raw = m.BodySection[0].Bytes
+		if len(msgs[0].BodySection) > 0 {
+			msg.Raw = msgs[0].BodySection[0].Bytes
 		}
 		return nil
 	})
-
-	return raw, flags, err
-}
-
-// FetchPartRaw fetches the full raw RFC822 bytes for a single message by UID.
-// Used by attachment/inline handlers which then extract the needed part locally.
-func FetchPartRaw(ctx context.Context, client *Client, mailboxName string, uid uint32) ([]byte, error) {
-	raw, _, err := FetchRaw(ctx, client, mailboxName, uid)
-	return raw, err
-}
-
-// StoreFlags adds or removes flags on a message.
-func StoreFlags(ctx context.Context, client *Client, mailboxName string, uid uint32, add, remove []imap.Flag) error {
-	return client.Do(ctx, func(c *imapclient.Client) error {
-		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
-			return fmt.Errorf("select: %w", err)
-		}
-
-		var uidSet imap.UIDSet
-		uidSet.AddNum(imap.UID(uid))
-
-		if len(add) > 0 {
-			if err := c.Store(uidSet, &imap.StoreFlags{
-				Op:     imap.StoreFlagsAdd,
-				Silent: true,
-				Flags:  add,
-			}, nil).Close(); err != nil {
-				return fmt.Errorf("store add flags: %w", err)
-			}
-		}
-		if len(remove) > 0 {
-			if err := c.Store(uidSet, &imap.StoreFlags{
-				Op:     imap.StoreFlagsDel,
-				Silent: true,
-				Flags:  remove,
-			}, nil).Close(); err != nil {
-				return fmt.Errorf("store del flags: %w", err)
-			}
-		}
-		return nil
-	})
+	return msg, err
 }
 
 // MoveMessage moves a message from srcMailbox to dstMailbox using IMAP MOVE
@@ -257,18 +298,21 @@ func StoreFlags(ctx context.Context, client *Client, mailboxName string, uid uin
 // UID EXPUNGE by itself. Servers lacking both MOVE and UIDPLUS are refused:
 // that fallback would issue a plain EXPUNGE, which also permanently removes
 // every other message flagged \Deleted (e.g. by another client).
-func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox string, uid uint32) error {
+//
+// uidValidity, if non-zero, must match the source mailbox's.
+func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox string, uid, uidValidity uint32) error {
+	uidSet, err := singleUID(uid)
+	if err != nil {
+		return err
+	}
 	// DoOnce: the library's COPY fallback is not idempotent.
 	return client.DoOnce(ctx, func(c *imapclient.Client) error {
 		if caps := c.Caps(); !caps.Has(imap.CapMove) && !caps.Has(imap.CapUIDPlus) {
 			return ErrNoSafeExpunge
 		}
-		if _, err := c.Select(srcMailbox, nil).Wait(); err != nil {
-			return fmt.Errorf("select src: %w", err)
+		if _, err := selectMailbox(c, srcMailbox, false, uidValidity); err != nil {
+			return err
 		}
-
-		var uidSet imap.UIDSet
-		uidSet.AddNum(imap.UID(uid))
 
 		if _, err := c.Move(uidSet, dstMailbox).Wait(); err != nil {
 			return fmt.Errorf("move: %w", err)
@@ -280,9 +324,9 @@ func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox str
 // MarkAllRead marks all messages in a mailbox as \Seen.
 func MarkAllRead(ctx context.Context, client *Client, mailboxName string) error {
 	return client.Do(ctx, func(c *imapclient.Client) error {
-		status, err := c.Select(mailboxName, nil).Wait()
+		status, err := selectMailbox(c, mailboxName, false, 0)
 		if err != nil {
-			return fmt.Errorf("select: %w", err)
+			return err
 		}
 		if status.NumMessages == 0 {
 			return nil

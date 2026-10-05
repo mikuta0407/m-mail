@@ -2,7 +2,7 @@ package api
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
 	"io/fs"
 	"net/http"
 	"net/netip"
@@ -35,6 +35,8 @@ type RouterDeps struct {
 	AllowRegistration *bool
 	// TrustedProxies whose forwarding headers are trusted for the client IP.
 	TrustedProxies []netip.Prefix
+	// MaxAccounts limits the mail accounts per user (0 = unlimited).
+	MaxAccounts int
 }
 
 // NewRouter builds the HTTP router and returns the handler plus a cleanup
@@ -68,8 +70,11 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 
 	registration := handler.NewRegistration(deps.DB, deps.AllowRegistration)
 	authH := handler.NewAuthHandler(deps.DB, deps.Sessions, registration)
+	// Revoked sessions must not keep an open event stream.
+	authH.OnLogout = deps.Broker.DisconnectUser
 	adminH := handler.NewAdminHandler(deps.DB, registration)
 	accountH := handler.NewAccountHandler(deps.DB, deps.Sessions, deps.Crypto, deps.Manager)
+	accountH.MaxAccounts = deps.MaxAccounts
 	mailboxH := handler.NewMailboxHandler(deps.DB, deps.Sessions, deps.Manager)
 	messageH := handler.NewMessageHandler(deps.DB, deps.Sessions, deps.Manager, deps.Broker)
 	sendH := handler.NewSendHandler(deps.DB, deps.Sessions, deps.Manager)
@@ -78,11 +83,15 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	filterH := handler.NewFilterHandler(deps.DB, deps.Sessions, deps.Manager)
 	searchH := handler.NewSearchHandler(deps.DB, deps.Sessions, deps.Manager)
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
+	// Failed logins per email address, whatever IPs they come from.
+	loginFailureLimiter := apimiddleware.NewRateLimiter(20, 15*time.Minute)
+	authH.LoginFailures = loginFailureLimiter
 	// Endpoints that dial a user-supplied IMAP server (connection test,
 	// account create/update): limit probing and credential guessing.
 	connTestLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	cleanup := func() {
 		loginLimiter.Stop()
+		loginFailureLimiter.Stop()
 		connTestLimiter.Stop()
 	}
 	requireAuth := apimiddleware.RequireAuth(deps.Sessions, func(r *http.Request, userID string) (int64, error) {
@@ -96,7 +105,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	r.Route("/api", func(r chi.Router) {
 		// Public
 		r.Get("/csrf-token", handler.CSRFToken)
-		r.Get("/config", appConfigHandler(deps.AppName, deps.AccentColor))
+		r.Get("/config", appConfigHandler(deps.AppName, deps.AccentColor, deps.MaxAccounts))
 		r.With(loginLimiter.Limit).Post("/login", authH.Login)
 		r.Get("/registration", authH.RegistrationStatus)
 		r.With(loginLimiter.Limit).Post("/register", authH.Register)
@@ -124,6 +133,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 			r.Get("/mailboxes/{mailboxID}/messages/{uid}", messageH.Get)
 			r.Patch("/mailboxes/{mailboxID}/messages/{uid}/flags", messageH.FlagsUpdate)
 			r.Post("/mailboxes/{mailboxID}/messages/{uid}/move", messageH.Move)
+			r.Delete("/mailboxes/{mailboxID}/messages/{uid}", messageH.Delete)
 			r.Get("/mailboxes/{mailboxID}/messages/{uid}/attachments/{partID}", messageH.AttachmentGet)
 			r.Get("/mailboxes/{mailboxID}/messages/{uid}/inline/{cid}", messageH.InlineGet)
 			r.Get("/mailboxes/{mailboxID}/messages/{uid}/raw", messageH.RawGet)
@@ -157,7 +167,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 			r.Get("/search", searchH.Search)
 
 			// SSE
-			r.Get("/events", handler.SSEEventsHandler(deps.Sessions, deps.Broker))
+			r.Get("/events", handler.SSEEventsHandler(deps.Sessions, deps.DB, deps.Broker))
 
 			// Admin (instance-wide settings)
 			r.Group(func(r chi.Router) {
@@ -177,10 +187,15 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	return r, cleanup
 }
 
-func appConfigHandler(appName, accentColor string) http.HandlerFunc {
+func appConfigHandler(appName, accentColor string, maxAccounts int) http.HandlerFunc {
+	body, _ := json.Marshal(map[string]any{
+		"app_name":              appName,
+		"accent_color":          accentColor,
+		"max_accounts_per_user": maxAccounts,
+	})
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"app_name":%q,"accent_color":%q}`, appName, accentColor)
+		w.Write(body)
 	}
 }
 

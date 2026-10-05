@@ -23,15 +23,20 @@ type SearchOptions struct {
 	Limit  int
 }
 
-// SearchMessages searches a mailbox using IMAP SEARCH and returns matching headers newest-first.
-func SearchMessages(ctx context.Context, client *Client, mailboxName string, crit SearchCriteria, opts SearchOptions) ([]MessageHeader, int, error) {
+// SearchMessages searches a mailbox using IMAP SEARCH and returns matching
+// headers newest-first, the total number of matches and the mailbox's
+// UIDVALIDITY.
+func SearchMessages(ctx context.Context, client *Client, mailboxName string, crit SearchCriteria, opts SearchOptions) ([]MessageHeader, int, uint32, error) {
 	var headers []MessageHeader
 	var total int
+	var uidValidity uint32
 
 	err := client.Do(ctx, func(c *imapclient.Client) error {
-		if _, err := c.Select(mailboxName, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+		selectData, err := selectMailbox(c, mailboxName, true, 0)
+		if err != nil {
 			return err
 		}
+		uidValidity = selectData.UIDValidity
 
 		sc := &imap.SearchCriteria{}
 		if crit.Query != "" {
@@ -138,5 +143,5 @@ func SearchMessages(ctx context.Context, client *Client, mailboxName string, cri
 	if headers == nil {
 		headers = []MessageHeader{}
 	}
-	return headers, total, err
+	return headers, total, uidValidity, err
 }

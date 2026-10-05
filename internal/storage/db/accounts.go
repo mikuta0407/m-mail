@@ -78,17 +78,38 @@ func (p *CreateAccountParams) Validate() error {
 }
 
 func (db *DB) CreateAccount(ctx context.Context, userID string, p CreateAccountParams) (Account, error) {
+	return db.CreateAccountLimited(ctx, userID, p, 0)
+}
+
+// CreateAccountLimited creates an account unless the user already has
+// maxAccounts accounts (ErrAccountLimitReached). The check and the insert
+// are one statement, so concurrent requests can't exceed the limit.
+// maxAccounts <= 0 means no limit.
+func (db *DB) CreateAccountLimited(ctx context.Context, userID string, p CreateAccountParams, maxAccounts int) (Account, error) {
 	row := db.QueryRowContext(ctx, `
 		INSERT INTO accounts
 		  (user_id, display_name, sender_name, imap_host, imap_port, imap_tls,
 		   smtp_host, smtp_port, smtp_tls, username, email_address, secret_encrypted)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE ? <= 0 OR (SELECT COUNT(*) FROM accounts WHERE user_id = ?) < ?
 		RETURNING id, user_id, display_name, sender_name, imap_host, imap_port, imap_tls,
 		          smtp_host, smtp_port, smtp_tls, username, email_address, created_at`,
 		userID, p.DisplayName, p.SenderName, p.IMAPHost, p.IMAPPort, p.IMAPTLS,
 		p.SMTPHost, p.SMTPPort, p.SMTPTLS, p.Username, p.EmailAddress, p.EncryptedSecret,
+		maxAccounts, userID, maxAccounts,
 	)
-	return scanAccount(row)
+	a, err := scanAccount(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, ErrAccountLimitReached
+	}
+	return a, err
+}
+
+// CountAccounts returns the number of accounts of the user.
+func (db *DB) CountAccounts(ctx context.Context, userID string) (int, error) {
+	var n int
+	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM accounts WHERE user_id = ?`, userID).Scan(&n)
+	return n, err
 }
 
 func (db *DB) ListAccounts(ctx context.Context, userID string) ([]Account, error) {
