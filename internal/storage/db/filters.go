@@ -272,16 +272,18 @@ func (db *DB) DisableFilter(ctx context.Context, filterID string) (bool, error) 
 	return n > 0, nil
 }
 
-// DisableFiltersWithUnselectableTarget disables the account's enabled
-// filters whose target mailbox is gone or is \Noselect / \NonExistent:
-// every move to it would fail, retried forever. It returns how many were
-// disabled.
+// DisableFiltersWithUnselectableTarget disables the account's filters
+// whose target mailbox is gone or is \Noselect / \NonExistent and clears
+// that target, as when the target is deleted: every move to it would fail,
+// retried forever, and the user has to pick a new one anyway. It returns
+// how many filters were changed.
 func (db *DB) DisableFiltersWithUnselectableTarget(ctx context.Context, accountID string) (int64, error) {
 	res, err := db.ExecContext(ctx, `
 		UPDATE mail_filters
-		SET enabled = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
-		WHERE account_id = ? AND enabled = 1
-		  AND (target_mailbox_id IS NULL OR EXISTS (
+		SET enabled = 0, target_mailbox_id = NULL,
+		    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+		WHERE account_id = ?
+		  AND ((enabled = 1 AND target_mailbox_id IS NULL) OR EXISTS (
 		      SELECT 1 FROM mailboxes m, json_each(m.attributes) a
 		      WHERE m.id = mail_filters.target_mailbox_id
 		        AND lower(a.value) IN ('\noselect', '\nonexistent')

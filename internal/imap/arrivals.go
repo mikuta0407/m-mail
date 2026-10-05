@@ -44,7 +44,8 @@ func normalizeMessageID(id string) string {
 }
 
 // suppressMessageIDs registers messages about to arrive in mailboxID.
-// Empty IDs are counted instead (see suppressCount).
+// Empty IDs (messages without a Message-ID) are counted instead (see
+// suppressCount).
 func (s *arrivalSuppressor) suppressMessageIDs(mailboxID string, messageIDs []string) {
 	now := time.Now()
 	s.mu.Lock()
@@ -69,9 +70,9 @@ func (s *arrivalSuppressor) suppressMessageIDs(mailboxID string, messageIDs []st
 	}
 }
 
-// suppressCount registers n arrivals in mailboxID whose Message-ID is not
-// known: the next n new messages without a registered Message-ID are not
-// announced (within arrivalSuppressTTL).
+// suppressCount registers n arrivals in mailboxID of messages without a
+// Message-ID: the next n new messages without one are not announced
+// (within arrivalSuppressTTL).
 func (s *arrivalSuppressor) suppressCount(mailboxID string, n int) {
 	if n <= 0 {
 		return
@@ -108,24 +109,53 @@ func (s *arrivalSuppressor) unsuppressMessageID(mailboxID, messageID string) {
 }
 
 // take reports whether a message that just arrived in mailboxID was
-// registered, and consumes the registration.
+// registered, and consumes the registration. A message with a Message-ID
+// only matches that ID; the counted registrations are for messages
+// without one, so only such a message consumes one of them (a counted
+// registration that a message with a Message-ID consumed would leave the
+// message it was meant for announced).
 func (s *arrivalSuppressor) take(mailboxID, messageID string) bool {
 	messageID = normalizeMessageID(messageID)
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireLocked(now)
-	if ids := s.byMailbox[mailboxID]; messageID != "" && ids != nil {
-		if _, ok := ids[messageID]; ok {
-			delete(ids, messageID)
-			return true
+	if messageID != "" {
+		if ids := s.byMailbox[mailboxID]; ids != nil {
+			if _, ok := ids[messageID]; ok {
+				delete(ids, messageID)
+				return true
+			}
 		}
+		return false
 	}
 	if c := s.counts[mailboxID]; c != nil && c.n > 0 {
 		c.n--
 		return true
 	}
 	return false
+}
+
+// forget drops the registrations for mailboxID made before t. An IDLE
+// loop calls it when it takes its baseline: messages already in the
+// mailbox then are never announced (nor looked at with take), so their
+// registrations would only linger and hide later, unrelated arrivals.
+// Counted registrations go only if all of them are older than t.
+func (s *arrivalSuppressor) forget(mailboxID string, t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := t.Add(arrivalSuppressTTL) // expiry of a registration made at t
+	for id, exp := range s.byMailbox[mailboxID] {
+		if exp.Before(cutoff) {
+			delete(s.byMailbox[mailboxID], id)
+		}
+	}
+	if len(s.byMailbox[mailboxID]) == 0 {
+		delete(s.byMailbox, mailboxID)
+	}
+	if c := s.counts[mailboxID]; c != nil && c.expires.Before(cutoff) {
+		delete(s.counts, mailboxID)
+	}
 }
 
 func (s *arrivalSuppressor) expireLocked(now time.Time) {

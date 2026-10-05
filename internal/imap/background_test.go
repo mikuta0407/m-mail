@@ -37,6 +37,9 @@ func TestMoveFailuresSkipPolicy(t *testing.T) {
 	if !f.skip(1, ErrNoSafeExpunge) || !f.skip(1, fmt.Errorf("move: %w", quota)) {
 		t.Fatal("permanent errors must skip at once")
 	}
+	if f.skip(6, refused) || !f.skip(6, ErrMessageNotFound) || f.count != 0 {
+		t.Fatal("a message gone must be skipped at once without counting")
+	}
 	for i := 0; i < 10; i++ {
 		if f.skip(2, errors.New("connection reset")) {
 			t.Fatal("connection errors must never skip")
@@ -64,8 +67,25 @@ func TestArrivalSuppressor(t *testing.T) {
 		t.Fatal("registration must be consumed exactly once")
 	}
 	s.suppressCount("mb", 1)
-	if !s.take("mb", "b@x") || s.take("mb", "c@x") {
-		t.Fatal("count suppression must cover exactly one arrival")
+	if s.take("mb", "b@x") {
+		t.Fatal("a message with a Message-ID consumed a counted registration")
+	}
+	if !s.take("mb", "") || s.take("mb", "") {
+		t.Fatal("count suppression must cover exactly one arrival without Message-ID")
+	}
+
+	// A baseline drops older registrations, not later ones.
+	s.suppressMessageIDs("mb", []string{"old@x", ""})
+	time.Sleep(2 * time.Millisecond)
+	cut := time.Now()
+	time.Sleep(2 * time.Millisecond)
+	s.suppressMessageIDs("mb", []string{"new@x"})
+	s.forget("mb", cut)
+	if s.take("mb", "old@x") || s.take("mb", "") {
+		t.Fatal("registrations from before the baseline kept")
+	}
+	if !s.take("mb", "new@x") {
+		t.Fatal("registration from after the baseline dropped")
 	}
 }
 

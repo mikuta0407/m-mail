@@ -131,6 +131,9 @@ type Client struct {
 	// gate, if set, pauses logins after an authentication failure; it is
 	// shared with the account's IDLE connections.
 	gate *authGate
+	// onSuccess, if set, is called (without the client locked) after a
+	// command succeeded. Set before first use.
+	onSuccess func()
 
 	connMu sync.Mutex // guards conn; held only briefly (never across I/O)
 	conn   *imapclient.Client
@@ -193,13 +196,21 @@ func TestConnection(host, port, tlsMode, username, password string) error {
 // turns out to be dead, it reconnects and retries fn once. fn must therefore
 // be safe to run twice; use DoOnce for non-idempotent operations.
 func (c *Client) Do(ctx context.Context, fn func(*imapclient.Client) error) error {
-	return c.do(ctx, fn, true)
+	return c.succeeded(c.do(ctx, fn, true))
 }
 
 // DoOnce is like Do but never retries fn (e.g. APPEND, where a retry after a
 // dropped connection could store the message twice).
 func (c *Client) DoOnce(ctx context.Context, fn func(*imapclient.Client) error) error {
-	return c.do(ctx, fn, false)
+	return c.succeeded(c.do(ctx, fn, false))
+}
+
+// succeeded calls onSuccess if err is nil and returns err.
+func (c *Client) succeeded(err error) error {
+	if err == nil && c.onSuccess != nil {
+		c.onSuccess()
+	}
+	return err
 }
 
 func (c *Client) do(ctx context.Context, fn func(*imapclient.Client) error, retry bool) error {

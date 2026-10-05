@@ -39,8 +39,11 @@ var idleDialRetryMin = time.Minute
 var errIDLEDial = errors.New("imap: IDLE connect")
 
 // idleHealthyAfter is how long a connection must have been watching the
-// mailbox for its failure to reset the backoff: a server that accepts the
-// login but drops the connection right away must not cause a login storm.
+// mailbox for its end to count as routine: the loop then reconnects after
+// idleRetryDelay. A connection that was dropped sooner (a server closing
+// idle sessions, a restart) also reconnects quickly, but repeated early
+// drops back off exponentially, so a server that accepts the login but
+// drops the connection right away cannot cause a login storm.
 const idleHealthyAfter = time.Minute
 
 // IDLEConfig holds the parameters needed to run an IDLE loop for one mailbox.
@@ -60,11 +63,17 @@ type IDLEConfig struct {
 	// mailbox, and OnError after each failed connection, so the manager
 	// can track the loop's health. Without them (a loop run on its own)
 	// the loop publishes sync.status "idle" / "error" itself.
-	OnReady func()
+	// OnReady gets the mailbox's UIDVALIDITY.
+	OnReady func(uidValidity uint32)
 	OnError func(err error)
 	// Gate, if set, is the account's login gate shared with its other
 	// connections (see authGate).
 	Gate *authGate
+	// ResumeNotify makes the first connection announce the mail after the
+	// stored filter position (Mailbox.LastUID, if valid) instead of only
+	// mail arriving from now on: the loop replaces one that watched the
+	// mailbox up to there (it was restarted after a rename).
+	ResumeNotify bool
 }
 
 // idleState survives reconnects so that messages arriving while the
@@ -99,7 +108,7 @@ type idleState struct {
 // The function blocks until ctx is cancelled.
 func IDLELoop(ctx context.Context, cfg IDLEConfig) {
 	state := &idleState{}
-	backoff := idleRetryDelay
+	backoff := newIDLEBackoff()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -109,13 +118,10 @@ func IDLELoop(ctx context.Context, cfg IDLEConfig) {
 		// cfg by pointer: what a connection learns (UIDVALIDITY, filter
 		// position) must survive into the next one.
 		err := runIDLE(ctx, &cfg, state)
-		if state.ready && time.Since(started) >= idleHealthyAfter {
-			backoff = idleRetryDelay
-		}
 		if ctx.Err() != nil {
 			return
 		}
-		wait := backoff
+		wait := backoff.next(state.ready, time.Since(started))
 		if err != nil {
 			if errors.Is(err, errIDLEDial) {
 				wait = max(wait, idleDialRetryMin)
@@ -141,8 +147,45 @@ func IDLELoop(ctx context.Context, cfg IDLEConfig) {
 			return
 		case <-time.After(wait):
 		}
-		backoff = min(wait*2, idleRetryMax)
+		if !state.ready {
+			backoff.failed = min(wait*2, idleRetryMax)
+		}
 	}
+}
+
+// idleBackoff computes the waits between the connections of an IDLE loop.
+type idleBackoff struct {
+	// failed is the wait after a connection that failed before it watched
+	// the mailbox (connect, login, SELECT); it doubles on each such
+	// failure.
+	failed time.Duration
+	// drops counts the connections in a row that watched the mailbox but
+	// ended before idleHealthyAfter (a failed connection in between ends
+	// the streak; it backs off by itself).
+	drops int
+}
+
+func newIDLEBackoff() *idleBackoff {
+	return &idleBackoff{failed: idleRetryDelay}
+}
+
+// next returns the wait before reconnecting after a connection that lasted
+// lasted and got as far as watching the mailbox (ready) or not. A
+// connection that worked and was then ended by the server (or the
+// network) is followed by a short wait, so new mail is not announced
+// late; only repeated early drops back off.
+func (b *idleBackoff) next(ready bool, lasted time.Duration) time.Duration {
+	if !ready {
+		b.drops = 0
+		return b.failed
+	}
+	b.failed = idleRetryDelay
+	if lasted >= idleHealthyAfter {
+		b.drops = 0
+	} else {
+		b.drops++
+	}
+	return min(idleRetryDelay<<min(max(b.drops-1, 0), 16), idleRetryMax)
 }
 
 func runIDLE(ctx context.Context, cfg *IDLEConfig, state *idleState) error {
@@ -217,6 +260,7 @@ func runIDLE(ctx context.Context, cfg *IDLEConfig, state *idleState) error {
 		return fn()
 	}
 
+	selectStart := time.Now()
 	var selectData *imap.SelectData
 	if err := cmd(func() error {
 		var err error
@@ -280,9 +324,19 @@ func runIDLE(ctx context.Context, cfg *IDLEConfig, state *idleState) error {
 		catchUp = false
 		if !state.initialized && positionValid && imap.UID(cfg.Mailbox.LastUID) < end {
 			// Mail arrived while m-mail was down or nothing watched the
-			// mailbox: filter it (without announcing it).
+			// mailbox: filter it (without announcing it). After a
+			// restart under a new name, it arrived while the old loop
+			// was being replaced: announce it too.
 			state.lastUID = imap.UID(cfg.Mailbox.LastUID)
+			if cfg.ResumeNotify {
+				state.notifyAfter = state.lastUID
+			}
 			catchUp = true
+		}
+		if state.notifyAfter == end {
+			// Messages up to the baseline are never announced: pending
+			// registrations for them would only hide later arrivals.
+			arrivals.forget(cfg.Mailbox.ID, selectStart)
 		}
 		if !cfg.Mailbox.LastUIDSet {
 			_ = cfg.Database.InitializeLastUID(ctx, cfg.Mailbox.ID, int64(selectData.UIDValidity), int64(end))
@@ -302,7 +356,7 @@ func runIDLE(ctx context.Context, cfg *IDLEConfig, state *idleState) error {
 
 	state.ready = true
 	if cfg.OnReady != nil {
-		cfg.OnReady()
+		cfg.OnReady(selectData.UIDValidity)
 	} else {
 		cfg.Broker.Publish(cfg.UserID, notify.Event{
 			Type: notify.EventSyncStatus,
@@ -549,9 +603,10 @@ func checkMailbox(ctx context.Context, cfg *IDLEConfig, conn *imapclient.Client,
 			uidSet.AddNum(uid)
 		}
 		fetchOptions := &imap.FetchOptions{
-			UID:      true,
-			Flags:    true,
-			Envelope: true,
+			UID:          true,
+			Flags:        true,
+			Envelope:     true,
+			InternalDate: true,
 		}
 		if len(filters) > 0 {
 			fetchOptions.BodySection = []*imap.FetchItemBodySection{
@@ -593,7 +648,7 @@ func checkMailbox(ctx context.Context, cfg *IDLEConfig, conn *imapclient.Client,
 					// (and announce it) instead of holding up the
 					// mailbox.
 					slog.Warn("imap: apply filter to new message failed, leaving it unfiltered", "mailbox", cfg.Mailbox.Name, "uid", candidate.UID, "error", err)
-				} else if result.Moved {
+				} else if result.Moved || result.Gone {
 					state.lastUID = uid
 					continue
 				}
@@ -615,6 +670,11 @@ func checkMailbox(ctx context.Context, cfg *IDLEConfig, conn *imapclient.Client,
 				UID:       uint32(msg.UID),
 				Subject:   decodeHeader(msg.Envelope.Subject),
 				Date:      msg.Envelope.Date,
+			}
+			if event.Date.IsZero() {
+				// No (parsable) Date header: the arrival time, as in the
+				// message list.
+				event.Date = msg.InternalDate
 			}
 			for _, addr := range convertIMAPAddresses(msg.Envelope.From) {
 				event.From = append(event.From, notify.Address{Name: addr.Name, Address: addr.Address})

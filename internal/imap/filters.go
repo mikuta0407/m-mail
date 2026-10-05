@@ -38,7 +38,10 @@ type FilterCandidate struct {
 }
 
 type FilterMoveResult struct {
-	Moved           bool
+	Moved bool
+	// Gone is set when the matching message no longer existed (another
+	// client moved or deleted it first): there is nothing to do for it.
+	Gone            bool
 	SourceMailboxID string
 	TargetMailboxID string
 	UID             uint32
@@ -210,12 +213,13 @@ type moveFailures struct {
 }
 
 // skip records a failed move of uid and reports whether to give up on the
-// message: at once if err is permanent, after maxMoveAttempts consecutive
-// failures if it is a server refusal, never for connection problems
-// (everything would fail alike; retrying later is right).
+// message: at once if err is permanent or the message is gone, after
+// maxMoveAttempts consecutive failures if it is a server refusal, never
+// for connection problems (everything would fail alike; retrying later is
+// right).
 func (f *moveFailures) skip(uid imap.UID, err error) bool {
 	switch classifyMoveError(err) {
-	case movePermanent:
+	case movePermanent, moveGone:
 		f.uid, f.count = 0, 0
 		return true
 	case moveRefused:
@@ -240,11 +244,15 @@ const (
 	moveRefused
 	// movePermanent: retrying cannot help.
 	movePermanent
+	// moveGone: the message does not exist (any more); nothing to move.
+	moveGone
 )
 
 // classifyMoveError says how a failed filter move should be handled.
 func classifyMoveError(err error) moveErrorKind {
 	switch {
+	case errors.Is(err, ErrMessageNotFound):
+		return moveGone
 	case errors.Is(err, ErrNoSafeExpunge):
 		return movePermanent
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
@@ -397,6 +405,9 @@ type FilterRunResult struct {
 	Scanned int `json:"scanned"`
 	Matched int `json:"matched"`
 	Moved   int `json:"moved"`
+	// Skipped counts matching messages the server refused to move for
+	// good (over quota, too big, no permission): they stay where they are.
+	Skipped int `json:"skipped"`
 }
 
 // ErrFilterTargetMissing means the filter's target mailbox is not known
@@ -419,8 +430,12 @@ type filterRunKey struct {
 
 // RunFilter applies one filter (enabled or not) to every message already
 // in its source mailboxes, with the same matching as automatic filtering,
-// moving matches to the target in batches of filterRunBatch. It stops at
-// the first failed move; the result then counts what was done before.
+// moving matches to the target in batches of filterRunBatch. A batch the
+// server refuses is moved message by message, and messages it refuses
+// individually are skipped (and counted), so one message that can never
+// be moved does not stop every run at the same place. It stops at the
+// first failed move that is not about one message (connection lost,
+// target gone); the result then counts what was done before.
 // Unread counts of the mailboxes involved and one mail.moved event per
 // source mailbox (UID 0, Count = number moved) are published. Moved
 // messages are not announced as new mail in the target.
@@ -509,11 +524,10 @@ func runFilterOnMailbox(ctx context.Context, client *Client, source, target db.M
 		if err := ctx.Err(); err != nil {
 			return moved, err
 		}
-		var matched imap.UIDSet
+		var matched []imap.UID
 		var messageIDs []string
-		n := 0
 		err := client.Do(ctx, func(c *imapclient.Client) error {
-			matched, messageIDs, n = nil, nil, 0
+			matched, messageIDs = nil, nil
 			if _, err := selectMailbox(c, source.Name, true, uidValidity); err != nil {
 				return err
 			}
@@ -528,9 +542,8 @@ func runFilterOnMailbox(ctx context.Context, client *Client, source, target db.M
 				}
 				candidate := candidateFromFetchMessage(msg)
 				if MatchesFilter(source.ID, candidate, filter) {
-					matched.AddNum(uid)
+					matched = append(matched, uid)
 					messageIDs = append(messageIDs, candidate.MessageID)
-					n++
 				}
 			}
 			return nil
@@ -539,19 +552,91 @@ func runFilterOnMailbox(ctx context.Context, client *Client, source, target db.M
 			return moved, err
 		}
 		result.Scanned += len(chunk)
-		result.Matched += n
-		if n > 0 {
-			arrivals.suppressMessageIDs(target.ID, messageIDs)
-			if err := MoveMessages(ctx, client, source.Name, target.Name, matched, uidValidity); err != nil {
-				return moved, err
-			}
+		result.Matched += len(matched)
+		if len(matched) > 0 {
+			n, skipped, err := moveFilterRunChunk(ctx, client, source, target, matched, messageIDs, uidValidity)
 			moved += n
 			result.Moved += n
+			result.Skipped += skipped
+			if err != nil {
+				return moved, err
+			}
 		}
 		filterRunProgress.Store(key, chunk[len(chunk)-1])
 	}
 	filterRunProgress.Delete(key)
 	return moved, nil
+}
+
+// moveFilterRunChunk moves the matched messages of one RunFilter batch
+// (messageIDs[i] is the Message-ID of uids[i]) and returns how many it
+// moved and how many it skipped because the server refused to move them.
+// One command moves them all; if the server refuses that, each is moved
+// on its own, so that the others still move.
+func moveFilterRunChunk(ctx context.Context, client *Client, source, target db.Mailbox, uids []imap.UID, messageIDs []string, uidValidity uint32) (moved, skipped int, err error) {
+	var set imap.UIDSet
+	for _, uid := range uids {
+		set.AddNum(uid)
+	}
+	arrivals.suppressMessageIDs(target.ID, messageIDs)
+	err = MoveMessages(ctx, client, source.Name, target.Name, set, uidValidity)
+	if err == nil {
+		return len(uids), 0, nil
+	}
+	if classifyMoveError(err) == moveGone {
+		// None of them exists any more (another client moved or
+		// deleted them meanwhile).
+		for _, id := range messageIDs {
+			arrivals.unsuppressMessageID(target.ID, id)
+		}
+		return 0, 0, nil
+	}
+	if !messageMoveRefused(err) {
+		for _, id := range messageIDs {
+			arrivals.unsuppressMessageID(target.ID, id)
+		}
+		return 0, 0, err
+	}
+	slog.Info("imap: filter run batch move refused, moving one by one",
+		"source", source.Name, "target", target.Name, "count", len(uids), "error", err)
+	for i, uid := range uids {
+		err := MoveMessage(ctx, client, source.Name, target.Name, uint32(uid), uidValidity)
+		if err == nil {
+			moved++
+			continue
+		}
+		arrivals.unsuppressMessageID(target.ID, messageIDs[i])
+		if classifyMoveError(err) == moveGone {
+			continue // moved or deleted by another client meanwhile
+		}
+		if !messageMoveRefused(err) {
+			for _, id := range messageIDs[i+1:] {
+				arrivals.unsuppressMessageID(target.ID, id)
+			}
+			return moved, skipped, err
+		}
+		slog.Warn("imap: filter run skipped a message the server refuses to move",
+			"source", source.Name, "target", target.Name, "uid", uid, "error", err)
+		skipped++
+	}
+	return moved, skipped, nil
+}
+
+// messageMoveRefused reports whether a failed MoveMessages is the server
+// refusing the MOVE / COPY itself (quota, size, permission, ...), which
+// may be down to particular messages, rather than a problem of the
+// connection, of a mailbox (gone, UIDVALIDITY changed) or of the server
+// as a whole (no safe way to move). The COPY fallback can also fail after
+// the copy, when moving again would duplicate the messages: those errors
+// do not count.
+func messageMoveRefused(err error) bool {
+	var imapErr *imap.Error
+	if !errors.As(err, &imapErr) || isMailboxGone(err) || classifyMoveError(err) == moveTransient {
+		return false
+	}
+	// MoveMessages prefixes the MOVE / COPY step's errors so.
+	msg := err.Error()
+	return strings.HasPrefix(msg, "move: ") || strings.HasPrefix(msg, "copy: ")
 }
 
 // ApplyFiltersToCandidate moves candidate (a message of sourceMailbox) to
@@ -592,6 +677,9 @@ func ApplyFiltersToCandidate(
 		if err := MoveMessage(ctx, client, sourceMailbox.Name, targetMailbox.Name, candidate.UID, uidValidity); err != nil {
 			if catchUp {
 				arrivals.unsuppressMessageID(targetMailbox.ID, candidate.MessageID)
+			}
+			if classifyMoveError(err) == moveGone {
+				return FilterMoveResult{Gone: true}, nil
 			}
 			return FilterMoveResult{}, err
 		}

@@ -102,6 +102,17 @@ type idleLoop struct {
 	connected bool
 	// failures counts consecutive failed connections.
 	failures int
+	// uidValidity is the mailbox's UIDVALIDITY when the loop last started
+	// watching it (0 = not yet).
+	uidValidity uint32
+}
+
+// handlesMailbox reports whether the loop is in charge of filtering its
+// mailbox's new mail: while it is watching it and while its first
+// connection is still being set up. Once a connection failed, until one
+// works again, the periodic filter pass covers the mailbox.
+func (l *idleLoop) handlesMailbox() bool {
+	return l.connected || l.failures == 0
 }
 
 // requestResync asks runAccount to resync the mailbox list soon.
@@ -239,14 +250,15 @@ func (m *AccountManager) RequestResync(accountID string) {
 // not to announce the messages with these Message-IDs (angle brackets
 // optional) when they arrive: m-mail itself is about to move or append
 // them there (manual move, Sent copy, draft save). Registrations expire
-// after a few minutes. IDs that are "" count as with SuppressNextNewMail.
+// after a few minutes. IDs that are "" stand for messages without a
+// Message-ID and count as with SuppressNextNewMail.
 func (m *AccountManager) SuppressNewMailNotifications(mailboxID string, messageIDs ...string) {
 	arrivals.suppressMessageIDs(mailboxID, messageIDs)
 }
 
-// SuppressNextNewMail is SuppressNewMailNotifications for n messages whose
-// Message-IDs are not known: the next n arrivals in mailboxID that match
-// no registered Message-ID are not announced (within a few minutes).
+// SuppressNextNewMail is SuppressNewMailNotifications for n messages
+// without a Message-ID: the next n arrivals in mailboxID that have no
+// Message-ID are not announced (within a few minutes).
 func (m *AccountManager) SuppressNextNewMail(mailboxID string, n int) {
 	arrivals.suppressCount(mailboxID, n)
 }
@@ -279,6 +291,7 @@ func (m *AccountManager) StartFilterRun(userID string, filter db.MailFilter, don
 			Scanned:  result.Scanned,
 			Matched:  result.Matched,
 			Moved:    result.Moved,
+			Skipped:  result.Skipped,
 		}
 		switch {
 		case err == nil:
@@ -320,6 +333,22 @@ func (m *AccountManager) idleWatching(accountID, mailboxID string) bool {
 	}
 	loop, ok := state.loops[mailboxID]
 	return ok && loop.connected
+}
+
+// idleHandles reports whether an IDLE loop filters the mailbox's new mail,
+// so the periodic filter pass must leave it alone (see
+// idleLoop.handlesMailbox): a loop just started catches up by itself, and
+// the pass processing the same messages at the same time would move (and
+// report) them twice.
+func (m *AccountManager) idleHandles(accountID, mailboxID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	state, ok := m.states[accountID]
+	if !ok {
+		return false
+	}
+	loop, ok := state.loops[mailboxID]
+	return ok && loop.handlesMailbox()
 }
 
 // --- internal ---
@@ -388,6 +417,9 @@ func (m *AccountManager) startAccount(account db.AccountWithSecret, userID strin
 		status:    "syncing",
 	}
 	m.states[account.ID] = state
+	// Any command that works proves the connection is back: the account
+	// leaves "error" at once instead of at the next health check.
+	opClient.onSuccess = func() { m.clearOpError(state) }
 	m.publishSyncStatus(userID, account.ID, "syncing", "Connecting and syncing account.")
 	m.goLocked(func() { m.runAccount(state) })
 	return nil
@@ -402,11 +434,9 @@ func (m *AccountManager) runAccount(state *accountState) {
 
 	backoff := initRetryInitial
 	for {
-		changed, err := SyncMailboxes(ctx, state.opClient, accountID, m.database)
+		result, err := syncMailboxes(ctx, state.opClient, accountID, m.database)
 		if err == nil {
-			if changed {
-				m.publishMailboxesChanged(state)
-			}
+			m.publishSyncResult(state, result)
 			break
 		}
 		if ctx.Err() != nil {
@@ -434,7 +464,7 @@ func (m *AccountManager) runAccount(state *accountState) {
 	if ctx.Err() == nil && !m.stopped {
 		m.goLocked(func() {
 			RunFilterLoop(ctx, accountID, state.userID, state.opClient, m.database, m.broker,
-				func(mailboxID string) bool { return m.idleWatching(accountID, mailboxID) },
+				func(mailboxID string) bool { return m.idleHandles(accountID, mailboxID) },
 				state.requestResync)
 		})
 	}
@@ -469,9 +499,10 @@ func (m *AccountManager) runAccount(state *accountState) {
 }
 
 // resyncMailboxes re-reads the mailbox list, then stops IDLE loops of
-// removed mailboxes and starts missing ones.
+// removed mailboxes and starts missing ones (and restarts those of renamed
+// or recreated mailboxes).
 func (m *AccountManager) resyncMailboxes(state *accountState) {
-	changed, err := SyncMailboxes(state.ctx, state.opClient, state.account.ID, m.database)
+	result, err := syncMailboxes(state.ctx, state.opClient, state.account.ID, m.database)
 	if err != nil {
 		if state.ctx.Err() == nil {
 			slog.Warn("manager: mailbox resync failed", "account", state.account.ID, "error", err)
@@ -479,7 +510,26 @@ func (m *AccountManager) resyncMailboxes(state *accountState) {
 		return
 	}
 	m.reconcileIDLELoops(state)
-	if changed {
+	m.publishSyncResult(state, result)
+}
+
+// publishSyncResult tells clients what a mailbox list sync changed.
+func (m *AccountManager) publishSyncResult(state *accountState, result mailboxSyncResult) {
+	if m.broker == nil {
+		return
+	}
+	for _, mb := range result.reset {
+		// Every UID clients cached for the mailbox is void.
+		m.broker.Publish(state.userID, notify.Event{
+			Type: notify.EventMailboxReset,
+			Data: notify.MailboxResetData{
+				AccountID:   state.account.ID,
+				MailboxID:   mb.ID,
+				UIDValidity: uint32(mb.UIDValidity),
+			},
+		})
+	}
+	if result.changed {
 		m.publishMailboxesChanged(state)
 	}
 }
@@ -488,7 +538,11 @@ func (m *AccountManager) resyncMailboxes(state *accountState) {
 // selectable mailboxes in the DB. Loops already running are kept (a
 // mailbox enabled later never displaces one that works); free connections
 // go to waiting mailboxes in name order. A loop whose mailbox was renamed
-// is restarted under the new name. The DB is read without the manager
+// is restarted under the new name, announcing what arrived meanwhile; one
+// whose mailbox has a different UIDVALIDITY than the loop saw (the folder
+// was deleted and recreated: the old connection may keep watching the
+// deleted one without ever hearing of new mail) is restarted too. The DB
+// is read without the manager
 // lock; reconcileMu makes sure an older read is never applied after a
 // newer one.
 func (m *AccountManager) reconcileIDLELoops(state *accountState) {
@@ -515,9 +569,20 @@ func (m *AccountManager) reconcileIDLELoops(state *accountState) {
 	for _, mb := range mailboxes {
 		want[mb.ID] = mb
 	}
+	resume := map[string]bool{}
 	for id := range state.idleLoops {
 		mb, ok := want[id]
-		if loop := state.loops[id]; !ok || (loop != nil && loop.name != mb.Name) {
+		loop := state.loops[id]
+		if !ok || loop == nil {
+			m.stopIDLELoopLocked(state, id)
+			continue
+		}
+		recreated := loop.uidValidity != 0 && mb.UIDValidity != 0 && int64(loop.uidValidity) != mb.UIDValidity
+		if recreated || loop.name != mb.Name {
+			slog.Info("manager: restarting IDLE loop",
+				"account", accountID, "mailbox", mb.Name, "old_name", loop.name, "recreated", recreated)
+			// Renamed: the new loop takes over where this one stopped.
+			resume[id] = !recreated && loop.uidValidity != 0
 			m.stopIDLELoopLocked(state, id)
 		}
 	}
@@ -530,7 +595,7 @@ func (m *AccountManager) reconcileIDLELoops(state *accountState) {
 			waiting = append(waiting, mb.Name)
 			continue
 		}
-		if err := m.startIDLELoopLocked(state, mb); err != nil {
+		if err := m.startIDLELoopLocked(state, mb, resume[mb.ID]); err != nil {
 			slog.Warn("manager: start IDLE failed",
 				"account", accountID, "mailbox", mb.Name, "error", err)
 		}
@@ -561,6 +626,17 @@ func (m *AccountManager) setOpHealth(state *accountState, err error) {
 	}
 	state.opErr = err
 	m.refreshHealthLocked(state)
+}
+
+// clearOpError forgets the op connection's error after a command on it
+// succeeded.
+func (m *AccountManager) clearOpError(state *accountState) {
+	m.mu.RLock()
+	failing := state.opErr != nil
+	m.mu.RUnlock()
+	if failing {
+		m.setOpHealth(state, nil)
+	}
 }
 
 // refreshHealthLocked publishes sync.status when the account's overall
@@ -614,8 +690,9 @@ func (m *AccountManager) publishSyncStatus(userID, accountID, status, message st
 }
 
 // startIDLELoopLocked starts an IDLE loop goroutine. Caller must hold m.mu.
-// It is a no-op if a loop already runs for the mailbox.
-func (m *AccountManager) startIDLELoopLocked(state *accountState, mailbox db.Mailbox) error {
+// It is a no-op if a loop already runs for the mailbox. resume: see
+// IDLEConfig.ResumeNotify.
+func (m *AccountManager) startIDLELoopLocked(state *accountState, mailbox db.Mailbox, resume bool) error {
 	if m.stopped || state.ctx.Err() != nil {
 		return fmt.Errorf("account %s is stopping", state.account.ID)
 	}
@@ -663,9 +740,12 @@ func (m *AccountManager) startIDLELoopLocked(state *accountState, mailbox db.Mai
 		Broker:        m.broker,
 		Database:      m.database,
 		OnMailboxGone: state.requestResync,
-		OnReady:       func() { update(func() { loop.connected, loop.failures = true, 0 }) },
-		OnError:       func(error) { update(func() { loop.connected = false; loop.failures++ }) },
-		Gate:          state.gate,
+		OnReady: func(uidValidity uint32) {
+			update(func() { loop.connected, loop.failures, loop.uidValidity = true, 0, uidValidity })
+		},
+		OnError:      func(error) { update(func() { loop.connected = false; loop.failures++ }) },
+		Gate:         state.gate,
+		ResumeNotify: resume,
 	}
 
 	m.goLocked(func() {
