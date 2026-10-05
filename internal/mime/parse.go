@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"mime/quotedprintable"
 	"strings"
 	"time"
 
@@ -83,9 +82,9 @@ type otherPart struct {
 //
 // Parsing is lenient: a part with an unknown charset is decoded by guessing
 // (see decodeCharset), one with an unknown transfer encoding is kept with
-// its raw body, broken base64 is decoded as far as possible, and a
-// malformed multipart structure (e.g. a missing closing boundary) ends
-// parsing with the parts read so far.
+// its raw body, broken base64 and quoted-printable are decoded as far as
+// possible, and a malformed multipart structure (e.g. a missing closing
+// boundary) ends parsing with the parts read so far.
 func Parse(raw []byte) (*ParsedMessage, error) {
 	msg := &ParsedMessage{
 		Attachments: []PartInfo{},
@@ -252,6 +251,16 @@ func (n *mimeNode) render() rendered {
 		}
 	}
 	out.plain, out.html = plain.String(), htmlBuf.String()
+	// An HTML-only part makes the plain text incomplete: with an HTML body
+	// plus a plain list footer it would be just the footer, which the
+	// client would quote in replies. Leave it empty then, so that the text
+	// is derived from the HTML (which has the plain parts too).
+	for _, c := range children {
+		if c.hasHTML && !c.hasPlain {
+			out.plain, out.hasPlain = "", false
+			break
+		}
+	}
 	return out
 }
 
@@ -504,7 +513,7 @@ func newLeafPart(idx int, h textproto.Header, ct string, ctParams map[string]str
 func transferDecoder(enc string, r io.Reader) (io.Reader, bool) {
 	switch strings.ToLower(strings.TrimSpace(enc)) {
 	case "quoted-printable":
-		return quotedprintable.NewReader(r), true
+		return newLenientQPReader(r), true
 	case "base64":
 		return newLenientBase64Reader(r), true
 	case "7bit", "8bit", "binary", "":
@@ -525,10 +534,18 @@ func msgIDHeader(h mail.Header, key string) string {
 	return strings.Join(strings.Fields(h.Get(key)), " ")
 }
 
+// convertAddressList converts parsed addresses. Encoded-words inside a
+// quoted display name ("=?UTF-8?B?...?=" <a@example.com>) are not decoded
+// by the address parser (RFC 2047 5 forbids them there) but are common, so
+// they are decoded here.
 func convertAddressList(addrs []*mail.Address, _ error) []Address {
 	out := make([]Address, 0, len(addrs))
 	for _, a := range addrs {
-		out = append(out, Address{Name: a.Name, Address: a.Address})
+		name := a.Name
+		if strings.Contains(name, "=?") {
+			name = DecodeHeader(name)
+		}
+		out = append(out, Address{Name: name, Address: a.Address})
 	}
 	return out
 }

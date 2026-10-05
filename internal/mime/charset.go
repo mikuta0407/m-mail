@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"io"
 	"mime"
+	"regexp"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -130,8 +131,9 @@ func lookupCharset(label string) (encoding.Encoding, charsetKind) {
 }
 
 // decodeCharset converts body, labelled with charset label, to UTF-8. An
-// unknown label, or US-ASCII with 8-bit bytes, falls back to guessing
-// (decodeUnlabeled); invalid UTF-8 labelled UTF-8 is tried as a Japanese
+// unknown label, US-ASCII or ISO-2022-JP with 8-bit bytes, falls back to
+// guessing (decodeUnlabeled); invalid UTF-8 labelled UTF-8, or a body that
+// is invalid in its declared charset, is tried as UTF-8 / a Japanese
 // charset before invalid sequences are replaced.
 func decodeCharset(body []byte, label string, isHTML bool) string {
 	enc, kind := lookupCharset(label)
@@ -152,11 +154,35 @@ func decodeCharset(body []byte, label string, isHTML bool) string {
 	case charsetUTF7:
 		return decodeUTF7(body)
 	case charsetOther:
-		if s, ok := decodeWith(enc, body); ok {
-			return s
+		// ISO-2022-JP is 7-bit: 8-bit bytes mean the label is wrong.
+		if enc == japanese.ISO2022JP && !isASCII(body) {
+			break
 		}
+		s, ok := decodeWith(enc, body)
+		if !ok {
+			break
+		}
+		// x/text decoders replace invalid sequences instead of failing:
+		// replacement characters that the input did not contain also
+		// mean a wrong label (e.g. UTF-8 or Shift_JIS labelled EUC-JP).
+		// A guess is only taken if it decodes cleanly.
+		if strings.Count(s, "\uFFFD") > bytes.Count(body, []byte("\uFFFD")) {
+			if g, ok := guessClean(body); ok {
+				return g
+			}
+		}
+		return s
 	}
 	return decodeUnlabeled(body, isHTML)
+}
+
+// guessClean is decodeUnlabeled without the fallbacks that cannot fail:
+// the body as UTF-8 or a Japanese charset, if it is valid in one of them.
+func guessClean(body []byte) (string, bool) {
+	if !hasISO2022JPEscape(body) && utf8.Valid(body) {
+		return string(body), true
+	}
+	return guessJapanese(body)
 }
 
 // decodeUnlabeled guesses the charset of text without a (known) charset
@@ -315,6 +341,7 @@ func DecodeHeader(s string) string {
 	if !utf8.ValidString(s) {
 		s = decodeUnlabeled([]byte(s), false)
 	}
+	s = padEncodedWords(s)
 	decoded, err := headerWordDecoder.DecodeHeader(s)
 	if err != nil {
 		return s
@@ -322,31 +349,55 @@ func DecodeHeader(s string) string {
 	return decoded
 }
 
+// encodedWordB matches an RFC 2047 "B" encoded-word.
+var encodedWordB = regexp.MustCompile(`=\?[^?\s]+\?[bB]\?([^?\s]*)\?=`)
+
+// padEncodedWords adds the missing padding to "B" encoded-words, which
+// some mailers omit and mime.WordDecoder rejects (leaving them raw).
+func padEncodedWords(s string) string {
+	if !strings.Contains(s, "=?") {
+		return s
+	}
+	return encodedWordB.ReplaceAllStringFunc(s, func(w string) string {
+		text := encodedWordB.FindStringSubmatch(w)[1]
+		if n := len(text) % 4; n >= 2 {
+			return w[:len(w)-2] + strings.Repeat("=", 4-n) + "?="
+		}
+		return w
+	})
+}
+
 // fixHeaderBytes converts raw 8-bit (non-UTF-8) values of the header fields
 // that are displayed (subject, addresses, file names) to UTF-8, so that
 // go-message's parsers and the JSON encoder don't turn them into U+FFFD.
+// In the subject and address fields, unpadded "B" encoded-words are padded
+// so that go-message's decoder accepts them (file names are decoded by
+// DecodeHeader, which pads them itself).
 func fixHeaderBytes(h interface {
 	Values(string) []string
 	Del(string)
 	Add(string, string)
 }) {
 	for _, key := range []string{"Subject", "From", "To", "Cc", "Bcc", "Reply-To", "Content-Type", "Content-Disposition"} {
+		pad := key != "Content-Type" && key != "Content-Disposition"
 		vals := h.Values(key)
-		bad := false
-		for _, v := range vals {
-			if !utf8.ValidString(v) {
-				bad = true
-				break
-			}
-		}
-		if !bad {
-			continue
-		}
-		h.Del(key)
-		for _, v := range vals {
+		fixed := make([]string, len(vals))
+		changed := false
+		for i, v := range vals {
 			if !utf8.ValidString(v) {
 				v = decodeUnlabeled([]byte(v), false)
 			}
+			if pad {
+				v = padEncodedWords(v)
+			}
+			fixed[i] = v
+			changed = changed || v != vals[i]
+		}
+		if !changed {
+			continue
+		}
+		h.Del(key)
+		for _, v := range fixed {
 			h.Add(key, v)
 		}
 	}
