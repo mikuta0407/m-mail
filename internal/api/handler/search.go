@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // tz names must load on hosts without a zone database
 
 	"github.com/mikuta0407/m-mail/internal/auth"
 	imappkg "github.com/mikuta0407/m-mail/internal/imap"
@@ -53,17 +54,20 @@ const (
 )
 
 // Search handles GET /api/search
-// Query params: account_id, mailbox_id (optional), q, from, subject, to, since, before (YYYY-MM-DD), offset, limit
+// Query params: account_id, mailbox_id (optional), q, from, subject, to, since, before (YYYY-MM-DD), tz, offset, limit
 //
 // q, from, subject and to are split into whitespace-separated terms ("quoted
-// phrases" stay one term) that must all match; to matches To or Cc. since
-// and before are inclusive calendar dates compared with the Date header's
-// date (IMAP SENTSINCE / SENTBEFORE, as written by the sender, time zone
-// disregarded).
+// phrases" stay one term) that must all match; to matches To or Cc. At
+// least one term or date is required (400 BAD_REQUEST). since and before
+// are inclusive calendar dates compared with the date of the Date header
+// (INTERNALDATE without one). With tz, an IANA time zone name such as
+// "Asia/Tokyo" (the reader's), that is the date in that zone, as lists show
+// it; without, the date as written by the sender (IMAP SENTSINCE /
+// SENTBEFORE, time zone disregarded).
 //
 // With mailbox_id, a failed search is an error (400
 // SEARCH_CHARSET_UNSUPPORTED if the server can't search the text, 404
-// MAILBOX_NOT_FOUND, 502 IMAP_ERROR). Across mailboxes, \Noselect ones are
+// MAILBOX_NOT_FOUND, also when mailbox_id is unknown, 502 IMAP_ERROR). Across mailboxes, \Noselect ones are
 // skipped and failing ones are listed in failed_mailboxes with partial
 // set; only when every mailbox failed is the search an error.
 func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
@@ -120,15 +124,23 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 		crit.Before = t.AddDate(0, 0, 1)
 	}
 
-	// At least one criterion required
-	if crit.Query == "" && crit.From == "" && crit.Subject == "" && crit.To == "" && crit.Since.IsZero() && crit.Before.IsZero() {
-		writeError(w, http.StatusBadRequest, "at least one search criterion is required", "BAD_REQUEST")
-		return
+	if tz := r.URL.Query().Get("tz"); tz != "" {
+		loc, err := loadSearchLocation(tz)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "tz must be an IANA time zone name", "BAD_REQUEST")
+			return
+		}
+		crit.Location = loc
 	}
 
-	client := h.manager.GetOpClient(accountID)
-	if client == nil {
-		writeError(w, http.StatusServiceUnavailable, "account not connected", "ACCOUNT_NOT_CONNECTED")
+	// At least one criterion required. Strings without terms (e.g. `""`)
+	// match everything, so they don't count.
+	terms := 0
+	for _, s := range []string{crit.Query, crit.From, crit.Subject, crit.To} {
+		terms += len(imappkg.SearchTerms(s))
+	}
+	if terms == 0 && crit.Since.IsZero() && crit.Before.IsZero() {
+		writeError(w, http.StatusBadRequest, "at least one search criterion is required", "BAD_REQUEST")
 		return
 	}
 
@@ -137,8 +149,14 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	var mailboxes []db.Mailbox
 	if specificMailboxID != "" {
 		mb, err := h.db.GetMailboxByID(r.Context(), specificMailboxID)
+		if errors.Is(err, db.ErrNotFound) {
+			// Deleted meanwhile (e.g. by a resync): as when the server
+			// says it no longer exists.
+			writeError(w, http.StatusNotFound, "mailbox not found", "MAILBOX_NOT_FOUND")
+			return
+		}
 		if err != nil {
-			writeError(w, http.StatusNotFound, "mailbox not found", "NOT_FOUND")
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 			return
 		}
 		if mb.AccountID != accountID {
@@ -161,6 +179,12 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 				mailboxes = append(mailboxes, mb)
 			}
 		}
+	}
+
+	client := h.manager.GetOpClient(accountID)
+	if client == nil {
+		writeError(w, http.StatusServiceUnavailable, "account not connected", "ACCOUNT_NOT_CONNECTED")
+		return
 	}
 
 	var results []searchResultItem
@@ -255,6 +279,15 @@ func (h *SearchHandler) writeSearchError(w http.ResponseWriter, accountID string
 func isBadCharset(err error) bool {
 	var imapErr *imap.Error
 	return errors.As(err, &imapErr) && imapErr.Code == imap.ResponseCodeBadCharset
+}
+
+// loadSearchLocation loads the time zone named tz (IANA names only; the
+// zone database is embedded, so this does not depend on the host's).
+func loadSearchLocation(tz string) (*time.Location, error) {
+	if tz == "Local" {
+		return nil, errors.New("tz: Local is not a zone name")
+	}
+	return time.LoadLocation(tz)
 }
 
 func parseNonNegativeInt(raw string, fallback int) int {
