@@ -26,18 +26,35 @@ func InitMailboxes(ctx context.Context, opClient *Client, accountID string, data
 // renamed on the server is recognised when a vanished row and a new folder
 // have the same (non-zero) UIDVALIDITY, which servers keep on RENAME: the
 // row is renamed in place, so its filters and notification settings stay.
+// The UIDVALIDITY of every selectable folder is recorded, so that works
+// for any folder, and a folder whose UIDVALIDITY changed (deleted and
+// recreated under the same name) has its filter position reset.
 // Enabled filters whose target is gone or cannot be selected are disabled.
 // changed reports whether mailboxes were added, removed or renamed or
 // changed attributes or delimiter, i.e. whether clients should refetch
 // the list.
 func SyncMailboxes(ctx context.Context, opClient *Client, accountID string, database *db.DB) (changed bool, err error) {
+	result, err := syncMailboxes(ctx, opClient, accountID, database)
+	return result.changed, err
+}
+
+// mailboxSyncResult is what syncMailboxes found.
+type mailboxSyncResult struct {
+	// changed: see SyncMailboxes.
+	changed bool
+	// reset lists the mailboxes whose UIDVALIDITY changed: every UID
+	// cached for them is void.
+	reset []db.Mailbox
+}
+
+func syncMailboxes(ctx context.Context, opClient *Client, accountID string, database *db.DB) (result mailboxSyncResult, err error) {
 	mailboxes, err := ListMailboxes(ctx, opClient)
 	if err != nil {
-		return false, fmt.Errorf("list mailboxes: %w", err)
+		return result, fmt.Errorf("list mailboxes: %w", err)
 	}
 	before, err := database.ListMailboxes(ctx, accountID)
 	if err != nil {
-		return false, err
+		return result, err
 	}
 	beforeByName := make(map[string]db.Mailbox, len(before))
 	for _, mb := range before {
@@ -53,7 +70,7 @@ func SyncMailboxes(ctx context.Context, opClient *Client, accountID string, data
 	// Every account has an INBOX: a listing without one is broken (or
 	// truncated) and must not wipe the mailbox rows and their settings.
 	if hasInbox {
-		for oldName, newName := range detectRenames(ctx, opClient, before, mailboxes) {
+		for oldName, newName := range detectRenames(before, mailboxes) {
 			mb := beforeByName[oldName]
 			if err := database.RenameMailbox(ctx, accountID, mb.ID, newName); err != nil {
 				slog.Warn("imap: failed to rename mailbox row",
@@ -64,7 +81,7 @@ func SyncMailboxes(ctx context.Context, opClient *Client, accountID string, data
 			delete(beforeByName, oldName)
 			mb.Name = newName
 			beforeByName[newName] = mb
-			changed = true
+			result.changed = true
 		}
 	}
 
@@ -72,22 +89,39 @@ func SyncMailboxes(ctx context.Context, opClient *Client, accountID string, data
 	for _, info := range mailboxes {
 		names = append(names, info.Name)
 		old, existed := beforeByName[info.Name]
-		attrs := info.Attributes
-		if attrs == nil {
-			attrs = []string{}
-		}
-		if !existed || old.Delimiter != info.Delimiter || !slices.Equal(old.Attributes, attrs) {
-			changed = true
+		attrs := storedAttributes(info.Attributes)
+		if !existed || old.Delimiter != info.Delimiter || !sameAttributes(old.Attributes, attrs) {
+			result.changed = true
 		}
 		params := db.MailboxUpsertParams{
 			Name:       info.Name,
 			Delimiter:  info.Delimiter,
 			Attributes: attrs,
 		}
-		if _, err := database.UpsertMailbox(ctx, accountID, params); err != nil {
+		row, err := database.UpsertMailbox(ctx, accountID, params)
+		if err != nil {
 			slog.Warn("imap: failed to upsert mailbox",
 				"account", accountID, "mailbox", info.Name, "error", err)
 			continue
+		}
+		if info.UIDValidity == 0 || int64(info.UIDValidity) == row.UIDValidity {
+			continue
+		}
+		// Record the UIDVALIDITY; a different known one means the folder
+		// was recreated. The filter position is only touched then (it
+		// refers to the old UIDs), so recording never moves a position.
+		reset, err := database.RecordUIDValidity(ctx, row.ID, row.UIDValidity, int64(info.UIDValidity), int64(info.UIDNext)-1)
+		if err != nil {
+			slog.Warn("imap: failed to record UIDVALIDITY",
+				"account", accountID, "mailbox", info.Name, "error", err)
+			continue
+		}
+		if reset {
+			slog.Warn("imap: UIDVALIDITY changed",
+				"account", accountID, "mailbox", info.Name,
+				"old", row.UIDValidity, "new", info.UIDValidity)
+			row.UIDValidity = int64(info.UIDValidity)
+			result.reset = append(result.reset, row)
 		}
 	}
 
@@ -96,11 +130,11 @@ func SyncMailboxes(ctx context.Context, opClient *Client, accountID string, data
 	} else {
 		removed, err := database.DeleteMailboxesExcept(ctx, accountID, names)
 		if err != nil {
-			return changed, fmt.Errorf("delete stale mailboxes: %w", err)
+			return result, fmt.Errorf("delete stale mailboxes: %w", err)
 		}
 		for _, mb := range removed {
 			slog.Info("imap: mailbox removed on server", "account", accountID, "mailbox", mb.Name)
-			changed = true
+			result.changed = true
 		}
 	}
 
@@ -112,15 +146,54 @@ func SyncMailboxes(ctx context.Context, opClient *Client, accountID string, data
 		slog.Info("imap: disabled filters whose target cannot receive mail", "account", accountID, "count", n)
 	}
 
-	slog.Debug("imap: mailboxes synced", "account", accountID, "count", len(mailboxes), "changed", changed)
-	return changed, nil
+	slog.Debug("imap: mailboxes synced", "account", accountID, "count", len(mailboxes), "changed", result.changed)
+	return result, nil
+}
+
+// volatileAttribute reports whether a LIST attribute says nothing about
+// the folder itself: \Marked / \Unmarked flip whenever mail arrives or is
+// read (Dovecot sends them), so they are neither stored nor compared.
+func volatileAttribute(attr string) bool {
+	return strings.EqualFold(attr, `\Marked`) || strings.EqualFold(attr, `\Unmarked`)
+}
+
+// storedAttributes returns the attributes of a listed mailbox as stored:
+// without the volatile ones, never nil.
+func storedAttributes(attrs []string) []string {
+	out := []string{}
+	for _, attr := range attrs {
+		if !volatileAttribute(attr) {
+			out = append(out, attr)
+		}
+	}
+	return out
+}
+
+// sameAttributes reports whether two attribute lists are equal for
+// mailboxes.changed, compared case-insensitively and in any order. The
+// volatile attributes are ignored, and so are \HasChildren /
+// \HasNoChildren: they only change together with a child folder being
+// added or removed, which is a change of its own.
+func sameAttributes(a, b []string) bool {
+	norm := func(attrs []string) []string {
+		var out []string
+		for _, attr := range attrs {
+			if volatileAttribute(attr) || strings.EqualFold(attr, `\HasChildren`) || strings.EqualFold(attr, `\HasNoChildren`) {
+				continue
+			}
+			out = append(out, strings.ToLower(attr))
+		}
+		slices.Sort(out)
+		return out
+	}
+	return slices.Equal(norm(a), norm(b))
 }
 
 // detectRenames pairs mailbox rows the listing no longer has with newly
 // listed folders of the same UIDVALIDITY and returns old name -> new name.
 // Only unambiguous pairs count (one vanished row and one new folder per
 // UIDVALIDITY value); everything else is treated as delete + create.
-func detectRenames(ctx context.Context, opClient *Client, before []db.Mailbox, listed []MailboxInfo) map[string]string {
+func detectRenames(before []db.Mailbox, listed []MailboxInfo) map[string]string {
 	listedNames := make(map[string]bool, len(listed))
 	for _, info := range listed {
 		listedNames[info.Name] = true
@@ -136,26 +209,12 @@ func detectRenames(ctx context.Context, opClient *Client, before []db.Mailbox, l
 	if len(goneByValidity) == 0 {
 		return nil
 	}
-	var added []string
+	addedByValidity := map[uint32][]string{}
 	for _, info := range listed {
-		if beforeNames[info.Name] || !(db.Mailbox{Attributes: info.Attributes}).Selectable() {
+		if beforeNames[info.Name] || !mailboxInfoSelectable(info) || info.UIDValidity == 0 {
 			continue
 		}
-		added = append(added, info.Name)
-	}
-	if len(added) == 0 {
-		return nil
-	}
-	validities, err := statusUIDValidities(ctx, opClient, added)
-	if err != nil {
-		slog.Warn("imap: STATUS of new mailboxes failed, renames not detected", "error", err)
-		return nil
-	}
-	addedByValidity := map[uint32][]string{}
-	for name, v := range validities {
-		if v != 0 {
-			addedByValidity[v] = append(addedByValidity[v], name)
-		}
+		addedByValidity[info.UIDValidity] = append(addedByValidity[info.UIDValidity], info.Name)
 	}
 	renames := map[string]string{}
 	for v, gone := range goneByValidity {

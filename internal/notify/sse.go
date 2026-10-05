@@ -66,7 +66,9 @@ type FilterRunDoneData struct {
 	Scanned  int    `json:"scanned"`
 	Matched  int    `json:"matched"`
 	Moved    int    `json:"moved"`
-	Error    string `json:"error,omitempty"`
+	// Skipped counts matching messages the server refused to move.
+	Skipped int    `json:"skipped"`
+	Error   string `json:"error,omitempty"`
 }
 
 // MailMovedData is the payload for mail.moved events.

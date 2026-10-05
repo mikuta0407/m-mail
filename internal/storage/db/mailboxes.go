@@ -72,6 +72,37 @@ func (db *DB) ResetMailboxUIDs(ctx context.Context, mailboxID string, uidValidit
 	return err
 }
 
+// RecordUIDValidity stores the UIDVALIDITY the mailbox list sync read for
+// a mailbox whose stored one is oldUIDValidity (compare-and-swap: nothing
+// happens if another writer changed it meanwhile). An unknown (0) old
+// value is simply filled in; the filter pass position is left alone, it
+// refers to the current UIDs. A different known value means the folder
+// was recreated: a set position then restarts at endUID, the current end
+// of the mailbox (endUID < 0: unknown, the position is cleared and the
+// next filter pass baselines it). reset reports that case.
+func (db *DB) RecordUIDValidity(ctx context.Context, mailboxID string, oldUIDValidity, uidValidity, endUID int64) (reset bool, err error) {
+	if oldUIDValidity == 0 {
+		_, err := db.ExecContext(ctx,
+			`UPDATE mailboxes SET uid_validity = ? WHERE id = ? AND uid_validity = 0`,
+			uidValidity, mailboxID,
+		)
+		return false, err
+	}
+	res, err := db.ExecContext(ctx, `
+		UPDATE mailboxes
+		SET uid_validity = ?,
+		    last_uid = CASE WHEN last_uid_set = 1 AND ? >= 0 THEN ? ELSE last_uid END,
+		    last_uid_set = CASE WHEN ? < 0 THEN 0 ELSE last_uid_set END
+		WHERE id = ? AND uid_validity = ?`,
+		uidValidity, endUID, endUID, endUID, mailboxID, oldUIDValidity,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // ListMailboxes returns all mailboxes for the given account.
 func (db *DB) ListMailboxes(ctx context.Context, accountID string) ([]Mailbox, error) {
 	rows, err := db.QueryContext(ctx, `

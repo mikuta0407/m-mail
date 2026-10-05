@@ -150,13 +150,65 @@ func TestDisableFiltersWithUnselectableTarget(t *testing.T) {
 		t.Fatalf("noselect target: n = %d, %v", n, err)
 	}
 	got, _ := database.GetFilter(ctx, userID, f.ID)
-	if got.Enabled {
-		t.Fatal("filter still enabled")
+	if got.Enabled || got.TargetMailboxID != "" {
+		t.Fatalf("filter not disabled and cleared: %+v", got)
+	}
+	if n, err := database.DisableFiltersWithUnselectableTarget(ctx, accountID); err != nil || n != 0 {
+		t.Fatalf("second run: n = %d, %v", n, err)
 	}
 	if err := database.RenameMailbox(ctx, accountID, target.ID, "T2"); err != nil {
 		t.Fatal(err)
 	}
 	if m, _ := database.GetMailboxByID(ctx, target.ID); m.Name != "T2" {
 		t.Fatalf("rename: %+v", m)
+	}
+}
+
+// Recording a UIDVALIDITY fills in an unknown one without touching the
+// filter position; a changed one restarts a set position at the new end
+// (or clears it when the end is unknown), only if nobody changed it first.
+func TestRecordUIDValidity(t *testing.T) {
+	ctx := context.Background()
+	database := openTestDB(t)
+	_, accountID := createMailboxTestAccount(t, database)
+	mb, _ := database.UpsertMailbox(ctx, accountID, storagedb.MailboxUpsertParams{Name: "A", Delimiter: "/"})
+	get := func() storagedb.Mailbox {
+		m, err := database.GetMailboxByID(ctx, mb.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	// Unknown before, no position: only the UIDVALIDITY is stored.
+	if reset, err := database.RecordUIDValidity(ctx, mb.ID, 0, 7, 20); err != nil || reset {
+		t.Fatalf("record: %v, %v", reset, err)
+	}
+	if m := get(); m.UIDValidity != 7 || m.LastUIDSet {
+		t.Fatalf("after record: %+v", m)
+	}
+	// A position under the same UIDVALIDITY is not moved by a stale CAS.
+	if err := database.ResetMailboxUIDs(ctx, mb.ID, 7, 10); err != nil {
+		t.Fatal(err)
+	}
+	if reset, err := database.RecordUIDValidity(ctx, mb.ID, 6, 8, 30); err != nil || reset {
+		t.Fatalf("stale record: %v, %v", reset, err)
+	}
+	if m := get(); m.UIDValidity != 7 || m.LastUID != 10 {
+		t.Fatalf("stale record changed the row: %+v", m)
+	}
+	// Recreated folder: the position restarts at the new end.
+	if reset, err := database.RecordUIDValidity(ctx, mb.ID, 7, 8, 3); err != nil || !reset {
+		t.Fatalf("reset: %v, %v", reset, err)
+	}
+	if m := get(); m.UIDValidity != 8 || m.LastUID != 3 || !m.LastUIDSet {
+		t.Fatalf("after reset: %+v", m)
+	}
+	// End unknown: the position is cleared.
+	if reset, err := database.RecordUIDValidity(ctx, mb.ID, 8, 9, -1); err != nil || !reset {
+		t.Fatalf("reset without end: %v, %v", reset, err)
+	}
+	if m := get(); m.UIDValidity != 9 || m.LastUIDSet {
+		t.Fatalf("after reset without end: %+v", m)
 	}
 }
