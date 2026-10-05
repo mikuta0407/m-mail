@@ -12,6 +12,8 @@ import { beginLocalRemoval } from '../utils/localRemovals'
 
 const UIDVALIDITY_CHANGED = 'UIDVALIDITY_CHANGED'
 const CONFIRM_PERMANENT_DELETE = 'CONFIRM_PERMANENT_DELETE'
+// The message is no longer in the folder (moved or deleted elsewhere).
+const NOT_FOUND = 'NOT_FOUND'
 // The folder was deleted / renamed on the server; it resyncs the account's
 // folder list (a mailboxes.changed event follows).
 export const MAILBOX_NOT_FOUND = 'MAILBOX_NOT_FOUND'
@@ -168,11 +170,19 @@ export function useMoveMessages() {
       t.uids.map((uid) => moveMessage(t.mailboxId, uid, t.targetMailboxId, t.uidValidity)),
     ).finally(endRemoval)
     const moved = t.uids.filter((_, i) => results[i].status === 'fulfilled')
-    const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
-    afterRemoval(t, moved, t.targetMailboxId)
+    // Already gone (moved or deleted elsewhere): drop them from the list too.
+    const gone = t.uids.filter((_, i) => {
+      const r = results[i]
+      return r.status === 'rejected' && isAPIError(r.reason, NOT_FOUND)
+    })
+    const failures = results.filter((r): r is PromiseRejectedResult =>
+      r.status === 'rejected' && !isAPIError(r.reason, NOT_FOUND))
+    afterRemoval(t, [...moved, ...gone], t.targetMailboxId)
 
     if (failures.length === 0) {
-      addToast('Moved', `${countLabel(moved.length)} moved.`)
+      addToast('Moved', gone.length > 0
+        ? `${countLabel(moved.length)} moved; ${countLabel(gone.length)} had already left this folder.`
+        : `${countLabel(moved.length)} moved.`)
       return
     }
     if (failures.some((f) => handleStale(f.reason, t.mailboxId))) return
@@ -201,6 +211,7 @@ export function useDeleteMessages() {
     ).finally(endRemoval)
     const deleted: number[] = []
     const needConfirm: number[] = []
+    const gone: number[] = []
     const failures: unknown[] = []
     let trashId: string | undefined
     results.forEach((r, i) => {
@@ -209,12 +220,15 @@ export function useDeleteMessages() {
         trashId ??= r.value?.target_mailbox_id
       } else if (!permanent && isAPIError(r.reason, CONFIRM_PERMANENT_DELETE)) {
         needConfirm.push(t.uids[i])
+      } else if (isAPIError(r.reason, NOT_FOUND)) {
+        // Already gone (moved or deleted elsewhere).
+        gone.push(t.uids[i])
       } else {
         failures.push(r.reason)
       }
     })
 
-    if (deleted.length > 0) afterRemoval(t, deleted, trashId)
+    if (deleted.length > 0 || gone.length > 0) afterRemoval(t, [...deleted, ...gone], trashId)
     if (needConfirm.length > 0) setPendingPermanent({ ...t, uids: needConfirm })
 
     if (failures.length > 0) {
@@ -225,6 +239,8 @@ export function useDeleteMessages() {
       )
     } else if (deleted.length > 0) {
       addToast(permanent ? 'Deleted' : 'Moved to Trash', `${countLabel(deleted.length)} ${permanent ? 'deleted permanently' : 'moved to Trash'}.`)
+    } else if (gone.length > 0) {
+      addToast('Already removed', `${countLabel(gone.length)} had already left this folder.`)
     }
   }, [addToast, handleStale, afterRemoval])
 

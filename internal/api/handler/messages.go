@@ -453,6 +453,12 @@ func (h *MessageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "the message will be deleted permanently", "CONFIRM_PERMANENT_DELETE")
 		return
 	}
+	// STORE/EXPUNGE of a missing UID succeed silently: report it as gone
+	// (like a move does) instead of announcing a deletion.
+	if _, err := imappkg.FetchHeader(r.Context(), client, mailbox.Name, uid, uidValidity, "Message-Id"); errors.Is(err, imappkg.ErrMessageNotFound) {
+		h.writeMailboxError(w, mailbox, "delete message", err)
+		return
+	}
 	if err := imappkg.DeleteMessage(r.Context(), client, mailbox.Name, uid, uidValidity); err != nil {
 		h.writeMailboxError(w, mailbox, "delete message", err)
 		return

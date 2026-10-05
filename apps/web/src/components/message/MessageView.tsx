@@ -99,8 +99,8 @@ const REMOTE_CSS_IMPORT = /@import\s+(['"])\s*(https?:)?\/\/[^'"]*\1[^;]*;?/gi
  * Prepare sanitized message HTML for the sandboxed iframe:
  *  - rewrite cid: references to the inline-attachment endpoint
  *  - when blocking remote content, drop remote image sources (incl. CSS
- *    url() in style attributes and <style> blocks; the server sanitizer
- *    already strips remote url() from <style>, this is defense in depth)
+ *    url() in style attributes and <style> blocks, which the server keeps
+ *    so that loading remote images can show them)
  *  - inject a Content-Security-Policy as the hard guarantee: anything the
  *    stripping misses is still not fetched. The server sanitizer removes all
  *    <meta> tags from the mail itself, so this policy can't be overridden.
