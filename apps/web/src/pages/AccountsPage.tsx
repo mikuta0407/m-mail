@@ -25,6 +25,13 @@ const defaultForm: FormData = {
   password: '',
 }
 
+/** A port number typed by the user, or null when it isn't one (1-65535). */
+function parsePort(value: string): number | null {
+  if (!/^\d+$/.test(value.trim())) return null
+  const port = parseInt(value, 10)
+  return port >= 1 && port <= 65535 ? port : null
+}
+
 function AccountForm({
   initial,
   isEdit,
@@ -43,21 +50,45 @@ function AccountForm({
   const [form, setForm] = useState<FormData>(initial)
   const [testStatus, setTestStatus] = useState<'idle' | 'loading' | 'ok' | 'error'>('idle')
   const [testError, setTestError] = useState<string | null>(null)
+  // Ports as typed: a cleared field stays empty while editing and is only
+  // validated on test / submit.
+  const [imapPort, setImapPort] = useState(String(initial.imap_port))
+  const [smtpPort, setSmtpPort] = useState(String(initial.smtp_port))
+  const [portError, setPortError] = useState<string | null>(null)
 
   function field(key: keyof FormData, value: string | number) {
     setForm((prev) => ({ ...prev, [key]: value }))
   }
 
+  /** The ports as numbers, or null (with the error shown) when one is invalid. */
+  function validPorts(): { imap_port: number; smtp_port: number } | null {
+    const imap = parsePort(imapPort)
+    const smtp = parsePort(smtpPort)
+    if (imap === null || smtp === null) {
+      setPortError(`Enter a valid ${imap === null ? 'IMAP' : 'SMTP'} port (1-65535).`)
+      return null
+    }
+    setPortError(null)
+    return { imap_port: imap, smtp_port: smtp }
+  }
+
+  function handleSubmit() {
+    const ports = validPorts()
+    if (ports) onSubmit({ ...form, ...ports })
+  }
+
   async function handleTest() {
+    const ports = validPorts()
+    if (!ports) return
     setTestStatus('loading')
     setTestError(null)
     try {
       await testConnection({
         imap_host: form.imap_host,
-        imap_port: form.imap_port,
+        imap_port: ports.imap_port,
         imap_tls: form.imap_tls,
         smtp_host: form.smtp_host,
-        smtp_port: form.smtp_port,
+        smtp_port: ports.smtp_port,
         smtp_tls: form.smtp_tls,
         username: form.username,
         password: form.password || '',
@@ -105,7 +136,7 @@ function AccountForm({
         </Box>
         <Box style={{ width: 80 }}>
           <Text size="2" weight="medium">Port</Text>
-          <TextField.Root mt="1" type="number" value={String(form.imap_port)} onChange={(e) => field('imap_port', parseInt(e.target.value) || 993)} />
+          <TextField.Root mt="1" type="number" placeholder="993" value={imapPort} onChange={(e) => setImapPort(e.target.value)} />
         </Box>
         <Box style={{ width: 110 }}>
           <Text size="2" weight="medium">TLS</Text>
@@ -127,7 +158,7 @@ function AccountForm({
         </Box>
         <Box style={{ width: 80 }}>
           <Text size="2" weight="medium">Port</Text>
-          <TextField.Root mt="1" type="number" value={String(form.smtp_port)} onChange={(e) => field('smtp_port', parseInt(e.target.value) || 587)} />
+          <TextField.Root mt="1" type="number" placeholder="587" value={smtpPort} onChange={(e) => setSmtpPort(e.target.value)} />
         </Box>
         <Box style={{ width: 110 }}>
           <Text size="2" weight="medium">TLS</Text>
@@ -151,11 +182,12 @@ function AccountForm({
         {testStatus === 'error' && <Text size="2" color="red">{testError}</Text>}
       </Flex>
 
+      {portError && <Text color="red" size="2">{portError}</Text>}
       {error && <Text color="red" size="2">{error}</Text>}
 
       <Flex justify="end" gap="2" mt="2">
         <Button variant="soft" color="gray" onClick={onClose}>Cancel</Button>
-        <Button onClick={() => onSubmit(form)} loading={isPending}>
+        <Button onClick={handleSubmit} loading={isPending}>
           {isEdit ? 'Save Changes' : 'Add Account'}
         </Button>
       </Flex>

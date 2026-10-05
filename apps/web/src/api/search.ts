@@ -35,6 +35,10 @@ export interface SearchResponse {
   offset: number
   limit: number
   has_more: boolean
+  /** Some folders could not be searched: the results are incomplete. */
+  partial?: boolean
+  /** Names of the folders whose search failed (when partial). */
+  failed_mailboxes?: string[]
 }
 
 export function searchMessages(params: SearchParams): Promise<SearchResponse> {

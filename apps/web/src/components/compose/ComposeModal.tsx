@@ -18,11 +18,13 @@ import { useApp, type ComposeMode } from '../../store/AppContext'
 import { useMailboxErrorHandler } from '../../hooks/useMessageActions'
 import { APIError, isAPIError } from '../../api/client'
 import { splitAddrs } from '../../utils/addresses'
+import { registerComposeSaver } from '../../utils/drafts'
 import type { Account, DraftRequest, DraftResponse, SendRequest } from '../../api/types'
 
 const DRAFT_INTERVAL_MS = 30_000
-// Outbox polling: the server retries delivery with backoff, which can take
-// minutes. Poll with backoff too, and give up (telling the user) at the cap.
+// Outbox polling: the server retries temporary failures with backoff for up
+// to two days. Poll with backoff too; tell the user once delivery is
+// delayed, and stop watching (telling the user it is still queued) at the cap.
 const OUTBOX_POLL_FIRST_MS = 2_000
 const OUTBOX_POLL_MAX_MS = 30_000
 const OUTBOX_POLL_TOTAL_MS = 15 * 60_000
@@ -38,6 +40,7 @@ async function watchOutbox(id: string, addToast: AddToast, queryClient: QueryCli
   const started = Date.now()
   let delay = OUTBOX_POLL_FIRST_MS
   let errors = 0
+  let delayedShown = false
   while (Date.now() - started < OUTBOX_POLL_TOTAL_MS) {
     await sleep(delay)
     delay = Math.min(Math.round(delay * 1.5), OUTBOX_POLL_MAX_MS)
@@ -51,6 +54,13 @@ async function watchOutbox(id: string, addToast: AddToast, queryClient: QueryCli
       errors += 1
       if (errors >= OUTBOX_POLL_MAX_ERRORS) break
       continue
+    }
+    if (item.status === 'pending' && item.retries > 0 && !delayedShown) {
+      delayedShown = true
+      addToast(
+        'Delivery delayed',
+        `${item.error || 'The mail server is not accepting the message yet.'} m-mail keeps retrying for up to 2 days.`,
+      )
     }
     if (item.status === 'sent') {
       // Sent gets the new copy, Drafts loses the draft.
@@ -86,7 +96,10 @@ async function watchOutbox(id: string, addToast: AddToast, queryClient: QueryCli
       return
     }
   }
-  addToast('Message still queued', 'Delivery is taking longer than usual. Check the Sent folder later.')
+  addToast(
+    'Message still queued',
+    'm-mail keeps retrying in the background (for up to 2 days). Check the Sent folder later; if it fails, the message is saved to Drafts.',
+  )
 }
 
 const TITLES: Record<ComposeMode, string> = {
@@ -110,6 +123,14 @@ function snapshot(f: FormValues): string {
   return JSON.stringify([f.accountId, f.to, f.cc, f.bcc, f.subject, f.bodyText])
 }
 
+/**
+ * The default signature as inserted into a new message: after a blank line,
+ * below the "-- " delimiter unless the signature already starts with one.
+ */
+function signatureBlock(body: string): string {
+  return /^--[ \t]*(\r?\n|$)/.test(body) ? `\n\n${body}` : `\n\n-- \n${body}`
+}
+
 /** requested if it is one of accounts, else the first account (if any). */
 function pickAccount(requested: string, accounts: Account[] | undefined): string {
   if (!accounts?.length || accounts.some((a) => a.id === requested)) return requested
@@ -122,10 +143,12 @@ interface DraftRef {
   uidValidity?: number
   /** Account the draft is stored in; switching From moves the draft. */
   accountId: string
+  /** Message-ID of the draft: identifies it while uid is 0 (unknown). */
+  messageId?: string
 }
 
 export default function ComposeModal() {
-  const { compose, closeCompose, addToast, registerComposeGuard } = useApp()
+  const { compose, closeCompose, addToast, registerComposeGuard, setComposeDraft } = useApp()
   const { handleStale } = useMailboxErrorHandler()
   const queryClient = useQueryClient()
   const titleId = useId()
@@ -202,6 +225,13 @@ export default function ComposeModal() {
     queryFn: listSignatures,
   })
 
+  // The initial form (with the default signature and account filled in
+  // below) is the baseline: an untouched compose window (e.g. a reply nobody
+  // typed into, a new message with only the signature) is never saved and
+  // can be closed without confirmation.
+  const [baseline, setBaseline] = useState(initialForm)
+  const initialSnapshot = snapshot(baseline)
+
   // Append default signature once when signatures are loaded (new message only).
   // Adjusted during render rather than in an effect to avoid an extra commit.
   const [sigApplied, setSigApplied] = useState(!!compose.replyTo)
@@ -209,22 +239,19 @@ export default function ComposeModal() {
     setSigApplied(true)
     const defaultSig = signatures.find((s) => s.is_default)
     if (defaultSig) {
-      const sig = `\n\n-- \n${defaultSig.body}`
+      const sig = signatureBlock(defaultSig.body)
       setBodyText((prev) => prev + sig)
       setBaseBody((prev) => prev + sig)
+      setBaseline((prev) => ({ ...prev, bodyText: prev.bodyText + sig }))
     }
   }
-
-  // The initial form is the baseline: an untouched compose window (e.g. a
-  // reply nobody typed into) is never saved.
-  const [initialSnapshot, setInitialSnapshot] = useState(() => snapshot(initialForm))
 
   // No (or an unknown) account requested: default to the first one once the
   // accounts are known, without counting that as an edit.
   const defaultAccountId = pickAccount(accountId, accounts)
   if (defaultAccountId !== accountId) {
     setAccountId(defaultAccountId)
-    setInitialSnapshot(snapshot({ ...initialForm, accountId: defaultAccountId }))
+    setBaseline((prev) => ({ ...prev, accountId: defaultAccountId }))
   }
 
   // Focus the first field that needs input: To, else the body (above the quote).
@@ -257,12 +284,18 @@ export default function ComposeModal() {
         body_text: form.bodyText,
         in_reply_to: compose.replyTo?.inReplyTo || undefined,
         references: compose.replyTo?.references || undefined,
+        // Recorded in the draft, so the original is still flagged when the
+        // draft is sent later (a resumed draft keeps the one it recorded).
+        original_mailbox_id: compose.original?.mailboxId,
+        original_uid: compose.original?.uid,
+        original_uid_validity: compose.original?.uidValidity,
+        original_action: compose.original?.action,
       }
       const prev = draftRef.current
       let res: DraftResponse | null = null
       if (prev && prev.accountId === form.accountId) {
         try {
-          res = await updateDraft(prev.mailboxId, prev.uid, req, prev.uidValidity)
+          res = await updateDraft(prev.mailboxId, prev.uid, req, prev.uidValidity, prev.messageId)
         } catch (err) {
           // Save anew when the old copy can't be replaced: it is not in a
           // Drafts folder (NOT_DRAFTS_MAILBOX; the original is left alone),
@@ -274,15 +307,19 @@ export default function ComposeModal() {
         res = await createDraft(req)
         // From was switched: drop the copy left in the previous account.
         if (prev && prev.accountId !== form.accountId) {
-          await deleteDraft(prev.mailboxId, prev.uid, prev.uidValidity).catch(() => {})
+          await deleteDraft(prev.mailboxId, prev.uid, prev.uidValidity, prev.messageId).catch(() => {})
         }
       }
+      // uid 0: the server stored the draft but could not tell where; the
+      // next save replaces it by Message-ID, so no copies accumulate.
       draftRef.current = {
         mailboxId: res.mailbox_id,
         uid: res.uid,
-        uidValidity: res.uid_validity,
+        uidValidity: res.uid_validity || undefined,
         accountId: form.accountId,
+        messageId: res.message_id,
       }
+      if (mountedRef.current) setComposeDraft({ mailboxId: res.mailbox_id, uid: res.uid, messageId: res.message_id })
       lastSavedRef.current = snap
       queryClient.invalidateQueries({ queryKey: ['messages', res.mailbox_id] })
       if (prev && prev.mailboxId !== res.mailbox_id) {
@@ -293,7 +330,7 @@ export default function ComposeModal() {
     const p = (savingRef.current ?? Promise.resolve()).then(run)
     savingRef.current = p.catch(() => {})
     return p
-  }, [compose.replyTo, initialSnapshot, handleStale, queryClient])
+  }, [compose.replyTo, compose.original, initialSnapshot, handleStale, queryClient, setComposeDraft])
 
   // Auto-save draft every 30 seconds
   useEffect(() => {
@@ -313,9 +350,10 @@ export default function ComposeModal() {
     return () => clearInterval(interval)
   }, [saveDraft])
 
-  // Another compose window is about to replace this one: save the work
-  // first. If saving fails, only a confirmed discard lets it be replaced.
-  useEffect(() => registerComposeGuard(async () => {
+  // Another compose window is about to replace this one, or the user signs
+  // out: save the work first. If saving fails, only a confirmed discard lets
+  // it go.
+  const guard = useCallback(async (): Promise<boolean> => {
     if (doneRef.current) return true
     try {
       await saveDraft()
@@ -330,7 +368,9 @@ export default function ComposeModal() {
       setError(`Failed to save draft: ${reason}`)
       return false
     }
-  }), [registerComposeGuard, saveDraft])
+  }, [saveDraft])
+  useEffect(() => registerComposeGuard(guard), [registerComposeGuard, guard])
+  useEffect(() => registerComposeSaver(guard), [guard])
 
   // Unmounted without send / discard / close (e.g. leaving the app shell):
   // save what was typed rather than dropping it silently.
@@ -375,7 +415,13 @@ export default function ComposeModal() {
         // delete it with the send: send without it.
         if (req.draft_mailbox_id && isAPIError(err, NOT_DRAFTS_MAILBOX)) {
           draftRef.current = null
-          return sendMessage({ ...req, draft_mailbox_id: undefined, draft_uid: undefined, draft_uid_validity: undefined })
+          return sendMessage({
+            ...req,
+            draft_mailbox_id: undefined,
+            draft_uid: undefined,
+            draft_uid_validity: undefined,
+            draft_message_id: undefined,
+          })
         }
         throw err
       }
@@ -418,7 +464,9 @@ export default function ComposeModal() {
     }
 
     // Wait for an in-flight autosave so the draft we hand to the server for
-    // deletion is the latest one (and no save lands after sending).
+    // deletion is the latest one (and no save lands after sending). The draft
+    // may lag behind what is sent: if sending fails for good, the server
+    // saves the message as sent to Drafts, replacing that draft.
     await finishSaving()
 
     // A draft saved under another From account isn't the server's to delete
@@ -426,7 +474,7 @@ export default function ComposeModal() {
     const draft = draftRef.current
     if (draft && draft.accountId !== accountId) {
       draftRef.current = null
-      deleteDraft(draft.mailboxId, draft.uid, draft.uidValidity).catch(() => {})
+      deleteDraft(draft.mailboxId, draft.uid, draft.uidValidity, draft.messageId).catch(() => {})
     }
 
     sendMutation.mutate({
@@ -442,6 +490,7 @@ export default function ComposeModal() {
       draft_mailbox_id: draftRef.current?.mailboxId,
       draft_uid: draftRef.current?.uid,
       draft_uid_validity: draftRef.current?.uidValidity,
+      draft_message_id: draftRef.current && !draftRef.current.uid ? draftRef.current.messageId : undefined,
       original_mailbox_id: compose.original?.mailboxId,
       original_uid: compose.original?.uid,
       original_uid_validity: compose.original?.uidValidity,
@@ -449,8 +498,9 @@ export default function ComposeModal() {
     })
   }
 
+  /** Discarding would lose something: edits, or a saved draft. */
   function hasContent(): boolean {
-    return [to, cc, bcc, subject, bodyText].some((value) => value.trim() !== '')
+    return draftRef.current != null || snapshot({ accountId, to, cc, bcc, subject, bodyText }) !== initialSnapshot
   }
 
   async function handleDiscard() {
@@ -463,7 +513,7 @@ export default function ComposeModal() {
     const draft = draftRef.current
     if (draft) {
       draftRef.current = null
-      deleteDraft(draft.mailboxId, draft.uid, draft.uidValidity).then(
+      deleteDraft(draft.mailboxId, draft.uid, draft.uidValidity, draft.messageId).then(
         () => queryClient.invalidateQueries({ queryKey: ['messages', draft.mailboxId] }),
         () => {},
       )

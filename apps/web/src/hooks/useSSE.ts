@@ -5,9 +5,12 @@ import { useApp } from '../store/AppContext'
 import { getMe } from '../api/auth'
 import { APIError } from '../api/client'
 import { listMailboxes } from '../api/mailboxes'
-import type { Mailbox, NotificationPref } from '../api/types'
+import type { FilterRunDone } from '../api/filters'
+import type { Mailbox, MailFilter, NotificationPref } from '../api/types'
 import { applyFlagsToCache, cachedSeen } from '../utils/messageCache'
 import { findInbox } from '../utils/mailbox'
+import { clearFilterRuns, filterRunMessage, finishFilterRun } from '../utils/filterRuns'
+import { isLocalRemoval } from '../utils/localRemovals'
 
 interface MailNewData {
   account_id: string
@@ -16,6 +19,12 @@ interface MailNewData {
   subject: string
   from: Array<{ name: string; address: string }>
   date: string
+}
+
+interface MailNewBatchData {
+  account_id: string
+  mailbox_id: string
+  count: number
 }
 
 interface FlagsUpdatedData {
@@ -27,6 +36,7 @@ interface FlagsUpdatedData {
 interface MailMovedData {
   account_id?: string
   source_mailbox_id: string
+  /** Empty when the message was deleted permanently (expunged). */
   target_mailbox_id: string
   /** 0 for a bulk move (filter run) of count messages. */
   uid: number
@@ -42,9 +52,26 @@ interface SyncStatusData {
 // Event names sent by the server (internal/notify/sse.go). The server only
 // sends named events, so there is no generic onmessage handler.
 const EVENT_TYPES = [
-  'mail.new', 'mail.moved', 'unread.count', 'flags.updated', 'sync.status',
-  'mailbox.reset', 'mailboxes.changed', 'resync',
+  'mail.new', 'mail.new_batch', 'mail.moved', 'unread.count', 'flags.updated', 'sync.status',
+  'mailbox.reset', 'mailboxes.changed', 'filter.run_done', 'resync',
 ] as const
+
+// New-mail notifications arriving within this window of the last one shown
+// are combined into a single "N new messages" notification.
+const NOTIFY_COALESCE_MS = 2000
+// New-mail list refreshes are batched over this delay, so a burst of events
+// refetches each list once instead of once per message.
+const NEW_MAIL_REFRESH_MS = 300
+// A mail.moved for the open message may be our own move/delete, whose caller
+// selects the next message itself; give it this long before leaving.
+const MOVED_AWAY_GRACE_MS = 2000
+
+/** One new-mail notification: a single message or a count of them. */
+interface NewMailNotice {
+  mailboxId: string
+  count: number
+  message?: MailNewData
+}
 
 interface SSEEvent {
   type: (typeof EVENT_TYPES)[number]
@@ -53,7 +80,7 @@ interface SSEEvent {
 
 export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
   const queryClient = useQueryClient()
-  const { addToast } = useApp()
+  const { addToast, clearChecked } = useApp()
   const esRef = useRef<EventSource | null>(null)
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Use a ref so the event handler always sees the latest prefs without reconnecting
@@ -62,11 +89,11 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
     notifPrefsRef.current = notifPrefs
   }, [notifPrefs])
   // Latest route, read by event handlers without reconnecting.
-  const { pathname } = useLocation()
+  const { pathname, search } = useLocation()
   const navigate = useNavigate()
-  const routeRef = useRef({ pathname, navigate })
+  const routeRef = useRef({ pathname, search, navigate })
   useEffect(() => {
-    routeRef.current = { pathname, navigate }
+    routeRef.current = { pathname, search, navigate }
   })
 
   useEffect(() => {
@@ -75,6 +102,15 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
     let retryDelay = 2000
     let stopped = false
     let hasConnected = false
+    // Accounts already told about a sync failure (until a non-error status).
+    const syncErrorShown = new Set<string>()
+    // New-mail notification coalescing (see NOTIFY_COALESCE_MS).
+    let noticeTimer: ReturnType<typeof setTimeout> | null = null
+    let pendingNotices: NewMailNotice[] = []
+    // Mailboxes whose lists to refresh after a new-mail burst.
+    const refreshMailboxes = new Set<string>()
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null
+    const timers = new Set<ReturnType<typeof setTimeout>>()
 
     function connect() {
       if (stopped) return
@@ -114,12 +150,8 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
 
       es.addEventListener('open', () => {
         retryDelay = 2000
-        if (hasConnected) {
-          // Events published while we were disconnected are lost; refetch.
-          queryClient.invalidateQueries({ queryKey: ['messages'] })
-          queryClient.invalidateQueries({ queryKey: ['message'] })
-          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
-        }
+        // Events published while we were disconnected are lost; refetch.
+        if (hasConnected) refetchAfterLostEvents()
         hasConnected = true
       })
     }
@@ -132,32 +164,126 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
       }, retryDelay)
     }
 
+    function later(fn: () => void, ms: number) {
+      const t = setTimeout(() => {
+        timers.delete(t)
+        fn()
+      }, ms)
+      timers.add(t)
+    }
+
+    /**
+     * Refetch what SSE events keep up to date, after events were lost
+     * (reconnect, or the server dropped some for us). Account / settings
+     * data is not event-driven and needs no refresh.
+     */
+    function refetchAfterLostEvents() {
+      queryClient.invalidateQueries({ queryKey: ['messages'] })
+      queryClient.invalidateQueries({ queryKey: ['message'] })
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      queryClient.invalidateQueries({ queryKey: ['search'] })
+      // A filter.run_done may have been among the lost events: stop showing
+      // the runs as running (a run still going is re-detected on "Run now").
+      clearFilterRuns()
+    }
+
+    function filterName(id: string): string {
+      return queryClient.getQueryData<MailFilter[]>(['filters'])?.find((f) => f.id === id)?.name ?? 'Filter'
+    }
+
+    /** The message open in the route, if it is in mailboxId (and is uid, if given). */
+    function openMessageIn(mailboxId: string, uid?: number) {
+      const { pathname: path, search: qs, navigate: nav } = routeRef.current
+      const m = matchPath('/mailbox/:accountId/:mailboxId/:uid', path)
+      if (!m?.params.accountId || m.params.mailboxId !== mailboxId) return null
+      if (uid !== undefined && Number(m.params.uid) !== uid) return null
+      // Back to the list, keeping its page (search params).
+      const leave = () => nav(`/mailbox/${m.params.accountId}/${mailboxId}${qs}`, { replace: true })
+      return { leave }
+    }
+
+    function refreshAfterNewMail(mailboxId: string) {
+      refreshMailboxes.add(mailboxId)
+      if (refreshTimer) return
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        for (const id of refreshMailboxes) {
+          queryClient.invalidateQueries({ queryKey: ['messages', id] })
+        }
+        refreshMailboxes.clear()
+        queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      }, NEW_MAIL_REFRESH_MS)
+    }
+
+    /**
+     * Show a new-mail notification. The first one after a quiet period is
+     * shown at once; any arriving within NOTIFY_COALESCE_MS after it are
+     * combined into one, so a burst doesn't flood toasts and the desktop.
+     */
+    function notifyNewMail(notice: NewMailNotice) {
+      // The server only notifies for folders with notifications enabled;
+      // skip as well if this client already knows they were turned off.
+      const pref = notifPrefsRef.current.find((p) => p.mailbox_id === notice.mailboxId)
+      if (pref && !pref.notify_enabled) return
+      if (noticeTimer) {
+        pendingNotices.push(notice)
+        return
+      }
+      showNotices([notice])
+      startNoticeWindow()
+    }
+
+    function startNoticeWindow() {
+      noticeTimer = setTimeout(() => {
+        noticeTimer = null
+        if (pendingNotices.length === 0) return
+        const notices = pendingNotices
+        pendingNotices = []
+        showNotices(notices)
+        startNoticeWindow()
+      }, NOTIFY_COALESCE_MS)
+    }
+
+    function showNotices(notices: NewMailNotice[]) {
+      const total = notices.reduce((n, x) => n + x.count, 0)
+      const single = notices.length === 1 && notices[0].count === 1 ? notices[0].message : undefined
+      let title: string
+      let body: string
+      let tag: string
+      if (single) {
+        title = single.from?.[0]?.name || single.from?.[0]?.address || 'New message'
+        body = single.subject || '(no subject)'
+        tag = `mail-${single.mailbox_id}-${single.uid}`
+      } else {
+        title = `${total} new messages`
+        const folders = new Set(notices.map((x) => x.mailboxId))
+        body = folders.size === 1 ? 'New mail arrived in one folder.' : `New mail arrived in ${folders.size} folders.`
+        tag = `mail-batch-${notices[0].mailboxId}`
+      }
+      addToast(title, body)
+
+      // Desktop notification if permission granted and desktop_enabled for one of the mailboxes
+      const desktop = notices.some((x) =>
+        notifPrefsRef.current.find((p) => p.mailbox_id === x.mailboxId)?.desktop_enabled,
+      )
+      if (desktop && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        new Notification(title, { body, tag })
+      }
+    }
+
     function handleEvent(event: SSEEvent) {
       switch (event.type) {
         case 'mail.new': {
           const data = event.data as MailNewData
-          // Invalidate message list and mailbox unread counts
-          queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
-          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
-
-          // App-internal toast (always shown when mail.new arrives via SSE —
-          // backend already filters by notify_enabled)
-          const fromLabel =
-            data.from?.[0]?.name || data.from?.[0]?.address || 'New message'
-          addToast(fromLabel, data.subject || '(no subject)')
-
-          // Desktop notification if permission granted and desktop_enabled for this mailbox
-          const pref = notifPrefsRef.current.find((p) => p.mailbox_id === data.mailbox_id)
-          if (
-            pref?.desktop_enabled &&
-            typeof Notification !== 'undefined' &&
-            Notification.permission === 'granted'
-          ) {
-            new Notification(fromLabel, {
-              body: data.subject || '(no subject)',
-              tag: `mail-${data.mailbox_id}-${data.uid}`,
-            })
-          }
+          refreshAfterNewMail(data.mailbox_id)
+          notifyNewMail({ mailboxId: data.mailbox_id, count: 1, message: data })
+          break
+        }
+        case 'mail.new_batch': {
+          // Sent instead of individual mail.new events when many arrived at once.
+          const data = event.data as MailNewBatchData
+          refreshAfterNewMail(data.mailbox_id)
+          if (data.count > 0) notifyNewMail({ mailboxId: data.mailbox_id, count: data.count })
           break
         }
         case 'flags.updated': {
@@ -182,15 +308,32 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
         }
         case 'mail.moved': {
           const data = event.data as MailMovedData
+          const deleted = !data.target_mailbox_id
           queryClient.invalidateQueries({ queryKey: ['messages', data.source_mailbox_id] })
-          queryClient.invalidateQueries({ queryKey: ['messages', data.target_mailbox_id] })
+          if (!deleted) queryClient.invalidateQueries({ queryKey: ['messages', data.target_mailbox_id] })
+          queryClient.invalidateQueries({ queryKey: ['search'] })
+          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
           if (data.uid) {
-            queryClient.invalidateQueries({ queryKey: ['message', data.source_mailbox_id, data.uid] })
+            const uid = data.uid
+            if (openMessageIn(data.source_mailbox_id, uid)) {
+              // The open message left its folder. If this was our own move / delete,
+              // its caller moves on to the next message meanwhile.
+              later(() => {
+                const open = openMessageIn(data.source_mailbox_id, uid)
+                // Still being removed by this tab: its caller moves on.
+                if (!open || isLocalRemoval(data.source_mailbox_id, uid)) return
+                open.leave()
+                if (deleted) addToast('Message deleted', 'The open message was deleted.')
+                else addToast('Message moved', 'The open message was moved to another folder.')
+                queryClient.removeQueries({ queryKey: ['message', data.source_mailbox_id, uid] })
+              }, MOVED_AWAY_GRACE_MS)
+            } else {
+              queryClient.removeQueries({ queryKey: ['message', data.source_mailbox_id, uid] })
+            }
           } else {
             // Bulk move: which uids left is unknown, recheck any cached message.
             queryClient.invalidateQueries({ queryKey: ['message', data.source_mailbox_id] })
           }
-          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
           break
         }
         case 'unread.count': {
@@ -204,15 +347,30 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
             addToast('Account syncing', data.message || 'Connecting and refreshing mailboxes.')
           }
           if (data.status === 'error') {
-            addToast('Account sync failed', data.message || 'Account sync could not complete.')
+            // Once per failure, not for every retry of a still-broken account.
+            if (!syncErrorShown.has(data.account_id)) {
+              syncErrorShown.add(data.account_id)
+              addToast('Account sync failed', data.message || 'Account sync could not complete.')
+            }
+          } else {
+            syncErrorShown.delete(data.account_id)
           }
           break
         }
         case 'mailbox.reset': {
           // UIDVALIDITY changed: every cached UID for this mailbox is stale.
           const data = event.data as { mailbox_id: string }
+          // Leave an open message of this mailbox first: refetched under the
+          // new UIDVALIDITY its uid could show a different message.
+          const open = openMessageIn(data.mailbox_id)
+          if (open) {
+            open.leave()
+            addToast('Folder reloaded', 'This folder changed on the server and was reloaded.')
+          }
           queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
           queryClient.removeQueries({ queryKey: ['message', data.mailbox_id] })
+          queryClient.invalidateQueries({ queryKey: ['search'] })
+          clearChecked(data.mailbox_id)
           queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
           break
         }
@@ -222,9 +380,22 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           void handleMailboxesChanged(data.account_id)
           break
         }
+        case 'filter.run_done': {
+          const data = event.data as FilterRunDone
+          finishFilterRun(data.filter_id)
+          addToast(...filterRunMessage(filterName(data.filter_id), data))
+          // mail.moved (bulk) already refreshed the folders; recheck counts
+          // in case of an older server or a lost event.
+          if (data.moved > 0) {
+            queryClient.invalidateQueries({ queryKey: ['messages'] })
+            queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+            queryClient.invalidateQueries({ queryKey: ['search'] })
+          }
+          break
+        }
         case 'resync': {
-          // The server dropped events for us (slow consumer): refetch everything.
-          queryClient.invalidateQueries()
+          // The server dropped events for us (slow consumer).
+          refetchAfterLostEvents()
           break
         }
       }
@@ -265,8 +436,11 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
     return () => {
       stopped = true
       if (retryTimer.current) clearTimeout(retryTimer.current)
+      if (noticeTimer) clearTimeout(noticeTimer)
+      if (refreshTimer) clearTimeout(refreshTimer)
+      timers.forEach((t) => clearTimeout(t))
       esRef.current?.close()
       esRef.current = null
     }
-  }, [enabled, queryClient, addToast])
+  }, [enabled, queryClient, addToast, clearChecked])
 }

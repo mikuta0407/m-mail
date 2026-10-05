@@ -15,10 +15,9 @@ function withUidValidity(path: string, uidValidity?: number, extra: Record<strin
   return qs ? `${path}?${qs}` : path
 }
 
+/** The page size is fixed by the server; search uses api/search. */
 export interface ListMessagesParams {
   page?: number
-  limit?: number
-  q?: string
   sort?: 'date' | 'from' | 'subject'
   dir?: 'asc' | 'desc'
 }
@@ -29,8 +28,6 @@ export function listMessages(
 ): Promise<MessageListResponse> {
   const query = new URLSearchParams()
   if (params.page != null) query.set('page', String(params.page))
-  if (params.limit != null) query.set('limit', String(params.limit))
-  if (params.q) query.set('q', params.q)
   if (params.sort) query.set('sort', params.sort)
   if (params.dir) query.set('dir', params.dir)
   const qs = query.toString()

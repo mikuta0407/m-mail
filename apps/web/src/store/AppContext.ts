@@ -6,6 +6,13 @@ export type ColorScheme = 'light' | 'dark' | 'system'
 
 export type ComposeMode = 'new' | 'reply' | 'replyAll' | 'forward' | 'draft'
 
+/** The saved draft a compose window edits (uid 0: only its Message-ID is known). */
+export interface ComposeDraftRef {
+  mailboxId: string
+  uid: number
+  messageId?: string
+}
+
 export interface ComposeState {
   open: boolean
   accountId: string
@@ -34,6 +41,8 @@ export interface ComposeState {
   draftUidValidity?: number
 }
 
+export type ComposeOptions = Partial<Omit<ComposeState, 'open'>>
+
 export interface Toast {
   id: string
   title: string
@@ -49,9 +58,26 @@ export interface AppContextValue {
   /**
    * Open the compose window. When one is already open, its guard runs first
    * (saving the draft); if that is refused the current window stays.
+   * opts may be a loader, called only after the guard: e.g. to fetch a draft
+   * after the current window saved its own. If the loader throws, a window
+   * the guard retired is closed (its work was saved) and the error rethrown.
    */
-  openCompose: (opts?: Partial<Omit<ComposeState, 'open'>>) => Promise<void>
+  openCompose: (opts?: ComposeOptions | (() => Promise<ComposeOptions>)) => Promise<void>
   closeCompose: () => void
+  /**
+   * The draft the open compose window is editing. Set from openCompose's
+   * draft fields; the window reports each autosave (which gives the draft a
+   * new uid) here.
+   */
+  setComposeDraft: (draft: ComposeDraftRef | null) => void
+  /**
+   * Whether the draft uid of mailboxId is the one being edited. While the
+   * compose window's draft UID is unknown (uid 0), pass the draft's
+   * Message-ID to compare that instead.
+   */
+  isDraftInCompose: (mailboxId: string, uid: number, messageId?: string) => boolean
+  /** Whether the compose window edits a draft of mailboxId whose UID is unknown. */
+  composeDraftUidUnknown: (mailboxId: string) => boolean
   /**
    * The open compose window registers a guard that saves its work and
    * resolves false when it must not be replaced. Returns an unregister fn.

@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Flex, Box, Text } from '@radix-ui/themes'
-import { Outlet, useLocation } from 'react-router-dom'
+import { matchPath, Outlet, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   DndContext,
@@ -28,8 +28,19 @@ interface ActiveDragData {
 }
 
 export default function AppShell() {
-  const { user, compose, composeKey, checkedUids } = useApp()
+  const { user, compose, composeKey, checkedUids, clearChecked } = useApp()
   const location = useLocation()
+
+  // Leaving a folder drops its multi-selection. Done here rather than in
+  // MessageList, which is not mounted in every layout (two-pane-switch hides
+  // it while a message is open).
+  const openMailboxId = matchPath('/mailbox/:accountId/:mailboxId/*', location.pathname)?.params.mailboxId
+  const prevMailboxIdRef = useRef(openMailboxId)
+  useEffect(() => {
+    const prev = prevMailboxIdRef.current
+    if (prev && prev !== openMailboxId) clearChecked(prev)
+    prevMailboxIdRef.current = openMailboxId
+  }, [openMailboxId, clearChecked])
   const moveMessages = useMoveMessages()
   const [activeDrag, setActiveDrag] = useState<ActiveDragData | null>(null)
 

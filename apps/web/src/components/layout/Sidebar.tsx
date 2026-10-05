@@ -138,6 +138,7 @@ function SortableMailboxItem({
 }) {
   const { mailboxId: activeMailboxId } = useParams()
   const queryClient = useQueryClient()
+  const { addToast } = useApp()
   const isActive = activeMailboxId === node.mailbox.id
   const hasChildren = node.children.length > 0
   const meta = getSpecialMeta(node.mailbox)
@@ -243,6 +244,7 @@ function SortableMailboxItem({
       queryClient.invalidateQueries({ queryKey: ['messages', node.mailbox.id] })
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     },
+    onError: (err) => addToast('Resync failed', `${node.mailbox.name}: ${err.message}`),
   })
 
   const markReadMutation = useMutation({
@@ -251,6 +253,7 @@ function SortableMailboxItem({
       queryClient.invalidateQueries({ queryKey: ['messages', node.mailbox.id] })
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     },
+    onError: (err) => addToast('Mark all as read failed', `${node.mailbox.name}: ${err.message}`),
   })
 
   const row = (

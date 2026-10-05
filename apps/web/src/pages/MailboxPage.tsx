@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { Flex, Box, Text, IconButton } from '@radix-ui/themes'
 import MessageList from '../components/mailbox/MessageList'
 import MessageView from '../components/message/MessageView'
@@ -23,15 +23,14 @@ export default function MailboxPage() {
 
   const selectedUid = uidParam ? parseInt(uidParam, 10) : null
 
-  // Page of the current mailbox. Reset to 1 whenever the mailbox changes
-  // (adjusted during render), so every folder visit - including returning to
-  // a folder visited before - starts at the first page.
-  const [page, setPage] = useState(1)
-  const [pageMailboxId, setPageMailboxId] = useState(mailboxId)
-  if (pageMailboxId !== mailboxId) {
-    setPageMailboxId(mailboxId)
-    setPage(1)
-  }
+  // Page of the current mailbox, kept in the URL (?page=N) so Back from a
+  // message restores it. Folder links carry no page, so every folder visit
+  // starts at the first page. The sort order is a global preference
+  // (localStorage, see MessageList), not part of the URL.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const pageParam = parseInt(searchParams.get('page') ?? '', 10)
+  const page = pageParam > 1 ? pageParam : 1
+  const query = page > 1 ? `?page=${page}` : ''
 
   // three-pane: draggable vertical divider (percent of total width)
   const [listWidthPct, setListWidthPct] = useState(loadListWidth)
@@ -87,14 +86,23 @@ export default function MailboxPage() {
   }, [onVertMouseMove, onVertMouseUp, onSplitMouseMove, onSplitMouseUp])
 
   function handleSelect(uid: number) {
-    navigate(`/mailbox/${accountId}/${mailboxId}/${uid}`)
+    navigate(`/mailbox/${accountId}/${mailboxId}/${uid}${query}`)
   }
 
   function handleBack() {
-    navigate(`/mailbox/${accountId}/${mailboxId}`)
+    navigate(`/mailbox/${accountId}/${mailboxId}${query}`)
   }
 
-  const handlePageChange = useCallback((p: number) => setPage(p), [])
+  // Replace: paging is not a history step of its own; the page is still in
+  // the entry, so Back from a message opened on it returns there.
+  const handlePageChange = useCallback((p: number) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      if (p > 1) next.set('page', String(p))
+      else next.delete('page')
+      return next
+    }, { replace: true })
+  }, [setSearchParams])
 
   if (!mailboxId) {
     return (

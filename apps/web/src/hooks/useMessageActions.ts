@@ -2,13 +2,28 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { matchPath, useLocation, useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { useApp } from '../store/AppContext'
-import { isAPIError } from '../api/client'
-import { deleteMessage, moveMessage } from '../api/messages'
+import { APIError, isAPIError } from '../api/client'
+import { deleteMessage, getMessage, moveMessage } from '../api/messages'
+import type { Mailbox, MessageListResponse } from '../api/types'
+import { draftComposeOptions } from '../utils/drafts'
+import { findInbox, isDraftsMailbox } from '../utils/mailbox'
+import { beginLocalRemoval } from '../utils/localRemovals'
 
 const UIDVALIDITY_CHANGED = 'UIDVALIDITY_CHANGED'
 const CONFIRM_PERMANENT_DELETE = 'CONFIRM_PERMANENT_DELETE'
+// The folder was deleted / renamed on the server; it resyncs the account's
+// folder list (a mailboxes.changed event follows).
+export const MAILBOX_NOT_FOUND = 'MAILBOX_NOT_FOUND'
+
+// Wording for error codes whose server message is terse.
+const CODE_MESSAGES: Record<string, string> = {
+  MAILBOX_NOT_FOUND: 'The folder no longer exists on the mail server.',
+  SAME_MAILBOX: 'The message is already in that folder.',
+  MAILBOX_NOT_SELECTABLE: 'That folder cannot hold messages.',
+}
 
 function errorMessage(err: unknown): string {
+  if (err instanceof APIError && CODE_MESSAGES[err.code]) return CODE_MESSAGES[err.code]
   return err instanceof Error ? err.message : String(err)
 }
 
@@ -27,20 +42,34 @@ export function useOpenMessage(): { accountId: string; mailboxId: string; uid: n
 /**
  * Error reporting for UID-addressed calls. A UIDVALIDITY_CHANGED error means
  * every cached UID of the mailbox is stale: reload it instead of showing the
- * raw error. Returns true when err was such an error.
+ * raw error. A MAILBOX_NOT_FOUND error means a folder of the call (for a
+ * move: the source or the target) vanished: refresh the folder list (the
+ * mailboxes.changed event then leaves a vanished open folder). Returns true
+ * when err was such an error.
  */
 export function useMailboxErrorHandler() {
   const queryClient = useQueryClient()
-  const { addToast } = useApp()
+  const { addToast, clearChecked } = useApp()
 
   const handleStale = useCallback((err: unknown, mailboxId: string): boolean => {
+    if (isAPIError(err, MAILBOX_NOT_FOUND)) {
+      addToast('Folder not found', 'The folder no longer exists on the mail server; the folder list is being refreshed.')
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
+      queryClient.invalidateQueries({ queryKey: ['search'] })
+      clearChecked(mailboxId)
+      return true
+    }
     if (!isAPIError(err, UIDVALIDITY_CHANGED)) return false
     addToast('Folder reloaded', 'This folder changed on the server and was reloaded.')
     queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
     queryClient.removeQueries({ queryKey: ['message', mailboxId] })
+    queryClient.invalidateQueries({ queryKey: ['search'] })
     queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+    // The checked uids are stale too.
+    clearChecked(mailboxId)
     return true
-  }, [addToast, queryClient])
+  }, [addToast, clearChecked, queryClient])
 
   const reportError = useCallback((err: unknown, mailboxId: string, title: string) => {
     if (handleStale(err, mailboxId)) return
@@ -57,6 +86,30 @@ interface BulkTarget {
   uidValidity?: number
 }
 
+/**
+ * The message to show after the open uid left the list: the next one in the
+ * displayed order, else the previous one, skipping removed messages. Looks
+ * at the cached list page (any sort) that contains uid, most recent first.
+ */
+function neighbourAfterRemoval(
+  queryClient: ReturnType<typeof useQueryClient>,
+  mailboxId: string,
+  uid: number,
+  removed: number[],
+): number | null {
+  const pages = queryClient.getQueryCache()
+    .findAll({ queryKey: ['messages', mailboxId] })
+    .filter((q) => (q.state.data as MessageListResponse | undefined)?.messages?.some((m) => m.uid === uid))
+    .sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt)
+  const list = (pages[0]?.state.data as MessageListResponse | undefined)?.messages
+  if (!list) return null
+  const gone = new Set(removed)
+  const idx = list.findIndex((m) => m.uid === uid)
+  const next = list.slice(idx + 1).find((m) => !gone.has(m.uid))
+    ?? list.slice(0, idx).reverse().find((m) => !gone.has(m.uid))
+  return next?.uid ?? null
+}
+
 /** After uids left mailboxId: refresh, unselect and leave a now-gone open message. */
 function useAfterRemoval() {
   const queryClient = useQueryClient()
@@ -65,22 +118,35 @@ function useAfterRemoval() {
   // The open message when the (async) operation completes, not when it
   // started: the user may have opened another message meanwhile.
   const open = useOpenMessage()
-  const openRef = useRef(open)
+  const { search } = useLocation()
+  const openRef = useRef({ open, search })
   useEffect(() => {
-    openRef.current = open
+    openRef.current = { open, search }
   })
 
   return useCallback((t: BulkTarget, removed: number[], otherMailboxId?: string) => {
+    const { open: current, search: qs } = openRef.current
+    // Pick the next message from the list as displayed, before it refetches.
+    const leavingOpen = !!current && current.mailboxId === t.mailboxId && removed.includes(current.uid)
+    const mailboxes = queryClient.getQueryData<Mailbox[]>(['mailboxes', t.accountId]) ?? []
+    // Drafts open in the compose window, not in the message view.
+    const nextUid = leavingOpen && current && !isDraftsMailbox(mailboxes, t.mailboxId)
+      ? neighbourAfterRemoval(queryClient, t.mailboxId, current.uid, removed)
+      : null
+
     queryClient.invalidateQueries({ queryKey: ['messages', t.mailboxId] })
     if (otherMailboxId) queryClient.invalidateQueries({ queryKey: ['messages', otherMailboxId] })
     queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     for (const uid of removed) {
       queryClient.removeQueries({ queryKey: ['message', t.mailboxId, uid] })
     }
+    queryClient.invalidateQueries({ queryKey: ['search'] })
     clearChecked(t.mailboxId)
-    const current = openRef.current
-    if (current && current.mailboxId === t.mailboxId && removed.includes(current.uid)) {
-      navigate(`/mailbox/${t.accountId}/${t.mailboxId}`)
+    if (leavingOpen) {
+      // Replace: Back must not return to the removed message. The search
+      // params (list page) are kept.
+      const base = `/mailbox/${t.accountId}/${t.mailboxId}`
+      navigate(`${base}${nextUid != null ? `/${nextUid}` : ''}${qs}`, { replace: true })
     }
   }, [queryClient, navigate, clearChecked])
 }
@@ -95,9 +161,10 @@ export function useMoveMessages() {
   const afterRemoval = useAfterRemoval()
 
   return useCallback(async (t: BulkTarget & { targetMailboxId: string }) => {
+    const endRemoval = beginLocalRemoval(t.mailboxId, t.uids)
     const results = await Promise.allSettled(
       t.uids.map((uid) => moveMessage(t.mailboxId, uid, t.targetMailboxId, t.uidValidity)),
-    )
+    ).finally(endRemoval)
     const moved = t.uids.filter((_, i) => results[i].status === 'fulfilled')
     const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
     afterRemoval(t, moved, t.targetMailboxId)
@@ -126,9 +193,10 @@ export function useDeleteMessages() {
   const [pendingPermanent, setPendingPermanent] = useState<BulkTarget | null>(null)
 
   const run = useCallback(async (t: BulkTarget, permanent: boolean) => {
+    const endRemoval = beginLocalRemoval(t.mailboxId, t.uids)
     const results = await Promise.allSettled(
       t.uids.map((uid) => deleteMessage(t.mailboxId, uid, { uidValidity: t.uidValidity, permanent })),
-    )
+    ).finally(endRemoval)
     const deleted: number[] = []
     const needConfirm: number[] = []
     const failures: unknown[] = []
@@ -169,4 +237,61 @@ export function useDeleteMessages() {
   const cancelPermanent = useCallback(() => setPendingPermanent(null), [])
 
   return { deleteMessages, pendingPermanent, confirmPermanent, cancelPermanent }
+}
+
+/**
+ * Open a saved draft in the compose window. A draft the compose window is
+ * already editing stays as it is (reopening the saved copy would fork it);
+ * any other is fetched fresh, after the current window saved its work.
+ */
+export function useOpenDraft() {
+  const queryClient = useQueryClient()
+  const { openCompose, isDraftInCompose, composeDraftUidUnknown, addToast } = useApp()
+  const { reportError } = useMailboxErrorHandler()
+
+  return useCallback(async (accountId: string, mailboxId: string, uid: number, uidValidity?: number) => {
+    const alreadyOpen = () => addToast('Draft already open', 'This draft is being edited in the compose window.')
+    if (isDraftInCompose(mailboxId, uid)) {
+      alreadyOpen()
+      return
+    }
+    try {
+      // The compose window's draft UID is unknown (server without UIDPLUS):
+      // compare Message-IDs, or the guard would replace this very draft.
+      if (composeDraftUidUnknown(mailboxId)) {
+        const detail = await getMessage(mailboxId, uid, uidValidity)
+        if (isDraftInCompose(mailboxId, uid, detail.message_id)) {
+          alreadyOpen()
+          return
+        }
+      }
+      await openCompose(async () => {
+        const detail = await queryClient.fetchQuery({
+          queryKey: ['message', mailboxId, uid],
+          queryFn: () => getMessage(mailboxId, uid, uidValidity),
+          staleTime: 0,
+        })
+        return draftComposeOptions(detail, accountId, mailboxId)
+      })
+    } catch (err) {
+      reportError(err, mailboxId, 'Failed to open draft')
+    }
+  }, [queryClient, openCompose, isDraftInCompose, composeDraftUidUnknown, addToast, reportError])
+}
+
+/**
+ * Leave mailboxId (shown in the route) for its account's INBOX after a
+ * MAILBOX_NOT_FOUND on loading it, without waiting for mailboxes.changed.
+ */
+export function useLeaveGoneMailbox() {
+  const queryClient = useQueryClient()
+  const navigate = useNavigate()
+
+  return useCallback((accountId: string, mailboxId: string) => {
+    const mailboxes = queryClient.getQueryData<Mailbox[]>(['mailboxes', accountId]) ?? []
+    const inbox = findInbox(mailboxes.filter((m) => m.id !== mailboxId))
+    queryClient.removeQueries({ queryKey: ['messages', mailboxId] })
+    queryClient.removeQueries({ queryKey: ['message', mailboxId] })
+    navigate(inbox ? `/mailbox/${accountId}/${inbox.id}` : '/accounts', { replace: true })
+  }, [queryClient, navigate])
 }

@@ -4,9 +4,10 @@ import { logout } from '../../api/auth'
 import { useApp } from '../../store/AppContext'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getAppConfig } from '../../api/config'
+import { saveComposeBeforeSignOut } from '../../utils/drafts'
 
 export default function TopBar() {
-  const { user, setUser } = useApp()
+  const { user, setUser, closeCompose } = useApp()
   const { data: appConfig } = useQuery({
     queryKey: ['app-config'],
     queryFn: getAppConfig,
@@ -17,6 +18,12 @@ export default function TopBar() {
   const queryClient = useQueryClient()
 
   async function handleLogout() {
+    // Save the message being written while the session is still valid
+    // (once signed out, the compose window could no longer save it).
+    if (!(await saveComposeBeforeSignOut())) return
+    // The window must not come back (stale, or for another user) on the
+    // next sign-in in this tab.
+    closeCompose()
     await logout()
     setUser(null)
     queryClient.clear()

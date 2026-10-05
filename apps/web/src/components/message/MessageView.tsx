@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Flex,
@@ -18,9 +18,9 @@ import { listAccounts } from '../../api/accounts'
 import { listMailboxes } from '../../api/mailboxes'
 import { handleUnauthorized, isAPIError } from '../../api/client'
 import { useApp } from '../../store/AppContext'
-import { useMailboxErrorHandler } from '../../hooks/useMessageActions'
+import { MAILBOX_NOT_FOUND, useLeaveGoneMailbox, useMailboxErrorHandler, useOpenDraft } from '../../hooks/useMessageActions'
 import { messageText } from '../../utils/htmlToText'
-import { draftComposeOptions, isDraftsMailbox } from '../../utils/drafts'
+import { isDraftsMailbox } from '../../utils/drafts'
 import { afterFlagsChanged, cachedUidValidity } from '../../utils/messageCache'
 import type { Attachment, EmailAddress, MessageDetail } from '../../api/types'
 
@@ -89,12 +89,15 @@ function buildQuote(dateStr: string, from: EmailAddress[], text: string): string
 const REMOTE_URL = /^(https?:)?\/\//i
 // url(...) whose target is remote (http(s): or protocol-relative)
 const REMOTE_CSS_URL = /url\(\s*(['"]?)\s*(https?:)?\/\/[^)]*\)/gi
+// @import "https://..." (the url(...) form is covered by REMOTE_CSS_URL)
+const REMOTE_CSS_IMPORT = /@import\s+(['"])\s*(https?:)?\/\/[^'"]*\1[^;]*;?/gi
 
 /**
  * Prepare sanitized message HTML for the sandboxed iframe:
  *  - rewrite cid: references to the inline-attachment endpoint
  *  - when blocking remote content, drop remote image sources (incl. CSS
- *    url() in style attributes, which the server sanitizer keeps)
+ *    url() in style attributes and <style> blocks; the server sanitizer
+ *    already strips remote url() from <style>, this is defense in depth)
  *  - inject a Content-Security-Policy as the hard guarantee: anything the
  *    stripping misses is still not fetched. The server sanitizer removes all
  *    <meta> tags from the mail itself, so this policy can't be overridden.
@@ -127,6 +130,12 @@ function prepareMessageHTML(
         el.setAttribute('style', style.replace(REMOTE_CSS_URL, 'none'))
       }
       REMOTE_CSS_URL.lastIndex = 0
+    })
+    // cid: and data: urls are left alone.
+    doc.querySelectorAll('style').forEach((el) => {
+      const css = el.textContent ?? ''
+      const cleaned = css.replace(REMOTE_CSS_URL, 'none').replace(REMOTE_CSS_IMPORT, '')
+      if (cleaned !== css) el.textContent = cleaned
     })
   }
 
@@ -170,21 +179,40 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   const [imagesAllowed, setImagesAllowed] = useState(false)
 
   const navigate = useNavigate()
+  const { search } = useLocation()
+  const openDraft = useOpenDraft()
 
-  const { data: msg, isLoading, isError, error } = useQuery({
+  // UIDVALIDITY this message was opened under, pinned for every refetch: once
+  // the mailbox was reset, the refetched list already carries the new value,
+  // which would let the server serve whatever message now has this uid.
+  // The list / search result this was opened from knows the UIDVALIDITY,
+  // so a uid from a since-reset mailbox is refused instead of misread.
+  const [initialUidValidity] = useState(() =>
+    queryClient.getQueryData<MessageDetail>(['message', mailboxId, uid])?.uid_validity
+      ?? cachedUidValidity(queryClient, mailboxId),
+  )
+  const openedUidValidityRef = useRef(initialUidValidity)
+  const { data: msg, isLoading, isError, error, isFetching } = useQuery({
     queryKey: ['message', mailboxId, uid],
-    // The list / search result this was opened from knows the UIDVALIDITY,
-    // so a uid from a since-reset mailbox is refused instead of misread.
-    queryFn: () => getMessage(mailboxId, uid, cachedUidValidity(queryClient, mailboxId)),
+    queryFn: async () => {
+      const detail = await getMessage(mailboxId, uid, openedUidValidityRef.current)
+      openedUidValidityRef.current ??= detail.uid_validity
+      return detail
+    },
   })
 
   // The mailbox was reset: the uid in the URL means nothing any more.
+  // The mailbox is gone from the server: go to the INBOX.
+  const leaveGoneMailbox = useLeaveGoneMailbox()
   useEffect(() => {
     if (isAPIError(error, 'UIDVALIDITY_CHANGED')) {
       handleStale(error, mailboxId)
-      navigate(`/mailbox/${accountId}/${mailboxId}`, { replace: true })
+      navigate(`/mailbox/${accountId}/${mailboxId}${search}`, { replace: true })
+    } else if (isAPIError(error, MAILBOX_NOT_FOUND)) {
+      handleStale(error, mailboxId)
+      leaveGoneMailbox(accountId, mailboxId)
     }
-  }, [error, handleStale, mailboxId, accountId, navigate])
+  }, [error, handleStale, leaveGoneMailbox, mailboxId, accountId, navigate, search])
 
   const { data: accounts } = useQuery({
     queryKey: ['accounts'],
@@ -207,21 +235,22 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   )
 
   const { mutate: markRead } = useMutation({
-    mutationFn: (uidValidity: number) => updateFlags(mailboxId, uid, { add: ['\\Seen'] }, uidValidity),
+    mutationFn: (uidValidity?: number) => updateFlags(mailboxId, uid, { add: ['\\Seen'] }, uidValidity),
     onSuccess: (res) => afterFlagsChanged(queryClient, mailboxId, uid, res.flags),
     onError: (err) => { handleStale(err, mailboxId) },
   })
 
   // Mark read once per open (this component is keyed by mailbox + uid),
-  // whenever the data says unseen: a cached copy may say seen while the
-  // refetch reveals the message was marked unread meanwhile.
-  const markedReadRef = useRef(false)
-  const isUnseen = !!msg && !msg.flags.includes('\\Seen')
+  // decided on the first settled load: a fresh cached copy, or else the
+  // refetch (a stale cached copy may say seen while the message was marked
+  // unread meanwhile). Marking it unread later - here, in the list or from
+  // another client - is then left alone.
+  const readDecidedRef = useRef(false)
   useEffect(() => {
-    if (!isUnseen || markedReadRef.current || msgUidValidity === undefined) return
-    markedReadRef.current = true
-    markRead(msgUidValidity)
-  }, [isUnseen, msgUidValidity, markRead])
+    if (readDecidedRef.current || !msg || isFetching) return
+    readDecidedRef.current = true
+    if (!msg.flags.includes('\\Seen')) markRead(msg.uid_validity)
+  }, [msg, isFetching, markRead])
 
   if (isLoading) {
     return (
@@ -366,7 +395,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
               ★
             </IconButton>
             {isDraft && (
-              <Button size="2" onClick={() => void openCompose(draftComposeOptions(msg, accountId, mailboxId))}>
+              <Button size="2" onClick={() => void openDraft(accountId, mailboxId, uid, msg.uid_validity)}>
                 Edit draft
               </Button>
             )}

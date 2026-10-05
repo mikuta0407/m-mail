@@ -8,6 +8,7 @@ import {
 import { listNotificationPrefs, updateNotificationPref } from '../api/settings'
 import { listSignatures, createSignature, updateSignature, deleteSignature } from '../api/signatures'
 import { listFilters, createFilter, updateFilter, deleteFilter, runFilter } from '../api/filters'
+import { isAPIError } from '../api/client'
 import { listAccounts } from '../api/accounts'
 import { listMailboxes } from '../api/mailboxes'
 import { getAdminSettings, updateAdminSettings } from '../api/admin'
@@ -25,6 +26,12 @@ import type {
 import { useApp } from '../store/AppContext'
 import type { ColorScheme, LayoutMode } from '../store/AppContext'
 import { isNoselect } from '../utils/mailbox'
+import { filterRunMessage, finishFilterRun, startFilterRun, useRunningFilters } from '../utils/filterRuns'
+
+// Folders per account that may have new-mail notifications (each is watched
+// with its own IMAP IDLE connection); the server refuses more with 409
+// IDLE_LIMIT_REACHED.
+const MAX_NOTIFY_FOLDERS = 5
 
 async function requestDesktopPermission(): Promise<boolean> {
   if (!('Notification' in window)) return false
@@ -80,10 +87,11 @@ function SignatureDialog({
             <TextArea
               value={body}
               onChange={(e) => setBody(e.target.value)}
-              placeholder="-- &#10;Your name"
+              placeholder="Your name&#10;Company"
               rows={6}
               mt="1"
             />
+            <Text size="1" color="gray">The "-- " separator line is added automatically.</Text>
           </Box>
           <Flex align="center" justify="between">
             <Text size="2">Set as default</Text>
@@ -185,8 +193,11 @@ function FilterDialog({
   // Opened before the folders loaded: the empty target / mailbox-condition
   // values would show the first option while saving ''. Fill them in once
   // the folders are known (adjusted during render).
+  // An existing filter has no target only when its folder was removed on
+  // the server (the filter was disabled): make the user choose a new one.
+  const targetCleared = !!filter && filter.target_mailbox_id === '' && targetMailboxID === ''
   const firstMailboxID = accountMailboxes[0]?.id ?? ''
-  if (firstMailboxID && targetMailboxID === '') {
+  if (firstMailboxID && targetMailboxID === '' && !targetCleared) {
     setTargetMailboxID(firstMailboxID)
   }
   if (firstMailboxID && conditions.some((c) => c.field === 'mailbox' && c.value === '')) {
@@ -291,12 +302,13 @@ function FilterDialog({
               <Text as="label" size="2" weight="medium">Move to</Text>
               <Box mt="1">
                 <select value={targetMailboxID} onChange={(e) => setTargetMailboxID(e.target.value)} style={{ ...selectStyle, width: '100%' }}>
+                  {targetCleared && <option value="" disabled>Choose a folder</option>}
                   <MissingOption value={targetMailboxID} options={accountMailboxes} />
                   {accountMailboxes.map((mailbox) => (
                     <option key={mailbox.id} value={mailbox.id}>{mailbox.name}</option>
                   ))}
                 </select>
-                {targetMissing && (
+                {(targetMissing || targetCleared) && (
                   <Text size="1" color="red" as="p" mt="1">This folder no longer exists. Choose another target.</Text>
                 )}
               </Box>
@@ -486,10 +498,22 @@ export default function SettingsPage() {
     queryKey: ['notification-prefs'],
     queryFn: listNotificationPrefs,
   })
+  // The switches show the saved prefs (no optimistic update), so a refused
+  // change leaves them as they were.
   const updatePrefMutation = useMutation({
     mutationFn: ({ mailboxId, pref }: { mailboxId: string; pref: { notify_enabled: boolean; desktop_enabled: boolean } }) =>
       updateNotificationPref(mailboxId, pref),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['notification-prefs'] }),
+    onError: (err) => {
+      let body = err.message
+      if (isAPIError(err, 'IDLE_LIMIT_REACHED')) {
+        body = `At most ${MAX_NOTIFY_FOLDERS} folders per account can have notifications. Turn one off first.`
+      } else if (isAPIError(err, 'MAILBOX_NOT_SELECTABLE')) {
+        body = 'This folder cannot hold messages, so it cannot be watched.'
+      }
+      addToast('Failed to update notifications', body)
+      queryClient.invalidateQueries({ queryKey: ['notification-prefs'] })
+    },
   })
 
   const { data: accounts = [] } = useQuery({
@@ -529,26 +553,32 @@ export default function SettingsPage() {
 
   // "Run now": apply a filter to the existing messages (may take minutes).
   const [runConfirm, setRunConfirm] = useState<MailFilter | null>(null)
-  const [runningFilters, setRunningFilters] = useState<Set<string>>(() => new Set())
+  // Running from the request until the filter.run_done event (handled in
+  // useSSE, which also shows the result) or a timeout.
+  const runningFilters = useRunningFilters()
   async function handleRunFilter(filter: MailFilter) {
-    setRunningFilters((prev) => new Set(prev).add(filter.id))
+    startFilterRun(filter.id, () => addToast(
+      `Filter "${filter.name}"`,
+      'No result was received for this run; check its target folder.',
+    ))
     try {
       const res = await runFilter(filter.id)
-      addToast(
-        `Filter "${filter.name}"`,
-        `Moved ${res.moved} of ${res.matched} matching messages (scanned ${res.scanned}).`,
-      )
+      if (!('started' in res)) {
+        // Older server: ran synchronously and answered with the result.
+        finishFilterRun(filter.id)
+        addToast(...filterRunMessage(filter.name, res))
+        queryClient.invalidateQueries({ queryKey: ['messages'] })
+        queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      }
     } catch (err) {
+      if (isAPIError(err, 'FILTER_RUNNING')) {
+        // Still running on the server (e.g. its state here was reset after a
+        // reconnect): keep it shown as running until filter.run_done.
+        addToast(`Filter "${filter.name}"`, 'This filter is already running.')
+        return
+      }
+      finishFilterRun(filter.id)
       addToast(`Filter "${filter.name}" failed`, err instanceof Error ? err.message : String(err))
-    } finally {
-      setRunningFilters((prev) => {
-        const next = new Set(prev)
-        next.delete(filter.id)
-        return next
-      })
-      // Even a failed run may have moved some messages.
-      queryClient.invalidateQueries({ queryKey: ['messages'] })
-      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     }
   }
   const runSources = runConfirm
@@ -556,6 +586,16 @@ export default function SettingsPage() {
         .filter((c) => c.field === 'mailbox' && c.value)
         .map((c) => mailboxName(c.value, mailboxNameByID))
     : []
+
+  // \Noselect folders hold no messages and can't be watched; still list one
+  // that somehow has notifications on, so it can be turned off.
+  const prefIsNoselect = (pref: NotificationPref) => {
+    const mailbox = pref.account_id
+      ? mailboxesByAccount.get(pref.account_id)?.find((m) => m.id === pref.mailbox_id)
+      : undefined
+    return !!mailbox && isNoselect(mailbox)
+  }
+  const visiblePrefs = (prefs ?? []).filter((pref) => !prefIsNoselect(pref) || pref.notify_enabled)
 
   async function handleDesktopToggle(pref: NotificationPref, checked: boolean) {
     if (checked) {
@@ -716,7 +756,7 @@ export default function SettingsPage() {
                       <Badge color="blue" size="1">{filter.match_mode === 'all' ? 'AND' : 'OR'}</Badge>
                     </Flex>
                     <Text size="1" color="gray" as="p" mt="1">
-                      {(account?.display_name || account?.username || filter.account_id)} to {mailboxName(filter.target_mailbox_id, mailboxNameByID)}
+                      {(account?.display_name || account?.username || filter.account_id)} to {filter.target_mailbox_id ? mailboxName(filter.target_mailbox_id, mailboxNameByID) : '(target folder removed — edit to choose one)'}
                     </Text>
                     <Text size="1" color="gray" as="p" mt="1">
                       {summaries.join(filter.match_mode === 'all' ? ' AND ' : ' OR ')}
@@ -728,7 +768,7 @@ export default function SettingsPage() {
                       size="1"
                       onClick={() => setRunConfirm(filter)}
                       loading={runningFilters.has(filter.id)}
-                      disabled={runningFilters.has(filter.id)}
+                      disabled={runningFilters.has(filter.id) || !filter.target_mailbox_id}
                       title="Apply this filter to the existing messages"
                     >
                       Run now
@@ -785,45 +825,56 @@ export default function SettingsPage() {
             <Spinner size="2" />
           ) : (
             <>
-              {groupPrefsByAccount(prefs ?? [], accounts).map((group) => (
-                <Box key={group.accountId} mb="4">
-                  {group.accountName && (
-                    <Heading size="3" mb="2">{group.accountName}</Heading>
-                  )}
-                  {group.prefs.map((pref: NotificationPref) => (
-                    <Box key={pref.mailbox_id} mb="4" pl={group.accountName ? '3' : '0'}>
-                      <Text weight="medium" size="3">{pref.mailbox_name}</Text>
-                      <Separator size="4" my="2" />
-                      <Flex direction="column" gap="3">
-                        <Flex justify="between" align="center">
-                          <Box>
-                            <Text size="2" weight="medium">New mail notifications</Text>
-                            <Text size="1" color="gray">Get notified when new mail arrives</Text>
-                          </Box>
-                          <Switch
-                            checked={pref.notify_enabled}
-                            onCheckedChange={(checked) =>
-                              updatePrefMutation.mutate({ mailboxId: pref.mailbox_id, pref: { notify_enabled: checked, desktop_enabled: pref.desktop_enabled } })
-                            }
-                          />
+              {groupPrefsByAccount(visiblePrefs, accounts).map((group) => {
+                // Like the server, count only folders that can be watched.
+                const enabledCount = group.prefs.filter((p) => p.notify_enabled && !prefIsNoselect(p)).length
+                const atLimit = enabledCount >= MAX_NOTIFY_FOLDERS
+                return (
+                  <Box key={group.accountId} mb="4">
+                    {group.accountName && (
+                      <Heading size="3" mb="2">{group.accountName}</Heading>
+                    )}
+                    <Text size="1" color={atLimit ? 'amber' : 'gray'} as="p" mb="2">
+                      Notifications on for {enabledCount} of at most {MAX_NOTIFY_FOLDERS} folders.
+                    </Text>
+                    {group.prefs.map((pref: NotificationPref) => (
+                      <Box key={pref.mailbox_id} mb="4" pl={group.accountName ? '3' : '0'}>
+                        <Text weight="medium" size="3">{pref.mailbox_name}</Text>
+                        <Separator size="4" my="2" />
+                        <Flex direction="column" gap="3">
+                          <Flex justify="between" align="center">
+                            <Box>
+                              <Text size="2" weight="medium">New mail notifications</Text>
+                              <Text size="1" color="gray">Get notified when new mail arrives</Text>
+                            </Box>
+                            <Switch
+                              checked={pref.notify_enabled}
+                              // At the limit only turning off is possible.
+                              disabled={atLimit && !pref.notify_enabled}
+                              title={atLimit && !pref.notify_enabled ? `At most ${MAX_NOTIFY_FOLDERS} folders per account` : undefined}
+                              onCheckedChange={(checked) =>
+                                updatePrefMutation.mutate({ mailboxId: pref.mailbox_id, pref: { notify_enabled: checked, desktop_enabled: pref.desktop_enabled } })
+                              }
+                            />
+                          </Flex>
+                          <Flex justify="between" align="center">
+                            <Box>
+                              <Text size="2" weight="medium">Desktop notifications</Text>
+                              <Text size="1" color="gray">Browser desktop notifications (requires permission)</Text>
+                            </Box>
+                            <Switch
+                              checked={pref.desktop_enabled}
+                              disabled={!pref.notify_enabled}
+                              onCheckedChange={(checked) => handleDesktopToggle(pref, checked)}
+                            />
+                          </Flex>
                         </Flex>
-                        <Flex justify="between" align="center">
-                          <Box>
-                            <Text size="2" weight="medium">Desktop notifications</Text>
-                            <Text size="1" color="gray">Browser desktop notifications (requires permission)</Text>
-                          </Box>
-                          <Switch
-                            checked={pref.desktop_enabled}
-                            disabled={!pref.notify_enabled}
-                            onCheckedChange={(checked) => handleDesktopToggle(pref, checked)}
-                          />
-                        </Flex>
-                      </Flex>
-                    </Box>
-                  ))}
-                </Box>
-              ))}
-              {!prefs?.length && (
+                      </Box>
+                    ))}
+                  </Box>
+                )
+              })}
+              {!visiblePrefs.length && (
                 <Text color="gray">No mailboxes configured. Add a mail account first.</Text>
               )}
             </>

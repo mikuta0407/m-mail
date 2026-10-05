@@ -115,7 +115,12 @@ export interface SendRequest {
   draft_mailbox_id?: string
   draft_uid?: number
   draft_uid_validity?: number
-  /** Message being replied to / forwarded; flagged \\Answered / $Forwarded after delivery. */
+  /** Identifies the draft when its uid is unknown (draft_uid 0). */
+  draft_message_id?: string
+  /**
+   * Message being replied to / forwarded; flagged \\Answered / $Forwarded after
+   * delivery. Without it, the original recorded in the draft is used.
+   */
   original_mailbox_id?: string
   original_uid?: number
   original_uid_validity?: number
@@ -148,12 +153,20 @@ export interface DraftRequest {
   body_html?: string
   in_reply_to?: string
   references?: string
+  /** Message replied to / forwarded, recorded in the draft for when it is sent. */
+  original_mailbox_id?: string
+  original_uid?: number
+  original_uid_validity?: number
+  original_action?: 'reply' | 'forward'
 }
 
 export interface DraftResponse {
   mailbox_id: string
+  /** 0 when the server did not report it: refer to the draft by message_id. */
   uid: number
   uid_validity: number
+  /** Message-ID of the stored draft, with angle brackets. */
+  message_id?: string
 }
 
 export interface DeleteMessageResponse {

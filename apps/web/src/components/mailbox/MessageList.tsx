@@ -5,9 +5,11 @@ import { useDraggable } from '@dnd-kit/core'
 import { listMessages, updateFlags, syncMailbox, rawURL, getMessage } from '../../api/messages'
 import { listMailboxes } from '../../api/mailboxes'
 import { useApp } from '../../store/AppContext'
-import { useDeleteMessages, useMailboxErrorHandler, useMoveMessages } from '../../hooks/useMessageActions'
+import {
+  MAILBOX_NOT_FOUND, useDeleteMessages, useLeaveGoneMailbox, useMailboxErrorHandler, useMoveMessages, useOpenDraft,
+} from '../../hooks/useMessageActions'
+import { isAPIError } from '../../api/client'
 import { messageText } from '../../utils/htmlToText'
-import { draftComposeOptions } from '../../utils/drafts'
 import { isDraftsMailbox, isSentMailbox, moveTargets } from '../../utils/mailbox'
 import { afterFlagsChanged } from '../../utils/messageCache'
 import { readStorage, writeStorage } from '../../utils/storage'
@@ -16,6 +18,7 @@ import type { MessageHeader, Mailbox } from '../../api/types'
 type SortField = 'date' | 'subject' | 'from'
 type SortDir = 'asc' | 'desc'
 type ListViewMode = 'card' | 'compact'
+type FlagChange = { add?: string[]; remove?: string[] }
 
 interface Props {
   accountId: string
@@ -50,6 +53,7 @@ function DraggableMessageRow({
   onClick,
   onOpen,
   onCheck,
+  onFlags,
   onDelete,
   onMove,
 }: {
@@ -65,10 +69,11 @@ function DraggableMessageRow({
   onClick: (e: React.MouseEvent) => void
   onOpen: () => void
   onCheck: (e: React.MouseEvent) => void
+  /** Context-menu actions: apply to the checked set when msg is in it. */
+  onFlags: (change: FlagChange) => void
   onDelete: () => void
   onMove: (targetMailboxId: string) => void
 }) {
-  const queryClient = useQueryClient()
   const { openCompose } = useApp()
   const { reportError } = useMailboxErrorHandler()
 
@@ -78,14 +83,6 @@ function DraggableMessageRow({
   })
 
   const fromName = msg.from?.[0]?.name || msg.from?.[0]?.address || '(no sender)'
-
-  const flagMutation = useMutation({
-    mutationFn: ({ add, remove }: { add?: string[]; remove?: string[] }) =>
-      updateFlags(mailboxId, msg.uid, { add, remove }, uidValidity),
-    // Patch the cached flags (no body refetch) and refresh list + unread badges.
-    onSuccess: (res) => afterFlagsChanged(queryClient, mailboxId, msg.uid, res.flags),
-    onError: (err) => reportError(err, mailboxId, 'Failed to update flags'),
-  })
 
   const isSeen = msg.seen
   const isFlagged = msg.flags?.includes('\\Flagged')
@@ -240,10 +237,11 @@ function DraggableMessageRow({
       </ContextMenu.Trigger>
 
       <ContextMenu.Content>
-        <ContextMenu.Item onClick={() => flagMutation.mutate(isSeen ? { remove: ['\\Seen'] } : { add: ['\\Seen'] })}>
+        {/* Labels follow the right-clicked message; the action covers the checked set. */}
+        <ContextMenu.Item onClick={() => onFlags(isSeen ? { remove: ['\\Seen'] } : { add: ['\\Seen'] })}>
           {isSeen ? 'Mark as Unread' : 'Mark as Read'}
         </ContextMenu.Item>
-        <ContextMenu.Item onClick={() => flagMutation.mutate(isFlagged ? { remove: ['\\Flagged'] } : { add: ['\\Flagged'] })}>
+        <ContextMenu.Item onClick={() => onFlags(isFlagged ? { remove: ['\\Flagged'] } : { add: ['\\Flagged'] })}>
           {isFlagged ? 'Unflag' : 'Flag'}
         </ContextMenu.Item>
         <ContextMenu.Separator />
@@ -326,20 +324,21 @@ function SortButton({
 
 export default function MessageList({ accountId, mailboxId, selectedUid, onSelect, page, onPageChange }: Props) {
   const queryClient = useQueryClient()
-  const { checkedUids, toggleCheck, rangeCheck, clearChecked, openCompose } = useApp()
-  const { reportError } = useMailboxErrorHandler()
+  const { checkedUids, toggleCheck, rangeCheck, clearChecked, addToast } = useApp()
+  const { reportError, handleStale } = useMailboxErrorHandler()
   const moveMessages = useMoveMessages()
+  const openDraftMessage = useOpenDraft()
   const { deleteMessages, pendingPermanent, confirmPermanent, cancelPermanent } = useDeleteMessages()
+  // Anchor for shift-click range selection. The checked set itself is
+  // cleared on folder change by AppShell (this list may be unmounted then).
   const lastCheckedUid = useRef<number | null>(null)
   const prevMailboxIdRef = useRef(mailboxId)
-
   useEffect(() => {
     if (prevMailboxIdRef.current !== mailboxId) {
-      clearChecked(prevMailboxIdRef.current)
       lastCheckedUid.current = null
       prevMailboxIdRef.current = mailboxId
     }
-  }, [mailboxId, clearChecked])
+  }, [mailboxId])
 
   const [sortField, setSortField] = useState<SortField>(() =>
     loadPref<SortField>('msgSortField', 'date', ['date', 'subject', 'from'])
@@ -372,7 +371,7 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     writeStorage('msgViewMode', mode)
   }, [])
 
-  const { data, isLoading, isError, isPlaceholderData } = useQuery({
+  const { data, isLoading, isError, error, isPlaceholderData } = useQuery({
     queryKey: ['messages', mailboxId, page, sortField, sortDir],
     queryFn: () => listMessages(mailboxId, { page, sort: sortField, dir: sortDir }),
     // Keep showing the previous page/sort while the next one loads, but never
@@ -402,7 +401,17 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
       queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     },
+    onError: (err) => addToast('Refresh failed', err instanceof Error ? err.message : String(err)),
   })
+
+  // The folder vanished from the server: go to the INBOX.
+  const leaveGoneMailbox = useLeaveGoneMailbox()
+  useEffect(() => {
+    if (isAPIError(error, MAILBOX_NOT_FOUND)) {
+      handleStale(error, mailboxId)
+      leaveGoneMailbox(accountId, mailboxId)
+    }
+  }, [error, handleStale, leaveGoneMailbox, accountId, mailboxId])
 
   // The list shrank (e.g. the last item of the last page was deleted):
   // move back to the last existing page.
@@ -434,26 +443,35 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
   const checkedSet = checkedUids.get(mailboxId) ?? new Set<number>()
   const uidValidity = data?.uid_validity
 
-  /** The messages an action on uid applies to: the checked set if uid is in it. */
+  /**
+   * The messages an action on uid applies to: the whole checked set (also
+   * the checked messages of other pages, as counted in "N selected") when
+   * uid is in it, else just uid. Used by every context-menu action and drag.
+   */
   function actionUids(uid: number): number[] {
     return checkedSet.has(uid) ? Array.from(checkedSet) : [uid]
   }
 
-  async function openDraft(uid: number) {
-    try {
-      const detail = await queryClient.fetchQuery({
-        queryKey: ['message', mailboxId, uid],
-        queryFn: () => getMessage(mailboxId, uid, uidValidity),
-      })
-      await openCompose(draftComposeOptions(detail, accountId, mailboxId))
-    } catch (err) {
-      reportError(err, mailboxId, 'Failed to open draft')
+  async function setFlags(uids: number[], change: FlagChange) {
+    const results = await Promise.allSettled(
+      uids.map((uid) => updateFlags(mailboxId, uid, change, uidValidity)),
+    )
+    // Patch the cached flags (no body refetch) and refresh list + unread badges.
+    results.forEach((r, i) => {
+      if (r.status === 'fulfilled') afterFlagsChanged(queryClient, mailboxId, uids[i], r.value.flags)
+    })
+    const failed = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+    if (failed.length > 0) {
+      const title = failed.length === uids.length
+        ? 'Failed to update flags'
+        : `Failed to update flags of ${failed.length} of ${uids.length} messages`
+      reportError(failed[0].reason, mailboxId, title)
     }
   }
 
   // Drafts open in the compose window, so editing and sending replace them.
   function openMessage(uid: number) {
-    if (currentIsDrafts) void openDraft(uid)
+    if (currentIsDrafts) void openDraftMessage(accountId, mailboxId, uid, uidValidity)
     else onSelect(uid)
   }
 
@@ -595,6 +613,7 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
               }}
               onOpen={() => openMessage(msg.uid)}
               onCheck={(e) => handleCheck(msg.uid, e)}
+              onFlags={(change) => void setFlags(actionUids(msg.uid), change)}
               onDelete={() => void deleteMessages({ accountId, mailboxId, uids: actionUids(msg.uid), uidValidity })}
               onMove={(target) => void moveMessages({ accountId, mailboxId, uids: actionUids(msg.uid), uidValidity, targetMailboxId: target })}
             />

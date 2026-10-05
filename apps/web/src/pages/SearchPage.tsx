@@ -3,9 +3,10 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   Box, Flex, Text, Button, TextField, Heading, Spinner,
-  Badge, Separator,
+  Badge, Separator, Callout,
 } from '@radix-ui/themes'
 import { listAccounts } from '../api/accounts'
+import { isAPIError } from '../api/client'
 import { listMailboxes } from '../api/mailboxes'
 import { searchMessages } from '../api/search'
 import type { SearchResultItem } from '../api/search'
@@ -13,6 +14,23 @@ import type { Mailbox } from '../api/types'
 import { isNoselect, mailboxLeafName } from '../utils/mailbox'
 
 const SEARCH_PAGE_SIZE = 50
+
+/** User-facing message for a failed search request. */
+function searchErrorMessage(error: unknown): string {
+  if (isAPIError(error, 'SEARCH_CHARSET_UNSUPPORTED')) {
+    return 'The mail server cannot search for this text (non-ASCII search is not supported). Try different words.'
+  }
+  if (isAPIError(error, 'MAILBOX_NOT_FOUND')) {
+    return 'This folder no longer exists on the mail server. The folder list is being refreshed.'
+  }
+  if (isAPIError(error, 'MAILBOX_NOT_SELECTABLE')) {
+    return 'This folder cannot contain messages. Choose another folder.'
+  }
+  if (isAPIError(error, 'ACCOUNT_NOT_CONNECTED')) {
+    return 'The account is not connected to the mail server. Try again later.'
+  }
+  return error instanceof Error ? error.message : 'please try again.'
+}
 
 function formatDate(dateStr: string): string {
   const d = new Date(dateStr)
@@ -254,12 +272,22 @@ export default function SearchPage() {
           </Flex>
         )}
         {isError && (
-          <Text color="red" size="2">
-            Search failed: {error instanceof Error ? error.message : 'please try again.'}
-          </Text>
+          <Callout.Root color="red" size="1" mb="3" role="alert">
+            <Callout.Text>Search failed: {searchErrorMessage(error)}</Callout.Text>
+          </Callout.Root>
         )}
         {results && (
           <>
+            {results.partial && (
+              <Callout.Root color="amber" size="1" mb="3" role="status">
+                <Callout.Text>
+                  Some folders could not be searched, so results may be incomplete
+                  {results.failed_mailboxes && results.failed_mailboxes.length > 0
+                    ? `: ${results.failed_mailboxes.join(', ')}`
+                    : '.'}
+                </Callout.Text>
+              </Callout.Root>
+            )}
             <Flex align="center" justify="between" mb="3">
               <Text size="2" color="gray" style={{ display: 'block' }}>
                 {results.total === 0

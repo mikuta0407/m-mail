@@ -1,7 +1,7 @@
 import { useState, useCallback, useMemo, useRef, type ReactNode } from 'react'
 import type { User } from '../api/types'
 import { readStorage, writeStorage } from '../utils/storage'
-import { AppContext, ToastListContext, type ColorScheme, type ComposeState, type LayoutMode, type Toast } from './AppContext'
+import { AppContext, ToastListContext, type ColorScheme, type ComposeDraftRef, type ComposeOptions, type ComposeState, type LayoutMode, type Toast } from './AppContext'
 
 let toastCounter = 0
 
@@ -43,21 +43,62 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const openCompose = useCallback(async (opts: Partial<Omit<ComposeState, 'open'>> = {}) => {
+  // Draft being edited by the open compose window (see setComposeDraft).
+  const composeDraftRef = useRef<ComposeDraftRef | null>(null)
+
+  const closeCompose = useCallback(() => {
+    composeDraftRef.current = null
+    setCompose({ open: false, accountId: '' })
+  }, [])
+
+  const openCompose = useCallback(async (
+    optsOrLoader: ComposeOptions | (() => Promise<ComposeOptions>) = {},
+  ) => {
     // Replacing an open compose window remounts it: let it save first.
     const guard = composeGuardRef.current
     if (guard && !(await guard())) return
+    let opts: ComposeOptions
+    if (typeof optsOrLoader === 'function') {
+      try {
+        opts = await optsOrLoader()
+      } catch (err) {
+        // The guard saved the current window and retired it (no more
+        // autosaves): don't leave it open.
+        if (guard) closeCompose()
+        throw err
+      }
+    } else {
+      opts = optsOrLoader
+    }
+    composeDraftRef.current = opts.draftMailboxId && opts.draftUid != null
+      ? { mailboxId: opts.draftMailboxId, uid: opts.draftUid }
+      : null
     setCompose({ open: true, accountId: opts.accountId ?? '', ...opts })
     setComposeKey((k) => k + 1)
+  }, [closeCompose])
+
+  const setComposeDraft = useCallback((draft: ComposeDraftRef | null) => {
+    composeDraftRef.current = draft
   }, [])
 
-  const closeCompose = useCallback(() => {
-    setCompose({ open: false, accountId: '' })
+  const isDraftInCompose = useCallback((mailboxId: string, uid: number, messageId?: string) => {
+    const d = composeDraftRef.current
+    if (!d || d.mailboxId !== mailboxId) return false
+    if (d.uid > 0) return d.uid === uid
+    return !!messageId && !!d.messageId && messageId === d.messageId
+  }, [])
+
+  const composeDraftUidUnknown = useCallback((mailboxId: string) => {
+    const d = composeDraftRef.current
+    return !!d && d.mailboxId === mailboxId && d.uid === 0
   }, [])
 
   const addToast = useCallback((title: string, body: string) => {
     const id = String(++toastCounter)
     setToasts((prev) => {
+      // The same error reported by two views at once (e.g. list and
+      // message pane) shows once.
+      if (prev.some((t) => t.title === title && t.body === body)) return prev
       // Cap at 5 toasts to prevent unbounded stacking
       const trimmed = prev.length >= 5 ? prev.slice(prev.length - 4) : prev
       return [...trimmed, { id, title, body }]
@@ -121,13 +162,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const value = useMemo(() => ({
     user, setUser,
     compose, composeKey, openCompose, closeCompose, registerComposeGuard,
+    setComposeDraft, isDraftInCompose, composeDraftUidUnknown,
     addToast, removeToast,
     layoutMode, setLayoutMode,
     colorScheme, setColorScheme,
     checkedUids, toggleCheck, rangeCheck, clearChecked,
     blockRemoteImages, setBlockRemoteImages,
   }), [
-    user, compose, composeKey, openCompose, closeCompose, registerComposeGuard, addToast, removeToast,
+    user, compose, composeKey, openCompose, closeCompose, registerComposeGuard,
+    setComposeDraft, isDraftInCompose, composeDraftUidUnknown, addToast, removeToast,
     layoutMode, setLayoutMode, colorScheme, setColorScheme,
     checkedUids, toggleCheck, rangeCheck, clearChecked,
     blockRemoteImages, setBlockRemoteImages,

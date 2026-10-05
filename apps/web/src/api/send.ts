@@ -19,8 +19,16 @@ export function createDraft(req: DraftRequest): Promise<DraftResponse> {
   })
 }
 
-function uidValidityQuery(uidValidity?: number): string {
-  return uidValidity ? `?uid_validity=${uidValidity}` : ''
+/**
+ * Path of a draft: by uid, or (uid 0, when the server could not report the
+ * uid) by Message-ID.
+ */
+function draftPath(mailboxID: string, uid: number, uidValidity?: number, messageId?: string): string {
+  if (!uid && messageId) {
+    return `/api/drafts/${mailboxID}/0?message_id=${encodeURIComponent(messageId)}`
+  }
+  const query = uidValidity ? `?uid_validity=${uidValidity}` : ''
+  return `/api/drafts/${mailboxID}/${uid}${query}`
 }
 
 export function updateDraft(
@@ -28,13 +36,14 @@ export function updateDraft(
   uid: number,
   req: Partial<DraftRequest>,
   uidValidity?: number,
+  messageId?: string,
 ): Promise<DraftResponse> {
-  return apiFetch(`/api/drafts/${mailboxID}/${uid}${uidValidityQuery(uidValidity)}`, {
+  return apiFetch(draftPath(mailboxID, uid, uidValidity, messageId), {
     method: 'PATCH',
     body: JSON.stringify(req),
   })
 }
 
-export function deleteDraft(mailboxID: string, uid: number, uidValidity?: number): Promise<void> {
-  return apiFetch(`/api/drafts/${mailboxID}/${uid}${uidValidityQuery(uidValidity)}`, { method: 'DELETE' })
+export function deleteDraft(mailboxID: string, uid: number, uidValidity?: number, messageId?: string): Promise<void> {
+  return apiFetch(draftPath(mailboxID, uid, uidValidity, messageId), { method: 'DELETE' })
 }
