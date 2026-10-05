@@ -196,11 +196,32 @@ func (h *FilterHandler) validateFilterParams(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "target mailbox cannot receive mail (\\Noselect)", "BAD_REQUEST")
 		return false
 	}
+	onlyTarget := true
 	for _, condition := range req.Conditions {
-		if condition.Field == "mailbox" && !h.mailboxBelongsToAccount(r.Context(), condition.Value, req.AccountID) {
+		if condition.Field != "mailbox" {
+			continue
+		}
+		source, err := h.db.GetMailboxByID(r.Context(), condition.Value)
+		if err != nil || source.AccountID != req.AccountID {
 			writeError(w, http.StatusBadRequest, "condition mailbox not found", "BAD_REQUEST")
 			return false
 		}
+		if !source.Selectable() {
+			// It holds no mail: the filter would never apply.
+			writeError(w, http.StatusBadRequest,
+				"source mailbox "+source.Name+" cannot hold mail (\\Noselect)", "MAILBOX_NOT_SELECTABLE")
+			return false
+		}
+		if source.ID != target.ID {
+			onlyTarget = false
+		}
+	}
+	if onlyTarget {
+		// Messages are never moved to the mailbox they are in.
+		writeError(w, http.StatusBadRequest,
+			"the filter would move messages to the mailbox they are already in; choose a different target or source mailbox",
+			"SAME_MAILBOX")
+		return false
 	}
 	if req.Enabled {
 		cycle, err := h.filterCycle(r.Context(), filterID, req)
@@ -249,11 +270,6 @@ func (h *FilterHandler) filterCycle(ctx context.Context, filterID string, req *d
 		parts[i] = cmp.Or(names[id], id)
 	}
 	return strings.Join(parts, " → "), nil
-}
-
-func (h *FilterHandler) mailboxBelongsToAccount(ctx context.Context, mailboxID, accountID string) bool {
-	mailbox, err := h.db.GetMailboxByID(ctx, mailboxID)
-	return err == nil && mailbox.AccountID == accountID
 }
 
 // filterSources returns the source mailbox IDs of conditions.
