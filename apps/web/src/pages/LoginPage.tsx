@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Box, Card, Flex, Heading, Text, TextField, Button } from '@radix-ui/themes'
 import { login, getRegistrationStatus } from '../api/auth'
+import { getAppConfig } from '../api/config'
 import { useApp } from '../store/AppContext'
 
 export default function LoginPage() {
@@ -12,6 +13,12 @@ export default function LoginPage() {
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const queryClient = useQueryClient()
+  const { data: appConfig } = useQuery({
+    queryKey: ['app-config'],
+    queryFn: getAppConfig,
+    staleTime: Infinity,
+  })
   const { data: registration } = useQuery({
     queryKey: ['registration'],
     queryFn: getRegistrationStatus,
@@ -23,6 +30,11 @@ export default function LoginPage() {
     setLoading(true)
     try {
       const { user } = await login(email, password)
+      // Drop whatever an earlier session left in the cache (possibly another
+      // user's) and seed the session query so AuthGate doesn't bounce back
+      // to /login on a stale cached error.
+      queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== 'app-config' })
+      queryClient.setQueryData(['me'], user)
       setUser(user)
       navigate('/', { replace: true })
     } catch (err: unknown) {
@@ -37,7 +49,7 @@ export default function LoginPage() {
     <Flex align="center" justify="center" style={{ minHeight: '100vh', background: 'var(--gray-2)' }}>
       <Card style={{ width: 360, padding: 'var(--space-6)' }}>
         <Flex direction="column" gap="5">
-          <Heading size="6" align="center">m-mail</Heading>
+          <Heading size="6" align="center">{appConfig?.app_name ?? 'm-mail'}</Heading>
           <form onSubmit={handleSubmit}>
             <Flex direction="column" gap="3">
               <Box>

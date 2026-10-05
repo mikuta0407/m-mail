@@ -3,6 +3,7 @@ import { Routes, Route, Navigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Spinner, Flex } from '@radix-ui/themes'
 import { getMe } from './api/auth'
+import { APIError, clearCSRFToken } from './api/client'
 import { useApp } from './store/AppContext'
 import AppShell from './components/layout/AppShell'
 import LoginPage from './pages/LoginPage'
@@ -15,11 +16,25 @@ import SearchPage from './pages/SearchPage'
 function AuthGate({ children }: { children: React.ReactNode }) {
   const { user, setUser } = useApp()
 
-  const { isPending, isError, data: meData } = useQuery({
+  const { isPending, isError, error, data: meData } = useQuery({
     queryKey: ['me'],
     queryFn: getMe,
     retry: false,
   })
+
+  // A refetch (e.g. on window focus) found the session gone while the app
+  // was in use. Reload into /login like a 401 from any other request does:
+  // a client-side redirect would keep the previous user's cached data (and
+  // the cached error, which bounced the next sign-in back to /login).
+  const sessionExpired =
+    isError && meData !== undefined && error instanceof APIError && error.status === 401
+
+  useEffect(() => {
+    if (sessionExpired) {
+      clearCSRFToken()
+      window.location.href = '/login'
+    }
+  }, [sessionExpired])
 
   // Sync meData into context so the rest of the app can access the user object.
   useEffect(() => {
@@ -29,7 +44,7 @@ function AuthGate({ children }: { children: React.ReactNode }) {
   }, [meData, user, setUser])
 
   // Show spinner while the session check is in-flight.
-  if (isPending) {
+  if (isPending || sessionExpired) {
     return (
       <Flex align="center" justify="center" style={{ height: '100vh' }}>
         <Spinner size="3" />
@@ -40,7 +55,9 @@ function AuthGate({ children }: { children: React.ReactNode }) {
   // Use meData (query result) rather than user (context state) to gate access.
   // user is set via useEffect which runs after render, so checking !user here
   // would cause a spurious redirect to /login on every hard reload.
-  if (isError || !meData) {
+  // A failed refetch that is not a 401 (e.g. a network blip) keeps the
+  // last known user rather than signing them out.
+  if (!meData) {
     return <Navigate to="/login" replace />
   }
 

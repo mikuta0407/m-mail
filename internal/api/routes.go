@@ -35,6 +35,9 @@ type RouterDeps struct {
 	AllowRegistration *bool
 	// TrustedProxies whose forwarding headers are trusted for the client IP.
 	TrustedProxies []netip.Prefix
+	// TrustedOrigins (host[:port]) accepted by the CSRF origin check in
+	// addition to the request's own host.
+	TrustedOrigins []string
 	// MaxAccounts limits the mail accounts per user (0 = unlimited).
 	MaxAccounts int
 }
@@ -61,12 +64,8 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 		})
 	}
 
-	r.Use(csrf.Protect(deps.CSRFKey,
-		csrf.RequestHeader("X-CSRF-Token"),
-		csrf.CookieName("_csrf"),
-		csrf.SameSite(csrf.SameSiteLaxMode),
-		csrf.Secure(deps.Secure),
-	))
+	r.Use(apimiddleware.DedupeCookie(csrfCookieName, deps.Secure))
+	r.Use(csrfProtect(deps))
 
 	registration := handler.NewRegistration(deps.DB, deps.AllowRegistration)
 	authH := handler.NewAuthHandler(deps.DB, deps.Sessions, registration)
@@ -186,6 +185,29 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	r.Handle("/*", spaHandler(http.FS(deps.FrontendFS)))
 
 	return r, cleanup
+}
+
+const csrfCookieName = "_csrf"
+
+// csrfProtect returns the gorilla/csrf middleware.
+func csrfProtect(deps RouterDeps) func(http.Handler) http.Handler {
+	return csrf.Protect(deps.CSRFKey,
+		csrf.RequestHeader("X-CSRF-Token"),
+		csrf.CookieName(csrfCookieName),
+		// Without an explicit Path the cookie is scoped to the directory of
+		// whichever request issued it, and a stale /api/mailboxes/N cookie
+		// then shadows the current one for every mutation below it.
+		csrf.Path("/"),
+		// Match the session lifetime (7 days from its last renewal) rather
+		// than gorilla's 12 h default. A cookie that still expires during a
+		// long-lived session is re-issued on the next request, and the client
+		// retries once with a fresh token.
+		csrf.MaxAge(auth.SessionMaxAge),
+		csrf.SameSite(csrf.SameSiteLaxMode),
+		csrf.Secure(deps.Secure),
+		csrf.TrustedOrigins(deps.TrustedOrigins),
+		csrf.ErrorHandler(http.HandlerFunc(handler.CSRFFailure)),
+	)
 }
 
 func appConfigHandler(appName, accentColor string, maxAccounts int) http.HandlerFunc {

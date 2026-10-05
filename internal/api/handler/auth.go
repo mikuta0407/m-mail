@@ -301,6 +301,28 @@ func CSRFToken(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// CSRFFailure is gorilla/csrf's error handler: it replies in the API's
+// JSON error format instead of the default plain-text "Forbidden - ...".
+//
+// CSRF_INVALID (missing/stale token) is worth one retry with a freshly
+// fetched token; CSRF_ORIGIN_INVALID is not (the Origin/Referer did not match
+// the request host — typically a reverse proxy rewriting Host without
+// TRUSTED_ORIGINS set).
+func CSRFFailure(w http.ResponseWriter, r *http.Request) {
+	reason := csrf.FailureReason(r)
+	switch {
+	case errors.Is(reason, csrf.ErrBadOrigin), errors.Is(reason, csrf.ErrBadReferer), errors.Is(reason, csrf.ErrNoReferer):
+		writeError(w, http.StatusForbidden,
+			"request origin not allowed ("+reason.Error()+"); if this server is behind a reverse proxy, forward the Host header or set TRUSTED_ORIGINS",
+			"CSRF_ORIGIN_INVALID")
+	case errors.Is(reason, csrf.ErrNoToken), errors.Is(reason, csrf.ErrBadToken):
+		writeError(w, http.StatusForbidden, "CSRF token invalid or expired; reload the page", "CSRF_INVALID")
+	default:
+		// Token generation or cookie encoding failed.
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+	}
+}
+
 // --- helpers ---
 
 type userResp struct {

@@ -191,8 +191,13 @@ func (h *AccountHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Restart IMAP sync with the updated settings.
-	h.syncManager(account.ID)
+	// Restart IMAP sync only when its connection changes. A label, sender
+	// name, address or SMTP-only edit must not drop the IDLE connections or
+	// lift a login-failure suspension (SMTP deliveries read the account
+	// from the DB each time).
+	if needsIMAPRestart(current, req) {
+		h.syncManager(account.ID)
+	}
 
 	writeJSON(w, http.StatusOK, account)
 }
@@ -202,6 +207,15 @@ func (h *AccountHandler) Update(w http.ResponseWriter, r *http.Request) {
 func serverSettingsChanged(cur db.Account, req db.UpdateAccountParams) bool {
 	return cur.IMAPHost != req.IMAPHost || cur.IMAPPort != req.IMAPPort || cur.IMAPTLS != req.IMAPTLS ||
 		cur.SMTPHost != req.SMTPHost || cur.SMTPPort != req.SMTPPort || cur.SMTPTLS != req.SMTPTLS ||
+		cur.Username != req.Username
+}
+
+// needsIMAPRestart reports whether the update changes what the running IMAP
+// sync connects with. A given password always counts, even if unchanged:
+// re-entering it is how a suspended account (failed logins) is resumed.
+func needsIMAPRestart(cur db.Account, req db.UpdateAccountParams) bool {
+	return req.Password != "" ||
+		cur.IMAPHost != req.IMAPHost || cur.IMAPPort != req.IMAPPort || cur.IMAPTLS != req.IMAPTLS ||
 		cur.Username != req.Username
 }
 

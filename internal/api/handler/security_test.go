@@ -233,14 +233,23 @@ func TestAccountUpdate_ServerChangeRequiresPassword(t *testing.T) {
 		}
 	}
 
-	// Changing only the display name keeps working without a password.
+	// Changing only the display name keeps working without a password,
+	// and leaves the running sync alone (no reconnect).
+	full, err := db.GetAccountWithSecret(ctx, acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AddAccount(ctx, full, userID); err != nil {
+		t.Fatal(err)
+	}
+	running := manager.GetOpClient(acc.ID)
 	body := base()
 	body["display_name"] = "New"
 	if rec := put(body); rec.Code != http.StatusOK {
 		t.Fatalf("display name change: status = %d; body: %s", rec.Code, rec.Body.String())
 	}
-	if manager.GetOpClient(acc.ID) == nil {
-		t.Error("account should be running after update")
+	if c := manager.GetOpClient(acc.ID); c == nil || c != running {
+		t.Error("label-only update restarted (or stopped) the account")
 	}
 
 	// Deleting stops it.

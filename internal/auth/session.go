@@ -18,6 +18,10 @@ const (
 	sessionRenewAfter = 24 * time.Hour
 )
 
+// SessionMaxAge is the session cookie lifetime in seconds, counted from the
+// last renewal.
+const SessionMaxAge = sessionMaxAge
+
 type SessionStore struct {
 	store *sessions.CookieStore
 }

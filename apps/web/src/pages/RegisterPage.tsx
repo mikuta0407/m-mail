@@ -3,6 +3,7 @@ import { useNavigate, Link } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Box, Card, Flex, Heading, Text, TextField, Button, Spinner } from '@radix-ui/themes'
 import { register, getRegistrationStatus } from '../api/auth'
+import { getAppConfig } from '../api/config'
 import { useApp } from '../store/AppContext'
 
 const MAX_PASSWORD_BYTES = 72
@@ -15,6 +16,11 @@ export default function RegisterPage() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const queryClient = useQueryClient()
+  const { data: appConfig } = useQuery({
+    queryKey: ['app-config'],
+    queryFn: getAppConfig,
+    staleTime: Infinity,
+  })
   const { data: registration, isPending: statusPending } = useQuery({
     queryKey: ['registration'],
     queryFn: getRegistrationStatus,
@@ -31,8 +37,10 @@ export default function RegisterPage() {
     setLoading(true)
     try {
       const { user } = await register(email, password)
-      // Registration signs the user in; seed the session query so AuthGate
-      // doesn't bounce to /login on a stale cached error.
+      // Registration signs the user in; drop an earlier session's cache and
+      // seed the session query so AuthGate doesn't bounce to /login on a
+      // stale cached error.
+      queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== 'app-config' })
       queryClient.setQueryData(['me'], user)
       queryClient.invalidateQueries({ queryKey: ['registration'] })
       setUser(user)
@@ -49,7 +57,7 @@ export default function RegisterPage() {
     <Flex align="center" justify="center" style={{ minHeight: '100vh', background: 'var(--gray-2)' }}>
       <Card style={{ width: 360, padding: 'var(--space-6)' }}>
         <Flex direction="column" gap="5">
-          <Heading size="6" align="center">m-mail</Heading>
+          <Heading size="6" align="center">{appConfig?.app_name ?? 'm-mail'}</Heading>
           {statusPending ? (
             <Flex justify="center"><Spinner /></Flex>
           ) : !registration?.enabled ? (
