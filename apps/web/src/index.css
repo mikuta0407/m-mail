@@ -22,3 +22,18 @@ iframe {
   from { transform: translateY(8px); opacity: 0; }
   to   { transform: translateY(0);   opacity: 1; }
 }
+
+/* Message list: the selection checkbox shows on hover, keyboard focus or when checked */
+.msg-row-check {
+  opacity: 0;
+}
+.msg-row:hover .msg-row-check,
+.msg-row:focus-within .msg-row-check,
+.msg-row-check:checked,
+.msg-row-check:focus-visible {
+  opacity: 1;
+}
+.msg-row:focus-visible {
+  outline: 2px solid var(--accent-8);
+  outline-offset: -2px;
+}

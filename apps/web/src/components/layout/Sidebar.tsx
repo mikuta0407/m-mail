@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useMemo } from 'react'
 import { NavLink, useParams } from 'react-router-dom'
-import { Box, Flex, Text, Badge, Separator, ContextMenu } from '@radix-ui/themes'
+import { Box, Flex, Text, Badge, Separator, ContextMenu, Button } from '@radix-ui/themes'
 import {
   closestCenter,
   PointerSensor,
@@ -528,22 +528,13 @@ export default function Sidebar() {
       gap="3"
     >
       <Box px="1" pt="1">
-        <Box
+        <Button
+          size="2"
           onClick={() => openCompose({ accountId: firstAccountId })}
-          style={{
-            width: '100%',
-            padding: '5px 12px',
-            borderRadius: 'var(--radius-2)',
-            background: 'var(--accent-9)',
-            color: 'white',
-            fontSize: 13,
-            fontWeight: 500,
-            cursor: 'pointer',
-            textAlign: 'center',
-          }}
+          style={{ width: '100%', cursor: 'pointer' }}
         >
           Compose
-        </Box>
+        </Button>
       </Box>
 
       <Separator size="4" />

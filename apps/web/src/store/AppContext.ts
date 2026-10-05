@@ -4,7 +4,7 @@ import type { User } from '../api/types'
 export type LayoutMode = 'three-pane' | 'two-pane-switch' | 'two-pane-split'
 export type ColorScheme = 'light' | 'dark' | 'system'
 
-export type ComposeMode = 'new' | 'reply' | 'replyAll' | 'forward'
+export type ComposeMode = 'new' | 'reply' | 'replyAll' | 'forward' | 'draft'
 
 export interface ComposeState {
   open: boolean
@@ -18,10 +18,13 @@ export interface ComposeState {
     subject: string
     to: string[]
     cc?: string[]
+    bcc?: string[]
     quoteText?: string
   }
+  /** Set when editing an existing draft: autosave replaces it, send deletes it. */
   draftMailboxId?: string
   draftUid?: number
+  draftUidValidity?: number
 }
 
 export interface Toast {
@@ -38,7 +41,6 @@ export interface AppContextValue {
   composeKey: number
   openCompose: (opts?: Partial<Omit<ComposeState, 'open'>>) => void
   closeCompose: () => void
-  toasts: Toast[]
   addToast: (title: string, body: string) => void
   removeToast: (id: string) => void
   layoutMode: LayoutMode
@@ -57,8 +59,16 @@ export interface AppContextValue {
 
 export const AppContext = createContext<AppContextValue | null>(null)
 
+// Toast list lives in its own context so a toast appearing doesn't re-render
+// every useApp() consumer (e.g. each message row).
+export const ToastListContext = createContext<Toast[]>([])
+
 export function useApp() {
   const ctx = useContext(AppContext)
   if (!ctx) throw new Error('useApp must be used within AppProvider')
   return ctx
+}
+
+export function useToasts(): Toast[] {
+  return useContext(ToastListContext)
 }

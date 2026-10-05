@@ -5,6 +5,7 @@ import {
   Select, Spinner, Card, IconButton, Badge,
 } from '@radix-ui/themes'
 import { listAccounts, createAccount, updateAccount, deleteAccount, testConnection } from '../api/accounts'
+import { getAppConfig } from '../api/config'
 import type { CreateAccountRequest, UpdateAccountRequest } from '../api/accounts'
 import type { Account } from '../api/types'
 
@@ -60,6 +61,8 @@ function AccountForm({
         smtp_tls: form.smtp_tls,
         username: form.username,
         password: form.password || '',
+        // Editing without a new password: the server tests with the stored one.
+        account_id: isEdit ? form.id : undefined,
       })
       setTestStatus('ok')
     } catch (e: unknown) {
@@ -171,6 +174,14 @@ export default function AccountsPage() {
     queryFn: listAccounts,
   })
 
+  const { data: config } = useQuery({
+    queryKey: ['app-config'],
+    queryFn: getAppConfig,
+  })
+  // 0 means unlimited.
+  const maxAccounts = config?.max_accounts_per_user ?? 3
+  const atLimit = maxAccounts > 0 && (accounts?.length ?? 0) >= maxAccounts
+
   const createMutation = useMutation({
     mutationFn: (req: CreateAccountRequest) => createAccount(req),
     onSuccess: () => {
@@ -214,10 +225,15 @@ export default function AccountsPage() {
     <Box p="5" style={{ maxWidth: 640 }}>
       <Flex justify="between" align="center" mb="4">
         <Heading size="5">Mail Accounts</Heading>
-        <Button size="2" onClick={() => { setFormError(null); setAddOpen(true) }}>
+        <Button size="2" disabled={atLimit} onClick={() => { setFormError(null); setAddOpen(true) }}>
           Add Account
         </Button>
       </Flex>
+      {atLimit && (
+        <Text as="p" size="2" color="gray" mb="3">
+          You can register up to {maxAccounts} {maxAccounts === 1 ? 'account' : 'accounts'}.
+        </Text>
+      )}
 
       <Flex direction="column" gap="3">
         {formError && !addOpen && !editAccount && (

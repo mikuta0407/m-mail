@@ -19,6 +19,7 @@ export interface SearchResultItem {
   mailbox_name: string
   account_id: string
   uid: number
+  uid_validity: number
   subject: string
   from: EmailAddress[]
   to: EmailAddress[]

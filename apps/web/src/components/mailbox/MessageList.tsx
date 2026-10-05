@@ -1,10 +1,13 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Flex, Box, Text, Badge, Spinner, IconButton, ContextMenu } from '@radix-ui/themes'
+import { Flex, Box, Text, Spinner, IconButton, ContextMenu, AlertDialog, Button } from '@radix-ui/themes'
 import { useDraggable } from '@dnd-kit/core'
-import { listMessages, updateFlags, moveMessage, syncMailbox, rawURL, getMessage } from '../../api/messages'
+import { listMessages, updateFlags, syncMailbox, rawURL, getMessage } from '../../api/messages'
 import { listMailboxes } from '../../api/mailboxes'
 import { useApp } from '../../store/AppContext'
+import { useDeleteMessages, useMailboxErrorHandler, useMoveMessages } from '../../hooks/useMessageActions'
+import { messageText } from '../../utils/htmlToText'
+import { draftComposeOptions, isDraftsMailbox } from '../../utils/drafts'
 import type { MessageHeader, Mailbox } from '../../api/types'
 
 type SortField = 'date' | 'subject' | 'from'
@@ -42,51 +45,54 @@ function loadPref<T>(key: string, defaultVal: T, valid: T[]): T {
 
 function DraggableMessageRow({
   msg,
+  accountId,
   mailboxId,
+  uidValidity,
   otherMailboxes,
   isSent,
   selected,
   checked,
   viewMode,
   onClick,
+  onOpen,
   onCheck,
+  onDelete,
+  onMove,
 }: {
   msg: MessageHeader
+  accountId: string
   mailboxId: string
+  uidValidity?: number
   otherMailboxes: Mailbox[]
   isSent: boolean
   selected: boolean
   checked: boolean
   viewMode: ListViewMode
   onClick: (e: React.MouseEvent) => void
+  onOpen: () => void
   onCheck: (e: React.MouseEvent) => void
+  onDelete: () => void
+  onMove: (targetMailboxId: string) => void
 }) {
   const queryClient = useQueryClient()
   const { openCompose } = useApp()
-  const [hovered, setHovered] = useState(false)
+  const { reportError } = useMailboxErrorHandler()
 
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: `msg-${msg.uid}`,
-    data: { type: 'message', uid: msg.uid, mailboxId },
+    data: { type: 'message', uid: msg.uid, accountId, mailboxId, uidValidity },
   })
 
   const fromName = msg.from?.[0]?.name || msg.from?.[0]?.address || '(no sender)'
 
   const flagMutation = useMutation({
     mutationFn: ({ add, remove }: { add?: string[]; remove?: string[] }) =>
-      updateFlags(mailboxId, msg.uid, { add, remove }),
+      updateFlags(mailboxId, msg.uid, { add, remove }, uidValidity),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
       queryClient.invalidateQueries({ queryKey: ['message', mailboxId, msg.uid] })
     },
-  })
-
-  const moveMutation = useMutation({
-    mutationFn: (targetMailboxId: string) => moveMessage(mailboxId, msg.uid, targetMailboxId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
-      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
-    },
+    onError: (err) => reportError(err, mailboxId, 'Failed to update flags'),
   })
 
   const isSeen = msg.seen
@@ -97,7 +103,7 @@ function DraggableMessageRow({
     try {
       const detail = await getMessage(mailboxId, msg.uid)
       openCompose({
-        accountId: '',
+        accountId,
         mode: 'new',
         replyTo: {
           messageId: '',
@@ -106,11 +112,19 @@ function DraggableMessageRow({
           subject: detail.subject || '',
           to: detail.to?.map((a) => a.address) ?? [],
           cc: detail.cc?.map((a) => a.address),
-          quoteText: detail.text_body || '',
+          quoteText: messageText(detail),
         },
       })
-    } catch {
-      // silently ignore
+    } catch (err) {
+      reportError(err, mailboxId, 'Failed to open message')
+    }
+  }
+
+  function handleRowKeyDown(e: React.KeyboardEvent) {
+    if (e.target !== e.currentTarget) return
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      onOpen()
     }
   }
 
@@ -120,11 +134,13 @@ function DraggableMessageRow({
   const checkboxEl = (
     <input
       type="checkbox"
+      className="msg-row-check"
+      aria-label={`Select message from ${fromName}: ${msg.subject || '(no subject)'}`}
       checked={checked}
       onChange={() => {}}
       onClick={(e) => { e.stopPropagation(); onCheck(e) }}
+      onKeyDown={(e) => e.stopPropagation()}
       style={{
-        opacity: checked || hovered ? 1 : 0,
         cursor: 'pointer',
         width: 14,
         height: 14,
@@ -143,6 +159,11 @@ function DraggableMessageRow({
             ref={setNodeRef}
             {...attributes}
             {...listeners}
+            role="option"
+            aria-selected={selected}
+            tabIndex={0}
+            className="msg-row"
+            onKeyDown={handleRowKeyDown}
             align="center"
             gap="2"
             px="2"
@@ -156,8 +177,6 @@ function DraggableMessageRow({
               minHeight: 30,
             }}
             onClick={onClick}
-            onMouseEnter={() => setHovered(true)}
-            onMouseLeave={() => setHovered(false)}
           >
             {checkboxEl}
             <Text size="1" style={{ color: isFlagged ? 'var(--amber-9)' : 'var(--gray-6)', flexShrink: 0 }}>★</Text>
@@ -185,6 +204,11 @@ function DraggableMessageRow({
             ref={setNodeRef}
             {...attributes}
             {...listeners}
+            role="option"
+            aria-selected={selected}
+            tabIndex={0}
+            className="msg-row"
+            onKeyDown={handleRowKeyDown}
             align="center"
             gap="2"
             px="2"
@@ -197,8 +221,6 @@ function DraggableMessageRow({
               borderLeft: rowBorderLeft,
               opacity: isDragging ? 0.4 : 1,
             }}
-            onMouseEnter={() => setHovered(true)}
-            onMouseLeave={() => setHovered(false)}
           >
             {checkboxEl}
             <Flex direction="column" gap="1" style={{ flex: 1, minWidth: 0 }}>
@@ -233,7 +255,7 @@ function DraggableMessageRow({
           {isFlagged ? 'Unflag' : 'Flag'}
         </ContextMenu.Item>
         <ContextMenu.Separator />
-        <ContextMenu.Item onClick={() => flagMutation.mutate({ add: ['\\Deleted'] })}>
+        <ContextMenu.Item color="red" onClick={onDelete}>
           Delete
         </ContextMenu.Item>
         <ContextMenu.Separator />
@@ -244,7 +266,7 @@ function DraggableMessageRow({
             <ContextMenu.SubTrigger>Move to folder</ContextMenu.SubTrigger>
             <ContextMenu.SubContent>
               {otherMailboxes.map((mb) => (
-                <ContextMenu.Item key={mb.id} onClick={() => moveMutation.mutate(mb.id)}>
+                <ContextMenu.Item key={mb.id} onClick={() => onMove(mb.id)}>
                   {mb.name}
                 </ContextMenu.Item>
               ))}
@@ -265,7 +287,7 @@ function DraggableMessageRow({
             Edit as New Message
           </ContextMenu.Item>
         ) : (
-          <ContextMenu.Item onClick={() => openCompose({ accountId: '' })}>
+          <ContextMenu.Item onClick={() => openCompose({ accountId })}>
             New Message
           </ContextMenu.Item>
         )}
@@ -312,7 +334,10 @@ function SortButton({
 
 export default function MessageList({ accountId, mailboxId, selectedUid, onSelect, page, onPageChange }: Props) {
   const queryClient = useQueryClient()
-  const { checkedUids, toggleCheck, rangeCheck, clearChecked } = useApp()
+  const { checkedUids, toggleCheck, rangeCheck, clearChecked, openCompose } = useApp()
+  const { reportError } = useMailboxErrorHandler()
+  const moveMessages = useMoveMessages()
+  const { deleteMessages, pendingPermanent, confirmPermanent, cancelPermanent } = useDeleteMessages()
   const lastCheckedUid = useRef<number | null>(null)
   const prevMailboxIdRef = useRef(mailboxId)
 
@@ -374,6 +399,7 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
 
   const otherMailboxes = mailboxes.filter((m) => m.id !== mailboxId)
   const currentIsSent = isSentMailbox(mailboxes, mailboxId)
+  const currentIsDrafts = isDraftsMailbox(mailboxes, mailboxId)
 
   const syncMutation = useMutation({
     mutationFn: () => syncMailbox(mailboxId),
@@ -404,6 +430,30 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
   const pageSize = data?.page_size ?? 50
   const totalPages = Math.ceil(total / pageSize)
   const checkedSet = checkedUids.get(mailboxId) ?? new Set<number>()
+  const uidValidity = data?.uid_validity
+
+  /** The messages an action on uid applies to: the checked set if uid is in it. */
+  function actionUids(uid: number): number[] {
+    return checkedSet.has(uid) ? Array.from(checkedSet) : [uid]
+  }
+
+  async function openDraft(uid: number) {
+    try {
+      const detail = await queryClient.fetchQuery({
+        queryKey: ['message', mailboxId, uid],
+        queryFn: () => getMessage(mailboxId, uid),
+      })
+      openCompose(draftComposeOptions(detail, accountId, mailboxId))
+    } catch (err) {
+      reportError(err, mailboxId, 'Failed to open draft')
+    }
+  }
+
+  // Drafts open in the compose window, so editing and sending replace them.
+  function openMessage(uid: number) {
+    if (currentIsDrafts) void openDraft(uid)
+    else onSelect(uid)
+  }
 
   function handleCheck(uid: number, e: React.MouseEvent) {
     if (e.shiftKey && lastCheckedUid.current !== null) {
@@ -474,20 +524,26 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
           {totalPages > 1 && (
             <>
               <Text size="1" color="gray" style={{ marginLeft: 4 }}>{page}/{totalPages}</Text>
-              <Badge
-                style={{ cursor: page > 1 ? 'pointer' : 'default' }}
-                color={page > 1 ? 'blue' : 'gray'}
-                onClick={() => page > 1 && onPageChange(page - 1)}
+              <IconButton
+                variant="soft"
+                size="1"
+                disabled={page <= 1}
+                onClick={() => onPageChange(page - 1)}
+                aria-label="Previous page"
+                title="Previous page"
               >
                 ‹
-              </Badge>
-              <Badge
-                style={{ cursor: page < totalPages ? 'pointer' : 'default' }}
-                color={page < totalPages ? 'blue' : 'gray'}
-                onClick={() => page < totalPages && onPageChange(page + 1)}
+              </IconButton>
+              <IconButton
+                variant="soft"
+                size="1"
+                disabled={page >= totalPages}
+                onClick={() => onPageChange(page + 1)}
+                aria-label="Next page"
+                title="Next page"
               >
                 ›
-              </Badge>
+              </IconButton>
             </>
           )}
 
@@ -504,7 +560,12 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
         </Flex>
       </Flex>
 
-      <Box style={{ flex: 1, overflowY: 'auto' }}>
+      <Box
+        role="listbox"
+        aria-label="Messages"
+        aria-multiselectable
+        style={{ flex: 1, overflowY: 'auto' }}
+      >
         {messages.length === 0 ? (
           <Flex align="center" justify="center" style={{ height: '100%' }}>
             <Text color="gray">No messages</Text>
@@ -514,7 +575,9 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
             <DraggableMessageRow
               key={msg.uid}
               msg={msg}
+              accountId={accountId}
               mailboxId={mailboxId}
+              uidValidity={uidValidity}
               otherMailboxes={otherMailboxes}
               isSent={currentIsSent}
               selected={msg.uid === selectedUid}
@@ -524,14 +587,37 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
                 if (e.shiftKey || e.metaKey || e.ctrlKey) {
                   handleCheck(msg.uid, e)
                 } else {
-                  onSelect(msg.uid)
+                  openMessage(msg.uid)
                 }
               }}
+              onOpen={() => openMessage(msg.uid)}
               onCheck={(e) => handleCheck(msg.uid, e)}
+              onDelete={() => void deleteMessages({ accountId, mailboxId, uids: actionUids(msg.uid), uidValidity })}
+              onMove={(target) => void moveMessages({ accountId, mailboxId, uids: actionUids(msg.uid), uidValidity, targetMailboxId: target })}
             />
           ))
         )}
       </Box>
+
+      <AlertDialog.Root open={!!pendingPermanent} onOpenChange={(open) => !open && cancelPermanent()}>
+        <AlertDialog.Content maxWidth="420px">
+          <AlertDialog.Title>Delete permanently?</AlertDialog.Title>
+          <AlertDialog.Description size="2">
+            {pendingPermanent?.uids.length === 1
+              ? 'This message'
+              : `These ${pendingPermanent?.uids.length ?? 0} messages`}{' '}
+            can't be moved to Trash and will be deleted permanently. This cannot be undone.
+          </AlertDialog.Description>
+          <Flex gap="3" mt="4" justify="end">
+            <AlertDialog.Cancel>
+              <Button variant="soft" color="gray">Cancel</Button>
+            </AlertDialog.Cancel>
+            <AlertDialog.Action>
+              <Button color="red" onClick={confirmPermanent}>Delete permanently</Button>
+            </AlertDialog.Action>
+          </Flex>
+        </AlertDialog.Content>
+      </AlertDialog.Root>
     </Flex>
   )
 }

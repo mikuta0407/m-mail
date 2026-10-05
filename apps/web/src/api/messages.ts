@@ -4,7 +4,16 @@ import type {
   MessageDetail,
   FlagsUpdateRequest,
   FlagsUpdateResponse,
+  DeleteMessageResponse,
 } from './types'
+
+/** Append ?uid_validity=N so the server rejects UIDs from a reset mailbox. */
+function withUidValidity(path: string, uidValidity?: number, extra: Record<string, string> = {}): string {
+  const query = new URLSearchParams(extra)
+  if (uidValidity) query.set('uid_validity', String(uidValidity))
+  const qs = query.toString()
+  return qs ? `${path}?${qs}` : path
+}
 
 export interface ListMessagesParams {
   page?: number
@@ -36,8 +45,9 @@ export function updateFlags(
   mailboxID: string,
   uid: number,
   req: FlagsUpdateRequest,
+  uidValidity?: number,
 ): Promise<FlagsUpdateResponse> {
-  return apiFetch(`/api/mailboxes/${mailboxID}/messages/${uid}/flags`, {
+  return apiFetch(withUidValidity(`/api/mailboxes/${mailboxID}/messages/${uid}/flags`, uidValidity), {
     method: 'PATCH',
     body: JSON.stringify(req),
   })
@@ -51,10 +61,31 @@ export function inlineURL(mailboxID: string, uid: number, cid: string): string {
   return `/api/mailboxes/${mailboxID}/messages/${uid}/inline/${encodeURIComponent(cid)}`
 }
 
-export function moveMessage(mailboxID: string, uid: number, targetMailboxID: string): Promise<void> {
-  return apiFetch(`/api/mailboxes/${mailboxID}/messages/${uid}/move`, {
+export function moveMessage(
+  mailboxID: string,
+  uid: number,
+  targetMailboxID: string,
+  uidValidity?: number,
+): Promise<void> {
+  return apiFetch(withUidValidity(`/api/mailboxes/${mailboxID}/messages/${uid}/move`, uidValidity), {
     method: 'POST',
     body: JSON.stringify({ target_mailbox_id: targetMailboxID }),
+  })
+}
+
+/**
+ * Move a message to Trash, or expunge it with permanent. Without permanent
+ * the server answers 409 CONFIRM_PERMANENT_DELETE when there is no Trash to
+ * move to (or the message already is in Trash).
+ */
+export function deleteMessage(
+  mailboxID: string,
+  uid: number,
+  opts: { uidValidity?: number; permanent?: boolean } = {},
+): Promise<DeleteMessageResponse> {
+  const extra: Record<string, string> = opts.permanent ? { permanent: '1' } : {}
+  return apiFetch(withUidValidity(`/api/mailboxes/${mailboxID}/messages/${uid}`, opts.uidValidity, extra), {
+    method: 'DELETE',
   })
 }
 

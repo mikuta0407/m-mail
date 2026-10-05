@@ -14,8 +14,13 @@ import {
 } from '@radix-ui/themes'
 import { getMessage, updateFlags, attachmentURL, inlineURL, rawURL, sourceURL } from '../../api/messages'
 import { listAccounts } from '../../api/accounts'
+import { listMailboxes } from '../../api/mailboxes'
+import { handleUnauthorized } from '../../api/client'
 import { useApp } from '../../store/AppContext'
-import type { EmailAddress, MessageDetail } from '../../api/types'
+import { useMailboxErrorHandler } from '../../hooks/useMessageActions'
+import { messageText } from '../../utils/htmlToText'
+import { draftComposeOptions, isDraftsMailbox } from '../../utils/drafts'
+import type { Attachment, EmailAddress, MessageDetail } from '../../api/types'
 
 interface Props {
   mailboxId: string
@@ -42,10 +47,21 @@ function normalizeForwardSubject(subject: string): string {
 }
 
 /** Build forwarded text block */
-function buildForwardQuote(dateStr: string, from: EmailAddress[], subject: string, text: string): string {
+function buildForwardQuote(
+  dateStr: string,
+  from: EmailAddress[],
+  subject: string,
+  text: string,
+  attachments: Attachment[] = [],
+): string {
   const dateLabel = new Date(dateStr).toLocaleString()
   const fromLabel = formatAddresses(from)
-  return `\n\n---------- Forwarded message ----------\nFrom: ${fromLabel}\nDate: ${dateLabel}\nSubject: ${subject}\n\n${text}`
+  // Attachments are not re-attached when forwarding; say which were left out.
+  const names = attachments.map((a) => a.filename || 'attachment')
+  const attachmentNote = names.length
+    ? `\n\n[Attachments of the original message not included: ${names.join(', ')}]`
+    : ''
+  return `\n\n---------- Forwarded message ----------\nFrom: ${fromLabel}\nDate: ${dateLabel}\nSubject: ${subject}\n\n${text}${attachmentNote}`
 }
 
 /** Threading headers for a reply to msg (RFC 5322 §3.6.4). */
@@ -144,6 +160,7 @@ function normalizeCID(value: string): string {
 
 export default function MessageView({ mailboxId, uid, accountId }: Props) {
   const { openCompose, user, blockRemoteImages, addToast } = useApp()
+  const { reportError, handleStale } = useMailboxErrorHandler()
   const queryClient = useQueryClient()
   const [showSource, setShowSource] = useState(false)
   const [sourceText, setSourceText] = useState('')
@@ -160,6 +177,13 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     queryFn: listAccounts,
   })
 
+  const { data: mailboxes = [] } = useQuery({
+    queryKey: ['mailboxes', accountId],
+    queryFn: () => listMailboxes(accountId),
+    enabled: !!accountId,
+  })
+  const isDraft = isDraftsMailbox(mailboxes, mailboxId)
+
   const blockRemote = blockRemoteImages && !imagesAllowed
   const htmlBody = msg?.html_body
   const srcDoc = useMemo(
@@ -168,16 +192,17 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   )
 
   const markReadMutation = useMutation({
-    mutationFn: () => updateFlags(mailboxId, uid, { add: ['\\Seen'] }),
+    mutationFn: (uidValidity: number) => updateFlags(mailboxId, uid, { add: ['\\Seen'] }, uidValidity),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     },
+    onError: (err) => { handleStale(err, mailboxId) },
   })
 
   useEffect(() => {
     if (msg && !msg.flags.includes('\\Seen')) {
-      markReadMutation.mutate()
+      markReadMutation.mutate(msg.uid_validity)
     }
   }, [msg?.uid]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -209,7 +234,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
         ...replyThreading(msg),
         subject: normalizeReSubject(msg.subject || ''),
         to: [replyToAddr],
-        quoteText: buildQuote(msg.date, msg.from, msg.text_body || ''),
+        quoteText: buildQuote(msg.date, msg.from, messageText(msg)),
       },
     })
   }
@@ -227,7 +252,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
         references: replyThreading(msg).references,
         subject: normalizeForwardSubject(msg.subject || ''),
         to: [],
-        quoteText: buildForwardQuote(msg.date, msg.from, msg.subject || '', msg.text_body || ''),
+        quoteText: buildForwardQuote(msg.date, msg.from, msg.subject || '', messageText(msg), msg.attachments),
       },
     })
   }
@@ -272,17 +297,25 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
         subject: normalizeReSubject(msg.subject || ''),
         to: toList,
         cc: ccList.length ? ccList : undefined,
-        quoteText: buildQuote(msg.date, msg.from, msg.text_body || ''),
+        quoteText: buildQuote(msg.date, msg.from, messageText(msg)),
       },
     })
   }
 
   async function handleShowSource() {
-    const res = await fetch(sourceURL(mailboxId, uid))
-    if (!res.ok) return
-    const text = await res.text()
-    setSourceText(text)
-    setShowSource(true)
+    const url = sourceURL(mailboxId, uid)
+    try {
+      const res = await fetch(url)
+      if (res.status === 401 && handleUnauthorized(url)) return
+      if (!res.ok) {
+        const body = await res.json().catch(() => null)
+        throw new Error(body?.error || res.statusText || `HTTP ${res.status}`)
+      }
+      setSourceText(await res.text())
+      setShowSource(true)
+    } catch (err) {
+      addToast('Failed to load source', err instanceof Error ? err.message : String(err))
+    }
   }
 
   const safeSubject = (msg.subject || 'message').replace(/[/\\:*?"<>|]/g, '_')
@@ -290,17 +323,16 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   const isFlagged = msg.flags.includes('\\Flagged')
 
   function toggleFlag() {
+    const uidValidity = msg?.uid_validity
     const op = isFlagged
-      ? updateFlags(mailboxId, uid, { remove: ['\\Flagged'] })
-      : updateFlags(mailboxId, uid, { add: ['\\Flagged'] })
+      ? updateFlags(mailboxId, uid, { remove: ['\\Flagged'] }, uidValidity)
+      : updateFlags(mailboxId, uid, { add: ['\\Flagged'] }, uidValidity)
     op.then(
       () => {
         queryClient.invalidateQueries({ queryKey: ['message', mailboxId, uid] })
         queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
       },
-      (err: unknown) => {
-        addToast('Failed to update flag', err instanceof Error ? err.message : String(err))
-      },
+      (err: unknown) => reportError(err, mailboxId, 'Failed to update flag'),
     )
   }
 
@@ -316,6 +348,11 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
             <IconButton variant="ghost" color={isFlagged ? 'amber' : 'gray'} onClick={toggleFlag} title={isFlagged ? 'Unflag' : 'Flag'}>
               ★
             </IconButton>
+            {isDraft && (
+              <Button size="2" onClick={() => openCompose(draftComposeOptions(msg, accountId, mailboxId))}>
+                Edit draft
+              </Button>
+            )}
             <Button size="2" variant="soft" onClick={handleReply}>Reply</Button>
             <Button size="2" variant="soft" onClick={handleReplyAll}>Reply All</Button>
             <Button size="2" variant="soft" onClick={handleForward}>Forward</Button>

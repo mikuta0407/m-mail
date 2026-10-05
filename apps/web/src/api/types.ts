@@ -47,6 +47,7 @@ export interface MessageListResponse {
   total: number
   page: number
   page_size: number
+  uid_validity: number
 }
 
 export interface Attachment {
@@ -64,11 +65,13 @@ export interface InlineInfo {
 
 export interface MessageDetail {
   uid: number
+  uid_validity: number
   flags: string[]
   subject: string
   from: EmailAddress[]
   to: EmailAddress[]
   cc: EmailAddress[]
+  bcc?: EmailAddress[]
   reply_to: EmailAddress[]
   date: string
   text_body: string
@@ -104,6 +107,7 @@ export interface SendRequest {
   references?: string
   draft_mailbox_id?: string
   draft_uid?: number
+  draft_uid_validity?: number
 }
 
 export interface SendResponse {
@@ -133,6 +137,12 @@ export interface DraftRequest {
 export interface DraftResponse {
   mailbox_id: string
   uid: number
+  uid_validity: number
+}
+
+export interface DeleteMessageResponse {
+  result: 'trashed' | 'deleted'
+  target_mailbox_id?: string
 }
 
 export interface NotificationPref {

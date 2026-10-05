@@ -3,6 +3,8 @@ import { Flex, Text, Button } from '@radix-ui/themes'
 
 interface Props {
   children: ReactNode
+  /** A change of this value (e.g. the route path) clears a caught error. */
+  resetKey?: string
 }
 
 interface State {
@@ -17,6 +19,12 @@ export class ErrorBoundary extends Component<Props, State> {
     return {
       hasError: true,
       message: error instanceof Error ? error.message : String(error),
+    }
+  }
+
+  componentDidUpdate(prevProps: Props) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, message: '' })
     }
   }
 

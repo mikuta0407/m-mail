@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -35,11 +35,29 @@ export default function SearchPage() {
     !!(searchParams.get('from') || searchParams.get('subject') || searchParams.get('to') || searchParams.get('since') || searchParams.get('before') || searchParams.get('mailbox_id'))
   )
 
-  // submitted params (used to trigger query)
-  const [submitted, setSubmitted] = useState<Record<string, string> | null>(() => {
-    const p = Object.fromEntries(searchParams.entries())
+  // Submitted params come from the URL, so Back/Forward re-run the search.
+  const paramsKey = searchParams.toString()
+  const submitted = useMemo<Record<string, string> | null>(() => {
+    const p = Object.fromEntries(new URLSearchParams(paramsKey).entries())
     return Object.keys(p).length > 1 ? p : null  // >1 because account_id alone is not enough
-  })
+  }, [paramsKey])
+
+  // Reset the form whenever the URL changes (history navigation or submit).
+  const [formParamsKey, setFormParamsKey] = useState(paramsKey)
+  if (formParamsKey !== paramsKey) {
+    setFormParamsKey(paramsKey)
+    setQ(searchParams.get('q') ?? '')
+    setFrom(searchParams.get('from') ?? '')
+    setSubject(searchParams.get('subject') ?? '')
+    setTo(searchParams.get('to') ?? '')
+    setSince(searchParams.get('since') ?? '')
+    setBefore(searchParams.get('before') ?? '')
+    setAccountId(searchParams.get('account_id') ?? '')
+    setMailboxId(searchParams.get('mailbox_id') ?? '')
+    if (['from', 'subject', 'to', 'since', 'before', 'mailbox_id'].some((k) => searchParams.get(k))) {
+      setShowAdvanced(true)
+    }
+  }
 
   const { data: accounts = [] } = useQuery({
     queryKey: ['accounts'],
@@ -89,14 +107,12 @@ export default function SearchPage() {
     params.offset = '0'
     params.limit = String(SEARCH_PAGE_SIZE)
     setSearchParams(params)
-    setSubmitted(params)
   }
 
   function handlePage(offset: number) {
     if (!submitted) return
     const next = { ...submitted, offset: String(Math.max(0, offset)), limit: String(SEARCH_PAGE_SIZE) }
     setSearchParams(next)
-    setSubmitted(next)
   }
 
   function handleResultClick(item: SearchResultItem) {

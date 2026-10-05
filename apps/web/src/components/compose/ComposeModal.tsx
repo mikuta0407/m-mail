@@ -1,5 +1,5 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useState, useEffect, useRef, useCallback, useId } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Box,
   Flex,
@@ -15,7 +15,8 @@ import { sendMessage, getOutboxItem, createDraft, updateDraft, deleteDraft } fro
 import { listAccounts } from '../../api/accounts'
 import { listSignatures } from '../../api/signatures'
 import { useApp, type ComposeMode } from '../../store/AppContext'
-import type { DraftRequest, SendRequest } from '../../api/types'
+import { useMailboxErrorHandler } from '../../hooks/useMessageActions'
+import type { Account, DraftRequest, DraftResponse, SendRequest } from '../../api/types'
 
 const DRAFT_INTERVAL_MS = 30_000
 const OUTBOX_POLL_INTERVAL_MS = 3_000
@@ -47,6 +48,7 @@ const TITLES: Record<ComposeMode, string> = {
   reply: 'Reply',
   replyAll: 'Reply all',
   forward: 'Forward',
+  draft: 'Edit Draft',
 }
 
 function splitAddrs(s: string): string[] {
@@ -66,15 +68,43 @@ function snapshot(f: FormValues): string {
   return JSON.stringify([f.accountId, f.to, f.cc, f.bcc, f.subject, f.bodyText])
 }
 
+/** requested if it is one of accounts, else the first account (if any). */
+function pickAccount(requested: string, accounts: Account[] | undefined): string {
+  if (!accounts?.length || accounts.some((a) => a.id === requested)) return requested
+  return accounts[0].id
+}
+
+interface DraftRef {
+  mailboxId: string
+  uid: number
+  uidValidity?: number
+  /** Account the draft is stored in; switching From moves the draft. */
+  accountId: string
+}
+
 export default function ComposeModal() {
   const { compose, closeCompose, addToast } = useApp()
+  const { handleStale } = useMailboxErrorHandler()
+  const queryClient = useQueryClient()
+  const titleId = useId()
+  const toInputRef = useRef<HTMLInputElement>(null)
+  const bodyRef = useRef<HTMLTextAreaElement>(null)
 
-  const initialBody = compose.replyTo?.quoteText ?? ''
-  const [accountId, setAccountId] = useState(compose.accountId)
-  const [to, setTo] = useState(compose.replyTo?.to.join(', ') ?? '')
-  const [cc, setCc] = useState(compose.replyTo?.cc?.join(', ') ?? '')
-  const [bcc, setBcc] = useState('')
-  const [subject, setSubject] = useState(compose.replyTo?.subject ?? '')
+  // Form as initially populated; also the baseline for "nothing changed".
+  const [initialForm] = useState<FormValues>(() => ({
+    accountId: pickAccount(compose.accountId, queryClient.getQueryData<Account[]>(['accounts'])),
+    to: compose.replyTo?.to.join(', ') ?? '',
+    cc: compose.replyTo?.cc?.join(', ') ?? '',
+    bcc: compose.replyTo?.bcc?.join(', ') ?? '',
+    subject: compose.replyTo?.subject ?? '',
+    bodyText: compose.replyTo?.quoteText ?? '',
+  }))
+  const initialBody = initialForm.bodyText
+  const [accountId, setAccountId] = useState(initialForm.accountId)
+  const [to, setTo] = useState(initialForm.to)
+  const [cc, setCc] = useState(initialForm.cc)
+  const [bcc, setBcc] = useState(initialForm.bcc)
+  const [subject, setSubject] = useState(initialForm.subject)
   const [bodyText, setBodyText] = useState(initialBody)
   // Body as initially populated (quote / signature). An unchanged new message
   // whose body is still just this is considered empty and not auto-saved.
@@ -82,12 +112,21 @@ export default function ComposeModal() {
   const [error, setError] = useState<string | null>(null)
   const [draftStatus, setDraftStatus] = useState<string | null>(null)
   const [closing, setClosing] = useState(false)
+  // True from the Send click until the send fails (or the modal closes);
+  // also guards against a double click while the last autosave finishes.
+  const [sending, setSending] = useState(false)
+  const sendingRef = useRef(false)
 
-  // Draft ref: tracks the most recent auto-saved draft (mailboxId + uid).
+  // Draft ref: tracks the most recent auto-saved draft.
   // Initialized from compose state when editing an existing draft.
-  const draftRef = useRef<{ mailboxId: string; uid: number } | null>(
+  const draftRef = useRef<DraftRef | null>(
     compose.draftMailboxId && compose.draftUid != null
-      ? { mailboxId: compose.draftMailboxId, uid: compose.draftUid }
+      ? {
+          mailboxId: compose.draftMailboxId,
+          uid: compose.draftUid,
+          uidValidity: compose.draftUidValidity,
+          accountId: compose.accountId,
+        }
       : null
   )
   // Snapshot of the form at the last successful save (null: nothing saved yet,
@@ -130,9 +169,25 @@ export default function ComposeModal() {
 
   // The initial form is the baseline: an untouched compose window (e.g. a
   // reply nobody typed into) is never saved.
-  const [initialSnapshot] = useState(() =>
-    snapshot({ accountId, to, cc, bcc, subject, bodyText: initialBody })
-  )
+  const [initialSnapshot, setInitialSnapshot] = useState(() => snapshot(initialForm))
+
+  // No (or an unknown) account requested: default to the first one once the
+  // accounts are known, without counting that as an edit.
+  const defaultAccountId = pickAccount(accountId, accounts)
+  if (defaultAccountId !== accountId) {
+    setAccountId(defaultAccountId)
+    setInitialSnapshot(snapshot({ ...initialForm, accountId: defaultAccountId }))
+  }
+
+  // Focus the first field that needs input: To, else the body (above the quote).
+  useEffect(() => {
+    if (!toInputRef.current?.value) {
+      toInputRef.current?.focus()
+    } else if (bodyRef.current) {
+      bodyRef.current.focus()
+      bodyRef.current.setSelectionRange(0, 0)
+    }
+  }, [])
 
   /** Save the draft if it changed; resolves true when something was saved. */
   const saveDraft = useCallback((): Promise<boolean> => {
@@ -155,17 +210,40 @@ export default function ComposeModal() {
         in_reply_to: compose.replyTo?.inReplyTo || undefined,
         references: compose.replyTo?.references || undefined,
       }
-      const res = draftRef.current
-        ? await updateDraft(draftRef.current.mailboxId, draftRef.current.uid, req)
-        : await createDraft(req)
-      draftRef.current = { mailboxId: res.mailbox_id, uid: res.uid }
+      const prev = draftRef.current
+      let res: DraftResponse | null = null
+      if (prev && prev.accountId === form.accountId) {
+        try {
+          res = await updateDraft(prev.mailboxId, prev.uid, req, prev.uidValidity)
+        } catch (err) {
+          // The Drafts folder was reset, so the old uid is gone: save anew.
+          if (!handleStale(err, prev.mailboxId)) throw err
+        }
+      }
+      if (!res) {
+        res = await createDraft(req)
+        // From was switched: drop the copy left in the previous account.
+        if (prev && prev.accountId !== form.accountId) {
+          await deleteDraft(prev.mailboxId, prev.uid, prev.uidValidity).catch(() => {})
+        }
+      }
+      draftRef.current = {
+        mailboxId: res.mailbox_id,
+        uid: res.uid,
+        uidValidity: res.uid_validity,
+        accountId: form.accountId,
+      }
       lastSavedRef.current = snap
+      queryClient.invalidateQueries({ queryKey: ['messages', res.mailbox_id] })
+      if (prev && prev.mailboxId !== res.mailbox_id) {
+        queryClient.invalidateQueries({ queryKey: ['messages', prev.mailboxId] })
+      }
       return true
     }
     const p = (savingRef.current ?? Promise.resolve()).then(run)
     savingRef.current = p.catch(() => {})
     return p
-  }, [compose.replyTo, initialSnapshot])
+  }, [compose.replyTo, initialSnapshot, handleStale, queryClient])
 
   // Auto-save draft every 30 seconds
   useEffect(() => {
@@ -193,18 +271,26 @@ export default function ComposeModal() {
 
   const sendMutation = useMutation({
     mutationFn: (req: SendRequest) => sendMessage(req),
-    onSuccess: (res) => {
+    onSuccess: (res, req) => {
       addToast('Message queued', 'm-mail will send it from the outbox.')
       void watchOutbox(res.outbox_id, addToast)
+      if (req.draft_mailbox_id) {
+        queryClient.invalidateQueries({ queryKey: ['messages', req.draft_mailbox_id] })
+      }
       closeCompose()
     },
     onError: (err: Error) => {
       doneRef.current = false
+      sendingRef.current = false
+      setSending(false)
       setError(err.message)
     },
   })
 
   async function handleSend() {
+    if (sendingRef.current) return
+    sendingRef.current = true
+    setSending(true)
     setError(null)
     const toList = splitAddrs(to)
     const ccList = splitAddrs(cc)
@@ -212,12 +298,22 @@ export default function ComposeModal() {
 
     if (!toList.length || !subject) {
       setError('To and Subject are required')
+      sendingRef.current = false
+      setSending(false)
       return
     }
 
     // Wait for an in-flight autosave so the draft we hand to the server for
     // deletion is the latest one (and no save lands after sending).
     await finishSaving()
+
+    // A draft saved under another From account isn't the server's to delete
+    // with this send; remove it here.
+    const draft = draftRef.current
+    if (draft && draft.accountId !== accountId) {
+      draftRef.current = null
+      deleteDraft(draft.mailboxId, draft.uid, draft.uidValidity).catch(() => {})
+    }
 
     sendMutation.mutate({
       account_id: accountId,
@@ -231,6 +327,7 @@ export default function ComposeModal() {
       // Include the auto-saved (or pre-existing) draft so the server can delete it
       draft_mailbox_id: draftRef.current?.mailboxId,
       draft_uid: draftRef.current?.uid,
+      draft_uid_validity: draftRef.current?.uidValidity,
     })
   }
 
@@ -245,9 +342,13 @@ export default function ComposeModal() {
     setClosing(true)
     await finishSaving()
     // Delete the auto-saved draft if one was created
-    if (draftRef.current) {
-      deleteDraft(draftRef.current.mailboxId, draftRef.current.uid).catch(() => {})
+    const draft = draftRef.current
+    if (draft) {
       draftRef.current = null
+      deleteDraft(draft.mailboxId, draft.uid, draft.uidValidity).then(
+        () => queryClient.invalidateQueries({ queryKey: ['messages', draft.mailboxId] }),
+        () => {},
+      )
     }
     closeCompose()
   }
@@ -268,8 +369,22 @@ export default function ComposeModal() {
     closeCompose()
   }
 
+  // Escape behaves like the close button (save draft, then close). Escapes
+  // already handled by an open popup (e.g. the From select) are skipped.
+  function handleKeyDown(e: React.KeyboardEvent) {
+    if (e.key !== 'Escape' || e.defaultPrevented) return
+    e.preventDefault()
+    if (!closing && !sending) void handleClose()
+  }
+
+  const busy = closing || sending
+
   return (
     <Box
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      onKeyDown={handleKeyDown}
       style={{
         position: 'fixed',
         bottom: 0,
@@ -296,15 +411,16 @@ export default function ComposeModal() {
           cursor: 'default',
         }}
       >
-        <Heading size="2" style={{ color: 'white' }}>
+        <Heading id={titleId} size="2" style={{ color: 'white' }}>
           {TITLES[compose.mode ?? 'new']}
         </Heading>
         <IconButton
           variant="ghost"
           size="1"
           onClick={handleClose}
-          disabled={closing}
+          disabled={busy}
           title="Save draft and close"
+          aria-label="Save draft and close"
           style={{ color: 'white' }}
         >
           ✕
@@ -316,7 +432,7 @@ export default function ComposeModal() {
         <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
           <Text size="2" color="gray" style={{ minWidth: 44 }}>From</Text>
           <Select.Root value={accountId} onValueChange={setAccountId} size="1">
-            <Select.Trigger variant="ghost" />
+            <Select.Trigger variant="ghost" aria-label="From account" />
             <Select.Content>
               {accounts?.map((a) => (
                 <Select.Item key={a.id} value={a.id}>
@@ -332,6 +448,8 @@ export default function ComposeModal() {
           <TextField.Root
             variant="soft"
             size="1"
+            ref={toInputRef}
+            aria-label="To"
             placeholder="recipient@example.com"
             value={to}
             onChange={(e) => setTo(e.target.value)}
@@ -345,6 +463,7 @@ export default function ComposeModal() {
             variant="soft"
             size="1"
             placeholder=""
+            aria-label="CC"
             value={cc}
             onChange={(e) => setCc(e.target.value)}
             style={{ flex: 1, border: 'none', background: 'transparent' }}
@@ -357,6 +476,7 @@ export default function ComposeModal() {
             variant="soft"
             size="1"
             placeholder=""
+            aria-label="BCC"
             value={bcc}
             onChange={(e) => setBcc(e.target.value)}
             style={{ flex: 1, border: 'none', background: 'transparent' }}
@@ -369,6 +489,7 @@ export default function ComposeModal() {
             variant="soft"
             size="1"
             placeholder=""
+            aria-label="Subject"
             value={subject}
             onChange={(e) => setSubject(e.target.value)}
             style={{ flex: 1, border: 'none', background: 'transparent' }}
@@ -376,6 +497,8 @@ export default function ComposeModal() {
         </Flex>
 
         <TextArea
+          ref={bodyRef}
+          aria-label="Message body"
           placeholder="Write your message..."
           value={bodyText}
           onChange={(e) => setBodyText(e.target.value)}
@@ -390,12 +513,12 @@ export default function ComposeModal() {
           <Button
             size="2"
             onClick={handleSend}
-            loading={sendMutation.isPending}
+            loading={sending}
             disabled={closing}
           >
             Send
           </Button>
-          <IconButton variant="ghost" color="red" size="2" onClick={handleDiscard} disabled={closing} title="Discard draft">
+          <IconButton variant="ghost" color="red" size="2" onClick={handleDiscard} disabled={busy} title="Discard draft" aria-label="Discard draft">
             🗑
           </IconButton>
         </Flex>

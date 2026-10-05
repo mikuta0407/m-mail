@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Flex, Box, Text } from '@radix-ui/themes'
-import { Outlet } from 'react-router-dom'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { Outlet, useLocation } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import {
   DndContext,
   DragOverlay,
@@ -18,7 +18,7 @@ import { ErrorBoundary } from './ErrorBoundary'
 import { useSSE } from '../../hooks/useSSE'
 import { useApp } from '../../store/AppContext'
 import { listNotificationPrefs } from '../../api/settings'
-import { moveMessage } from '../../api/messages'
+import { useMoveMessages } from '../../hooks/useMessageActions'
 import ComposeModal from '../compose/ComposeModal'
 
 interface ActiveDragData {
@@ -28,8 +28,9 @@ interface ActiveDragData {
 }
 
 export default function AppShell() {
-  const { user, compose, composeKey, checkedUids, clearChecked } = useApp()
-  const queryClient = useQueryClient()
+  const { user, compose, composeKey, checkedUids } = useApp()
+  const location = useLocation()
+  const moveMessages = useMoveMessages()
   const [activeDrag, setActiveDrag] = useState<ActiveDragData | null>(null)
 
   const { data: notifPrefs = [] } = useQuery({
@@ -43,16 +44,6 @@ export default function AppShell() {
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } })
   )
-
-  const moveMutation = useMutation({
-    mutationFn: ({ uids, sourceMailboxId, targetMailboxId }: { uids: number[]; sourceMailboxId: string; targetMailboxId: string }) =>
-      Promise.all(uids.map((uid) => moveMessage(sourceMailboxId, uid, targetMailboxId))),
-    onSuccess: (_, vars) => {
-      queryClient.invalidateQueries({ queryKey: ['messages', vars.sourceMailboxId] })
-      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
-      clearChecked(vars.sourceMailboxId)
-    },
-  })
 
   function handleDragStart(event: DragStartEvent) {
     const data = event.active.data.current
@@ -91,7 +82,13 @@ export default function AppShell() {
         const uids = checked && checked.has(uid) && checked.size > 1
           ? Array.from(checked)
           : [uid]
-        moveMutation.mutate({ uids, sourceMailboxId, targetMailboxId })
+        void moveMessages({
+          accountId: data.accountId as string,
+          mailboxId: sourceMailboxId,
+          uids,
+          uidValidity: data.uidValidity as number | undefined,
+          targetMailboxId,
+        })
       }
     }
   }
@@ -116,7 +113,7 @@ export default function AppShell() {
         <Flex style={{ flex: 1, overflow: 'hidden' }}>
           <Sidebar />
           <Box style={{ flex: 1, overflow: 'hidden' }}>
-            <ErrorBoundary>
+            <ErrorBoundary resetKey={location.pathname}>
               <Outlet />
             </ErrorBoundary>
           </Box>

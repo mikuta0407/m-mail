@@ -11,6 +11,8 @@ export class APIError extends Error {
 }
 
 let csrfToken: string | null = null
+// In-flight token request, shared so concurrent mutations fetch only once.
+let csrfTokenPromise: Promise<string> | null = null
 
 async function fetchCSRFToken(): Promise<string> {
   const res = await fetch('/api/csrf-token')
@@ -19,15 +21,36 @@ async function fetchCSRFToken(): Promise<string> {
   return data.csrf_token as string
 }
 
-export async function getCSRFToken(): Promise<string> {
-  if (!csrfToken) {
-    csrfToken = await fetchCSRFToken()
+export function getCSRFToken(): Promise<string> {
+  if (csrfToken) return Promise.resolve(csrfToken)
+  if (!csrfTokenPromise) {
+    const p = fetchCSRFToken().then(
+      (token) => {
+        // Ignore the result if the token was cleared while this was pending.
+        if (csrfTokenPromise === p) {
+          csrfToken = token
+          csrfTokenPromise = null
+        }
+        return token
+      },
+      (err: unknown) => {
+        if (csrfTokenPromise === p) csrfTokenPromise = null
+        throw err
+      },
+    )
+    csrfTokenPromise = p
   }
-  return csrfToken
+  return csrfTokenPromise
 }
 
 export function clearCSRFToken() {
   csrfToken = null
+  csrfTokenPromise = null
+}
+
+/** True when err is an APIError carrying the given error code. */
+export function isAPIError(err: unknown, code: string): err is APIError {
+  return err instanceof APIError && err.code === code
 }
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -41,6 +64,17 @@ function shouldRedirectOn401(path: string): boolean {
   if (NO_REDIRECT_ON_401.has(pathname)) return false
   const current = window.location.pathname
   return current !== '/login' && current !== '/register'
+}
+
+/**
+ * Handle a 401 for a request to path: drop the CSRF token and, unless the
+ * caller expects the 401, send the user to /login. Returns true on redirect.
+ */
+export function handleUnauthorized(path: string): boolean {
+  clearCSRFToken()
+  if (!shouldRedirectOn401(path)) return false
+  window.location.href = '/login'
+  return true
 }
 
 // gorilla/csrf's default failure handler replies 403 with a plain-text body
@@ -75,12 +109,8 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     }
   }
 
-  if (res.status === 401) {
-    clearCSRFToken()
-    if (shouldRedirectOn401(path)) {
-      window.location.href = '/login'
-      throw new APIError('Unauthorized', 'UNAUTHORIZED', 401)
-    }
+  if (res.status === 401 && handleUnauthorized(path)) {
+    throw new APIError('Unauthorized', 'UNAUTHORIZED', 401)
   }
 
   if (res.status === 204) {

@@ -19,17 +19,22 @@ export function createDraft(req: DraftRequest): Promise<DraftResponse> {
   })
 }
 
+function uidValidityQuery(uidValidity?: number): string {
+  return uidValidity ? `?uid_validity=${uidValidity}` : ''
+}
+
 export function updateDraft(
   mailboxID: string,
   uid: number,
   req: Partial<DraftRequest>,
+  uidValidity?: number,
 ): Promise<DraftResponse> {
-  return apiFetch(`/api/drafts/${mailboxID}/${uid}`, {
+  return apiFetch(`/api/drafts/${mailboxID}/${uid}${uidValidityQuery(uidValidity)}`, {
     method: 'PATCH',
     body: JSON.stringify(req),
   })
 }
 
-export function deleteDraft(mailboxID: string, uid: number): Promise<void> {
-  return apiFetch(`/api/drafts/${mailboxID}/${uid}`, { method: 'DELETE' })
+export function deleteDraft(mailboxID: string, uid: number, uidValidity?: number): Promise<void> {
+  return apiFetch(`/api/drafts/${mailboxID}/${uid}${uidValidityQuery(uidValidity)}`, { method: 'DELETE' })
 }

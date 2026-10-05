@@ -1,8 +1,9 @@
 import { Flex, Box, Text, IconButton } from '@radix-ui/themes'
-import { useApp } from '../../store/AppContext'
+import { useApp, useToasts } from '../../store/AppContext'
 
 export default function ToastContainer() {
-  const { toasts, removeToast } = useApp()
+  const { removeToast } = useApp()
+  const toasts = useToasts()
 
   if (toasts.length === 0) return null
 

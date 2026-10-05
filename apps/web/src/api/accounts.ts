@@ -60,6 +60,8 @@ export function testConnection(req: {
   smtp_tls: string
   username: string
   password: string
+  /** With an empty password, test against this account's stored password. */
+  account_id?: string
 }): Promise<{ status: string }> {
   return apiFetch('/api/accounts/test-connection', {
     method: 'POST',

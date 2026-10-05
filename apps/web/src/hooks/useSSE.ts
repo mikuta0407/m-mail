@@ -34,7 +34,7 @@ interface SyncStatusData {
 
 // Event names sent by the server (internal/notify/sse.go). The server only
 // sends named events, so there is no generic onmessage handler.
-const EVENT_TYPES = ['mail.new', 'mail.moved', 'unread.count', 'flags.updated', 'sync.status', 'mailbox.reset'] as const
+const EVENT_TYPES = ['mail.new', 'mail.moved', 'unread.count', 'flags.updated', 'sync.status', 'mailbox.reset', 'resync'] as const
 
 interface SSEEvent {
   type: (typeof EVENT_TYPES)[number]
@@ -180,6 +180,11 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
           queryClient.removeQueries({ queryKey: ['message', data.mailbox_id] })
           queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+          break
+        }
+        case 'resync': {
+          // The server dropped events for us (slow consumer): refetch everything.
+          queryClient.invalidateQueries()
           break
         }
       }

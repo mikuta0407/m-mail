@@ -1,6 +1,6 @@
-import { useState, useCallback, type ReactNode } from 'react'
+import { useState, useCallback, useMemo, type ReactNode } from 'react'
 import type { User } from '../api/types'
-import { AppContext, type ColorScheme, type ComposeState, type LayoutMode, type Toast } from './AppContext'
+import { AppContext, ToastListContext, type ColorScheme, type ComposeState, type LayoutMode, type Toast } from './AppContext'
 
 let toastCounter = 0
 
@@ -19,7 +19,8 @@ function loadColorScheme(): ColorScheme {
 }
 
 function loadBlockRemoteImages(): boolean {
-  return localStorage.getItem('blockRemoteImages') === 'true'
+  // Blocking is the safe default; only an explicit opt-out turns it off.
+  return localStorage.getItem('blockRemoteImages') !== 'false'
 }
 
 export function AppProvider({ children }: { children: ReactNode }) {
@@ -104,17 +105,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
+  const value = useMemo(() => ({
+    user, setUser,
+    compose, composeKey, openCompose, closeCompose,
+    addToast, removeToast,
+    layoutMode, setLayoutMode,
+    colorScheme, setColorScheme,
+    checkedUids, toggleCheck, rangeCheck, clearChecked,
+    blockRemoteImages, setBlockRemoteImages,
+  }), [
+    user, compose, composeKey, openCompose, closeCompose, addToast, removeToast,
+    layoutMode, setLayoutMode, colorScheme, setColorScheme,
+    checkedUids, toggleCheck, rangeCheck, clearChecked,
+    blockRemoteImages, setBlockRemoteImages,
+  ])
+
   return (
-    <AppContext.Provider value={{
-      user, setUser,
-      compose, composeKey, openCompose, closeCompose,
-      toasts, addToast, removeToast,
-      layoutMode, setLayoutMode,
-      colorScheme, setColorScheme,
-      checkedUids, toggleCheck, rangeCheck, clearChecked,
-      blockRemoteImages, setBlockRemoteImages,
-    }}>
-      {children}
+    <AppContext.Provider value={value}>
+      <ToastListContext.Provider value={toasts}>
+        {children}
+      </ToastListContext.Provider>
     </AppContext.Provider>
   )
 }

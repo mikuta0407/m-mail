@@ -5,6 +5,8 @@ import { Box, Card, Flex, Heading, Text, TextField, Button, Spinner } from '@rad
 import { register, getRegistrationStatus } from '../api/auth'
 import { useApp } from '../store/AppContext'
 
+const MAX_PASSWORD_BYTES = 72
+
 export default function RegisterPage() {
   const navigate = useNavigate()
   const { setUser } = useApp()
@@ -21,6 +23,11 @@ export default function RegisterPage() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     setError(null)
+    // bcrypt only uses the first 72 bytes; the server rejects longer passwords.
+    if (new TextEncoder().encode(password).length > MAX_PASSWORD_BYTES) {
+      setError(`Password is too long (max ${MAX_PASSWORD_BYTES} bytes).`)
+      return
+    }
     setLoading(true)
     try {
       const { user } = await register(email, password)
