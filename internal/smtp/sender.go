@@ -3,9 +3,14 @@ package smtp
 import (
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	netsmtp "net/smtp"
+	"net/textproto"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/mikuta0407/m-mail/internal/auth"
@@ -24,10 +29,15 @@ const (
 
 // Send sends mimeRaw via SMTP using the account's settings.
 // The account password is decrypted using crypto.
-func Send(account db.AccountWithSecret, crypto *auth.Crypto, toAddrs []string, mimeRaw []byte) error {
+//
+// Recipients the server rejects permanently (5xx on RCPT TO) are skipped and
+// returned; the message is still delivered to the others. If every
+// recipient is rejected, the returned error wraps the last rejection (so it
+// counts as permanent). A temporary rejection (4xx) fails the whole send.
+func Send(account db.AccountWithSecret, crypto *auth.Crypto, toAddrs []string, mimeRaw []byte) (rejected []string, err error) {
 	password, err := crypto.Decrypt(account.EncryptedSecret)
 	if err != nil {
-		return fmt.Errorf("decrypt: %w", err)
+		return nil, fmt.Errorf("decrypt: %w", err)
 	}
 
 	host := account.SMTPHost
@@ -40,12 +50,13 @@ func Send(account db.AccountWithSecret, crypto *auth.Crypto, toAddrs []string, m
 		username: account.Username,
 		password: string(password),
 		from:     account.FromAddress(),
+		helo:     helloName(account.FromAddress()),
 		deadline: time.Now().Add(timeout),
 	}
 
 	implicitTLS, startTLS, err := tlsFlags(account.SMTPTLS)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	return s.send(implicitTLS, startTLS, toAddrs, mimeRaw)
 }
@@ -56,7 +67,43 @@ type session struct {
 	username string
 	password string
 	from     string // envelope sender (MAIL FROM)
+	helo     string // EHLO/HELO name
 	deadline time.Time
+}
+
+// helloName returns the name announced in EHLO: the domain of addr (the
+// sender address, or a login name of the user@domain form), else the host
+// name if it is fully qualified, else "localhost". Many servers penalise a
+// bare "localhost" or a non-FQDN greeting.
+func helloName(addr string) string {
+	if i := strings.LastIndexByte(addr, '@'); i >= 0 {
+		if d := strings.ToLower(addr[i+1:]); isFQDN(d) {
+			return d
+		}
+	}
+	if h, err := os.Hostname(); err == nil && isFQDN(h) {
+		return strings.ToLower(h)
+	}
+	return "localhost"
+}
+
+// isFQDN reports whether s looks like a dotted DNS name.
+func isFQDN(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	if len(s) == 0 || len(s) > 253 || !strings.Contains(s, ".") {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // TestConnection connects and authenticates without sending a message.
@@ -66,6 +113,7 @@ func TestConnection(host string, port int, tlsMode, username, password string) e
 		addr:     net.JoinHostPort(host, fmt.Sprintf("%d", port)),
 		username: username,
 		password: password,
+		helo:     helloName(username),
 		deadline: time.Now().Add(baseSessionTimeout),
 	}
 	implicitTLS, startTLS, err := tlsFlags(tlsMode)
@@ -126,6 +174,10 @@ func (s session) connect(implicitTLS, startTLS bool) (*netsmtp.Client, error) {
 		conn.Close()
 		return nil, fmt.Errorf("new smtp client: %w", err)
 	}
+	if err := c.Hello(s.helo); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("ehlo: %w", err)
+	}
 
 	if startTLS {
 		if err := c.StartTLS(&tls.Config{ServerName: s.host}); err != nil {
@@ -133,10 +185,10 @@ func (s session) connect(implicitTLS, startTLS bool) (*netsmtp.Client, error) {
 			return nil, fmt.Errorf("starttls: %w", err)
 		}
 	}
-	// net/smtp's PlainAuth refuses to send credentials over an unencrypted
+	// Both mechanisms refuse to send credentials over an unencrypted
 	// connection unless the server is localhost.
 	if s.username != "" {
-		if err := c.Auth(netsmtp.PlainAuth("", s.username, s.password, s.host)); err != nil {
+		if err := c.Auth(s.authFor(c)); err != nil {
 			c.Close()
 			return nil, fmt.Errorf("auth: %w", err)
 		}
@@ -144,39 +196,130 @@ func (s session) connect(implicitTLS, startTLS bool) (*netsmtp.Client, error) {
 	return c, nil
 }
 
+// authFor picks the SASL mechanism from the server's AUTH advertisement:
+// PLAIN if offered, else LOGIN; PLAIN when the server lists neither (or
+// does not advertise AUTH at all).
+func (s session) authFor(c *netsmtp.Client) netsmtp.Auth {
+	if ok, mechs := c.Extension("AUTH"); ok {
+		offered := strings.Fields(strings.ToUpper(mechs))
+		if !containsString(offered, "PLAIN") && containsString(offered, "LOGIN") {
+			return &loginAuth{username: s.username, password: s.password, host: s.host}
+		}
+	}
+	return netsmtp.PlainAuth("", s.username, s.password, s.host)
+}
+
+func containsString(list []string, v string) bool {
+	for _, s := range list {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+// loginAuth implements the (non-standard but widespread) AUTH LOGIN
+// mechanism: the server prompts for the user name and then the password.
+type loginAuth struct {
+	username, password, host string
+	step                     int
+}
+
+func (a *loginAuth) Start(server *netsmtp.ServerInfo) (string, []byte, error) {
+	if !server.TLS && !isLocalhost(server.Name) {
+		return "", nil, errors.New("unencrypted connection")
+	}
+	if server.Name != a.host {
+		return "", nil, errors.New("wrong host name")
+	}
+	a.step = 0
+	return "LOGIN", nil, nil
+}
+
+func (a *loginAuth) Next(fromServer []byte, more bool) ([]byte, error) {
+	if !more {
+		return nil, nil
+	}
+	a.step++
+	prompt := strings.ToLower(string(fromServer))
+	switch {
+	case strings.Contains(prompt, "username") || strings.Contains(prompt, "user name"):
+		return []byte(a.username), nil
+	case strings.Contains(prompt, "password"):
+		return []byte(a.password), nil
+	case a.step == 1:
+		return []byte(a.username), nil
+	case a.step == 2:
+		return []byte(a.password), nil
+	default:
+		return nil, fmt.Errorf("unexpected AUTH LOGIN challenge %q", fromServer)
+	}
+}
+
+func isLocalhost(name string) bool {
+	return name == "localhost" || name == "127.0.0.1" || name == "::1"
+}
+
 // send runs one SMTP session that delivers msg to the given recipients.
-func (s session) send(implicitTLS, startTLS bool, to []string, msg []byte) error {
+func (s session) send(implicitTLS, startTLS bool, to []string, msg []byte) ([]string, error) {
 	c, err := s.connect(implicitTLS, startTLS)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer c.Close()
 
-	if err := doSend(c, s.from, to, msg); err != nil {
-		return err
+	rejected, err := deliver(c, s.from, to, msg)
+	if err != nil {
+		return rejected, err
 	}
 	// The message was accepted at the end of DATA; a failed QUIT must not
 	// be reported as a send failure (that would trigger a duplicate retry).
 	_ = c.Quit()
-	return nil
+	return rejected, nil
 }
 
-func doSend(c *netsmtp.Client, from string, to []string, msg []byte) error {
+// smtpClient is the part of *netsmtp.Client deliver uses (an interface so
+// tests can script server replies).
+type smtpClient interface {
+	Mail(from string) error
+	Rcpt(to string) error
+	Data() (io.WriteCloser, error)
+}
+
+// deliver runs MAIL FROM / RCPT TO / DATA. A permanently rejected
+// recipient (5xx) is skipped and reported; any other RCPT failure, or the
+// rejection of every recipient, aborts the transaction.
+func deliver(c smtpClient, from string, to []string, msg []byte) ([]string, error) {
 	if err := c.Mail(from); err != nil {
-		return fmt.Errorf("MAIL FROM: %w", err)
+		return nil, fmt.Errorf("MAIL FROM: %w", err)
 	}
+	var (
+		rejected []string
+		lastErr  error
+	)
 	for _, addr := range to {
-		if err := c.Rcpt(addr); err != nil {
-			return fmt.Errorf("RCPT TO %s: %w", addr, err)
+		err := c.Rcpt(addr)
+		if err == nil {
+			continue
 		}
+		var tpErr *textproto.Error
+		if errors.As(err, &tpErr) && tpErr.Code >= 500 && tpErr.Code < 600 {
+			rejected = append(rejected, addr)
+			lastErr = fmt.Errorf("RCPT TO %s: %w", addr, err)
+			continue
+		}
+		return rejected, fmt.Errorf("RCPT TO %s: %w", addr, err)
+	}
+	if len(to) > 0 && len(rejected) == len(to) {
+		return rejected, fmt.Errorf("all recipients rejected: %w", lastErr)
 	}
 	wc, err := c.Data()
 	if err != nil {
-		return fmt.Errorf("DATA: %w", err)
+		return rejected, fmt.Errorf("DATA: %w", err)
 	}
 	if _, err := bytes.NewReader(msg).WriteTo(wc); err != nil {
 		wc.Close()
-		return fmt.Errorf("write: %w", err)
+		return rejected, fmt.Errorf("write: %w", err)
 	}
-	return wc.Close()
+	return rejected, wc.Close()
 }

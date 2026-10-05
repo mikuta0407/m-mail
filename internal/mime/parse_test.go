@@ -336,3 +336,278 @@ func TestParse_DeepNestingIsBounded(t *testing.T) {
 		t.Errorf("attachments = %+v, want the part nested beyond the depth limit skipped", msg.Attachments)
 	}
 }
+
+// mimeMsg joins header and body lines with CRLF.
+func mimeMsg(lines ...string) []byte {
+	return []byte(strings.Join(lines, "\r\n") + "\r\n")
+}
+
+func TestParse_AttachmentVsInlineClassification(t *testing.T) {
+	raw := mimeMsg(
+		"Subject: classify",
+		`Content-Type: multipart/mixed; boundary="m"`,
+		"",
+		"--m",
+		`Content-Type: multipart/related; boundary="r"`,
+		"",
+		"--r",
+		// The referenced image comes before the HTML that refers to it.
+		"Content-Type: image/png",
+		"Content-Disposition: inline; filename=logo.png",
+		"Content-Id: <logo@x>",
+		"Content-Transfer-Encoding: base64",
+		"",
+		base64.StdEncoding.EncodeToString([]byte("PNGDATA")),
+		"--r",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		`<p>hi <img src="cid:logo@x"></p>`,
+		"--r--",
+		"--m",
+		// Gmail/Outlook attachments carry a Content-ID too.
+		"Content-Type: application/pdf; name=a.pdf",
+		"Content-Disposition: attachment; filename=a.pdf",
+		"Content-Id: <pdf@x>",
+		"",
+		"%PDF",
+		"--m",
+		// Apple Mail: inline photo with an unreferenced Content-ID.
+		"Content-Type: image/jpeg; name=photo.jpg",
+		"Content-Disposition: inline; filename=photo.jpg",
+		"Content-Id: <photo@x>",
+		"",
+		"JPEG",
+		"--m",
+		// Inline without any Content-ID.
+		"Content-Type: image/gif",
+		"Content-Disposition: inline; filename=anim.gif",
+		"",
+		"GIF",
+		"--m",
+		// A referenced cid that is explicitly an attachment.
+		"Content-Type: image/png",
+		"Content-Disposition: attachment; filename=logo2.png",
+		"Content-Id: <logo@x>",
+		"",
+		"PNG2",
+		"--m--",
+	)
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Inlines) != 1 || msg.Inlines[0].PartID != "1" || msg.Inlines[0].CID != "logo@x" {
+		t.Fatalf("Inlines = %+v, want only part 1 (logo@x)", msg.Inlines)
+	}
+	var names []string
+	for _, a := range msg.Attachments {
+		names = append(names, a.PartID+":"+a.Filename)
+	}
+	want := "3:a.pdf 4:photo.jpg 5:anim.gif 6:logo2.png"
+	if got := strings.Join(names, " "); got != want {
+		t.Fatalf("attachments = %q, want %q", got, want)
+	}
+	// Part IDs agree with GetPart.
+	part, err := GetPart(raw, "1")
+	if err != nil || string(part.Data) != "PNGDATA" {
+		t.Fatalf("GetPart(1) = %q, %v", part.Data, err)
+	}
+	part, err = GetPart(raw, "4")
+	if err != nil || part.Filename != "photo.jpg" {
+		t.Fatalf("GetPart(4) = %+v, %v", part, err)
+	}
+}
+
+func TestParse_MissingContentTypeDefaults(t *testing.T) {
+	raw := mimeMsg(
+		"Subject: defaults",
+		`Content-Type: multipart/mixed; boundary="m"`,
+		"",
+		"--m",
+		"",
+		"untyped body",
+		"--m",
+		`Content-Type: multipart/digest; boundary="d"`,
+		"",
+		"--d",
+		"",
+		"Subject: digested",
+		"",
+		"inner",
+		"--d--",
+		"--m--",
+	)
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg.TextBody, "untyped body") {
+		t.Errorf("TextBody = %q, want the untyped part as text/plain", msg.TextBody)
+	}
+	if len(msg.Attachments) != 1 || msg.Attachments[0].ContentType != "message/rfc822" {
+		t.Errorf("Attachments = %+v, want one message/rfc822 (digest default)", msg.Attachments)
+	}
+
+	// A top-level message without Content-Type is text/plain.
+	msg, err = Parse(mimeMsg("Subject: s", "", "plain body"))
+	if err != nil || !strings.Contains(msg.TextBody, "plain body") {
+		t.Fatalf("TextBody = %q, %v", msg.TextBody, err)
+	}
+}
+
+func TestParseContentTypeInvalidParameterKeepsType(t *testing.T) {
+	ct, _ := parseContentType(`text/html; charset="utf-8"; bogus`, "")
+	if ct != "text/html" {
+		t.Fatalf("ct = %q, want text/html", ct)
+	}
+	if ct, _ := parseContentType("", "digest"); ct != "message/rfc822" {
+		t.Fatalf("digest default = %q", ct)
+	}
+}
+
+func TestGetPart_KeepsAttachmentCharset(t *testing.T) {
+	sjis, _, err := transform.String(japanese.ShiftJIS.NewEncoder(), "名前,値\r\n山田,1\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := mimeMsg(
+		"Subject: csv",
+		`Content-Type: multipart/mixed; boundary="m"`,
+		"",
+		"--m",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"see attached",
+		"--m",
+		"Content-Type: text/csv; charset=Shift_JIS; name=data.csv",
+		"Content-Disposition: attachment; filename=data.csv",
+		"Content-Transfer-Encoding: base64",
+		"",
+		base64.StdEncoding.EncodeToString([]byte(sjis)),
+		"--m--",
+	)
+	part, err := GetPart(raw, "2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(part.Data) != sjis {
+		t.Fatalf("GetPart converted the charset: %q", part.Data)
+	}
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Attachments) != 1 || msg.Attachments[0].Size != len(sjis) {
+		t.Fatalf("Attachments = %+v, want size %d", msg.Attachments, len(sjis))
+	}
+}
+
+func TestParse_ConcatenatesInlineTextParts(t *testing.T) {
+	raw := mimeMsg(
+		"Subject: apple",
+		`Content-Type: multipart/mixed; boundary="m"`,
+		"",
+		"--m",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"before image",
+		"--m",
+		"Content-Type: image/jpeg; name=p.jpg",
+		"Content-Disposition: inline; filename=p.jpg",
+		"",
+		"JPEG",
+		"--m",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"after image",
+		"--m--",
+	)
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg.TextBody, "before image") || !strings.Contains(msg.TextBody, "after image") {
+		t.Fatalf("TextBody = %q, want both text parts", msg.TextBody)
+	}
+	if msg.HTMLBody != "" {
+		t.Fatalf("HTMLBody = %q, want none", msg.HTMLBody)
+	}
+	if len(msg.Attachments) != 1 {
+		t.Fatalf("Attachments = %+v", msg.Attachments)
+	}
+}
+
+func TestParse_AlternativeWithFooter(t *testing.T) {
+	raw := mimeMsg(
+		"Subject: list",
+		`Content-Type: multipart/mixed; boundary="m"`,
+		"",
+		"--m",
+		`Content-Type: multipart/alternative; boundary="a"`,
+		"",
+		"--a",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"plain version",
+		"--a",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		"<p>html version</p>",
+		"--a--",
+		"--m",
+		"Content-Type: text/plain; charset=utf-8",
+		"Content-Disposition: inline",
+		"",
+		"list footer <unsubscribe>",
+		"--m--",
+	)
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(msg.HTMLBody, "plain version") || !strings.Contains(msg.HTMLBody, "<p>html version</p>") {
+		t.Errorf("HTMLBody = %q, want only the HTML alternative", msg.HTMLBody)
+	}
+	if !strings.Contains(msg.HTMLBody, "<pre>list footer &lt;unsubscribe&gt;</pre>") {
+		t.Errorf("HTMLBody = %q, want the escaped footer", msg.HTMLBody)
+	}
+	if !strings.Contains(msg.TextBody, "plain version") || !strings.Contains(msg.TextBody, "list footer") ||
+		strings.Contains(msg.TextBody, "html version") {
+		t.Errorf("TextBody = %q", msg.TextBody)
+	}
+}
+
+func TestParse_HTMLMetaCharset(t *testing.T) {
+	body, _, err := transform.String(japanese.ShiftJIS.NewEncoder(),
+		`<html><head><meta charset="shift_jis"></head><body>日本語</body></html>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := mimeMsg("Subject: meta", "Content-Type: text/html", "", body)
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg.HTMLBody, "日本語") {
+		t.Fatalf("HTMLBody = %q, want the meta charset honoured", msg.HTMLBody)
+	}
+
+	// UTF-8 HTML without any declaration stays UTF-8.
+	msg, err = Parse(mimeMsg("Subject: u", "Content-Type: text/html", "", "<p>こんにちは</p>"))
+	if err != nil || !strings.Contains(msg.HTMLBody, "こんにちは") {
+		t.Fatalf("HTMLBody = %q, %v", msg.HTMLBody, err)
+	}
+}
+
+func TestParse_UnlabeledJapanesePlainText(t *testing.T) {
+	sjis, _, _ := transform.String(japanese.ShiftJIS.NewEncoder(), "シフトJISの本文")
+	msg, err := Parse(mimeMsg("Subject: s", "Content-Type: text/plain", "", sjis))
+	if err != nil || !strings.Contains(msg.TextBody, "シフトJISの本文") {
+		t.Fatalf("TextBody = %q, %v", msg.TextBody, err)
+	}
+	jis, _, _ := transform.String(japanese.ISO2022JP.NewEncoder(), "JISの本文")
+	msg, err = Parse(mimeMsg("Subject: s", "", jis))
+	if err != nil || !strings.Contains(msg.TextBody, "JISの本文") {
+		t.Fatalf("TextBody = %q, %v", msg.TextBody, err)
+	}
+}

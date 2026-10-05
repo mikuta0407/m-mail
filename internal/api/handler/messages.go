@@ -320,8 +320,8 @@ func (h *MessageHandler) Move(w http.ResponseWriter, r *http.Request) {
 		writeIMAPError(w, "move message", err)
 		return
 	}
-	h.refreshUnread(r.Context(), userID, client, srcMailbox)
-	h.refreshUnread(r.Context(), userID, client, dstMailbox)
+	_, _ = h.refreshUnread(r.Context(), userID, client, srcMailbox)
+	_, _ = h.refreshUnread(r.Context(), userID, client, dstMailbox)
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -366,8 +366,8 @@ func (h *MessageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 			writeIMAPError(w, "move message to trash", err)
 			return
 		}
-		h.refreshUnread(r.Context(), userID, client, mailbox)
-		h.refreshUnread(r.Context(), userID, client, trash)
+		_, _ = h.refreshUnread(r.Context(), userID, client, mailbox)
+		_, _ = h.refreshUnread(r.Context(), userID, client, trash)
 		writeJSON(w, http.StatusOK, map[string]string{"result": "trashed", "target_mailbox_id": trash.ID})
 		return
 	}
@@ -380,25 +380,38 @@ func (h *MessageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		writeIMAPError(w, "delete message", err)
 		return
 	}
-	h.refreshUnread(r.Context(), userID, client, mailbox)
+	_, _ = h.refreshUnread(r.Context(), userID, client, mailbox)
 	writeJSON(w, http.StatusOK, map[string]string{"result": "deleted"})
 }
 
 // refreshUnread re-reads a mailbox's unread count, caches it and notifies
-// the user's clients. Failures only leave the cached count stale.
-func (h *MessageHandler) refreshUnread(ctx context.Context, userID string, client *imappkg.Client, mailbox db.Mailbox) {
+// the user's clients. Failures only leave the cached count stale; the
+// error is returned for callers that report it.
+func (h *MessageHandler) refreshUnread(ctx context.Context, userID string, client *imappkg.Client, mailbox db.Mailbox) (int, error) {
 	unseen, err := imappkg.FetchUnseenCount(ctx, client, mailbox.Name)
 	if err != nil {
-		return
+		return 0, err
 	}
-	_ = h.db.UpdateUnreadCount(ctx, mailbox.ID, unseen)
+	h.publishUnread(ctx, userID, mailbox.ID, unseen)
+	return unseen, nil
+}
+
+// publishUnread caches a mailbox's unread count and notifies the user's
+// clients.
+func (h *MessageHandler) publishUnread(ctx context.Context, userID, mailboxID string, unseen int) {
+	_ = h.db.UpdateUnreadCount(ctx, mailboxID, unseen)
 	h.broker.Publish(userID, notify.Event{
 		Type: notify.EventUnreadCount,
-		Data: notify.UnreadCountData{MailboxID: mailbox.ID, UnreadCount: uint32(unseen)},
+		Data: notify.UnreadCountData{MailboxID: mailboxID, UnreadCount: uint32(unseen)},
 	})
 }
 
 // POST /api/mailboxes/:mailboxID/sync
+//
+// Message lists and bodies are always read live from the IMAP server, so
+// the only server-side state to refresh is the cached unread count shown in
+// the sidebar: it is re-read from the server, stored, and published to the
+// user's clients as unread.count. Responds {"status":"ok","unread_count":n}.
 func (h *MessageHandler) Sync(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	mailboxID := chi.URLParam(r, "mailboxID")
@@ -408,15 +421,12 @@ func (h *MessageHandler) Sync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Re-fetch latest headers and update unread count.
-	if _, _, _, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, 1, 1, "date", "desc"); err != nil {
+	unseen, err := h.refreshUnread(r.Context(), userID, client, mailbox)
+	if err != nil {
 		writeIMAPError(w, "sync mailbox", err)
 		return
 	}
-	if unseen, err := imappkg.FetchUnseenCount(r.Context(), client, mailbox.Name); err == nil {
-		_ = h.db.UpdateUnreadCount(r.Context(), mailboxID, unseen)
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "unread_count": unseen})
 }
 
 // POST /api/mailboxes/:mailboxID/mark-all-read
@@ -434,8 +444,17 @@ func (h *MessageHandler) MarkAllRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// unread count is now 0 — persist immediately so the sidebar badge clears.
-	_ = h.db.UpdateUnreadCount(r.Context(), mailboxID, 0)
+	// Re-read the count (new mail may have arrived meanwhile); if that
+	// fails, every message that existed is now seen.
+	if _, err := h.refreshUnread(r.Context(), userID, client, mailbox); err != nil {
+		h.publishUnread(r.Context(), userID, mailbox.ID, 0)
+	}
+	// Other tabs refresh the mailbox's message list. UID 0 means "every
+	// message of the mailbox" (no single message is meant).
+	h.broker.Publish(userID, notify.Event{
+		Type: notify.EventFlagsUpdate,
+		Data: notify.FlagsUpdatedData{MailboxID: mailbox.ID, UID: 0, Flags: []string{string(imap.FlagSeen)}},
+	})
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -537,13 +556,9 @@ func (h *MessageHandler) FlagsUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update cached unread count when \Seen flag changes.
-	seenAdded := containsFlag(req.Add, `\Seen`)
-	seenRemoved := containsFlag(req.Remove, `\Seen`)
-	if seenAdded || seenRemoved {
-		if unseen, err := imappkg.FetchUnseenCount(r.Context(), client, mailbox.Name); err == nil {
-			_ = h.db.UpdateUnreadCount(r.Context(), mailboxID, unseen)
-		}
+	// Update the cached unread count and notify clients when \Seen changes.
+	if containsFlag(req.Add, `\Seen`) || containsFlag(req.Remove, `\Seen`) {
+		_, _ = h.refreshUnread(r.Context(), userID, client, mailbox)
 	}
 
 	// Publish SSE event
@@ -607,9 +622,10 @@ func stringsToFlags(ss []string) []imap.Flag {
 	return flags
 }
 
+// containsFlag reports whether ss has flag (flags are case-insensitive).
 func containsFlag(ss []string, flag string) bool {
 	for _, s := range ss {
-		if s == flag {
+		if strings.EqualFold(s, flag) {
 			return true
 		}
 	}

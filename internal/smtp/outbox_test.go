@@ -1,11 +1,16 @@
 package smtp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	netsmtp "net/smtp"
 	"net/textproto"
+	"strings"
 	"testing"
+	"time"
 
 	dbpkg "github.com/mikuta0407/m-mail/db"
 	"github.com/mikuta0407/m-mail/internal/auth"
@@ -91,23 +96,43 @@ func (f *workerFixture) get(t *testing.T, id string) db.OutboxItem {
 
 func TestWorkerPermanentErrorFailsWithoutRetry(t *testing.T) {
 	f := newWorkerFixture(t)
-	f.w.send = func(db.AccountWithSecret, *auth.Crypto, []string, []byte) error {
-		return fmt.Errorf("RCPT TO: %w", &textproto.Error{Code: 550, Msg: "mailbox unavailable"})
+	f.w.send = func(db.AccountWithSecret, *auth.Crypto, []string, []byte) ([]string, error) {
+		return nil, fmt.Errorf("RCPT TO: %w", &textproto.Error{Code: 550, Msg: "mailbox unavailable"})
 	}
 	item := f.enqueue(t, "", 0)
 	if err := f.w.processOne(context.Background(), item); err != nil {
 		t.Fatal(err)
 	}
+	f.w.bg.Wait()
 	got := f.get(t, item.ID)
 	if got.Status != "failed" || got.Retries != 0 {
 		t.Fatalf("status=%s retries=%d, want failed/0", got.Status, got.Retries)
+	}
+	if got.Error == "" {
+		t.Error("error not recorded")
+	}
+	// IMAP is unavailable: saving the message to Drafts stays pending and
+	// is picked up again by the follow-up work.
+	if !got.DraftSavePending || got.DraftSaved || got.PostAttempts != 1 {
+		t.Fatalf("draft save: pending=%v saved=%v attempts=%d, want pending/1 attempt",
+			got.DraftSavePending, got.DraftSaved, got.PostAttempts)
+	}
+	if err := f.db.ScheduleOutboxPostRetry(context.Background(), item.ID, 1, time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	due, err := f.db.GetPostDeliveryOutboxItems(context.Background(), maxPostAttempts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 || due[0].ID != item.ID {
+		t.Fatalf("follow-up items = %+v, want the failed item", due)
 	}
 }
 
 func TestWorkerTransientErrorRetries(t *testing.T) {
 	f := newWorkerFixture(t)
-	f.w.send = func(db.AccountWithSecret, *auth.Crypto, []string, []byte) error {
-		return &textproto.Error{Code: 421, Msg: "busy"}
+	f.w.send = func(db.AccountWithSecret, *auth.Crypto, []string, []byte) ([]string, error) {
+		return nil, &textproto.Error{Code: 421, Msg: "busy"}
 	}
 	item := f.enqueue(t, "", 0)
 	if err := f.w.processOne(context.Background(), item); err != nil {
@@ -117,6 +142,127 @@ func TestWorkerTransientErrorRetries(t *testing.T) {
 	if got.Status != "pending" || got.Retries != 1 {
 		t.Fatalf("status=%s retries=%d, want pending/1", got.Status, got.Retries)
 	}
+	if !strings.Contains(got.Error, "busy") {
+		t.Fatalf("error = %q, want the latest failure recorded", got.Error)
+	}
+	if got.DraftSavePending {
+		t.Fatal("a retried message must not be saved to Drafts")
+	}
+}
+
+// Recipients rejected individually don't stop delivery to the others.
+func TestWorkerPartialRejectionIsSent(t *testing.T) {
+	f := newWorkerFixture(t)
+	f.w.send = func(db.AccountWithSecret, *auth.Crypto, []string, []byte) ([]string, error) {
+		return []string{"bad@example.com"}, nil
+	}
+	item := f.enqueue(t, "", 0)
+	if err := f.w.processOne(context.Background(), item); err != nil {
+		t.Fatal(err)
+	}
+	f.w.bg.Wait()
+	got := f.get(t, item.ID)
+	if got.Status != "sent" || len(got.RejectedRecipients) != 1 || got.RejectedRecipients[0] != "bad@example.com" {
+		t.Fatalf("status=%s rejected=%v", got.Status, got.RejectedRecipients)
+	}
+}
+
+func TestWorkerRecordsOriginalFlagWork(t *testing.T) {
+	f := newWorkerFixture(t)
+	f.w.send = func(db.AccountWithSecret, *auth.Crypto, []string, []byte) ([]string, error) {
+		return nil, nil
+	}
+	inbox, err := f.db.UpsertMailbox(context.Background(), f.accID, db.MailboxUpsertParams{Name: "INBOX"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := f.db.CreateOutbox(context.Background(), db.CreateOutboxParams{
+		AccountID: f.accID, MimeRaw: []byte("mime"), ToAddrs: []string{"to@example.com"}, Subject: "re",
+		Original: db.OutboxOriginal{MailboxID: inbox.ID, UID: 7, UIDValidity: 3, Action: db.OriginalActionReply},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.OriginalFlagPending {
+		t.Fatal("original flagged before delivery")
+	}
+	if err := f.w.processOne(context.Background(), item); err != nil {
+		t.Fatal(err)
+	}
+	f.w.bg.Wait()
+	got := f.get(t, item.ID)
+	if !got.OriginalFlagPending || got.Original != (db.OutboxOriginal{MailboxID: inbox.ID, UID: 7, UIDValidity: 3, Action: "reply"}) {
+		t.Fatalf("original = %+v pending=%v, want flag work kept for retry", got.Original, got.OriginalFlagPending)
+	}
+}
+
+// fakeSMTP scripts RCPT replies for deliver.
+type fakeSMTP struct {
+	rcpt map[string]error
+	data bytes.Buffer
+	sent bool
+}
+
+func (f *fakeSMTP) Mail(string) error             { return nil }
+func (f *fakeSMTP) Rcpt(to string) error          { return f.rcpt[to] }
+func (f *fakeSMTP) Close() error                  { f.sent = true; return nil }
+func (f *fakeSMTP) Write(p []byte) (int, error)   { return f.data.Write(p) }
+func (f *fakeSMTP) Data() (io.WriteCloser, error) { return f, nil }
+
+func TestDeliverRecipientRejections(t *testing.T) {
+	reject := &textproto.Error{Code: 550, Msg: "no such user"}
+	c := &fakeSMTP{rcpt: map[string]error{"bad@x": reject}}
+	rejected, err := deliver(c, "me@x", []string{"good@x", "bad@x"}, []byte("msg"))
+	if err != nil || !c.sent || len(rejected) != 1 || rejected[0] != "bad@x" {
+		t.Fatalf("partial: rejected=%v err=%v sent=%v", rejected, err, c.sent)
+	}
+
+	c = &fakeSMTP{rcpt: map[string]error{"a@x": reject, "b@x": reject}}
+	rejected, err = deliver(c, "me@x", []string{"a@x", "b@x"}, []byte("msg"))
+	if err == nil || !isPermanent(err) || c.sent || len(rejected) != 2 {
+		t.Fatalf("all rejected: rejected=%v err=%v sent=%v", rejected, err, c.sent)
+	}
+
+	c = &fakeSMTP{rcpt: map[string]error{"a@x": &textproto.Error{Code: 451, Msg: "later"}}}
+	_, err = deliver(c, "me@x", []string{"a@x", "b@x"}, []byte("msg"))
+	if err == nil || isPermanent(err) || c.sent {
+		t.Fatalf("temporary: err=%v sent=%v", err, c.sent)
+	}
+}
+
+func TestHelloName(t *testing.T) {
+	if got := helloName("me@Mail.Example.COM"); got != "mail.example.com" {
+		t.Errorf("helloName = %q", got)
+	}
+	got := helloName("plainuser")
+	if got != "localhost" && !isFQDN(got) {
+		t.Errorf("helloName(plainuser) = %q, want localhost or an FQDN", got)
+	}
+	for _, bad := range []string{"localhost", "a..b", "-a.b", "a b.c", "[1.2.3.4]"} {
+		if isFQDN(bad) {
+			t.Errorf("isFQDN(%q) = true", bad)
+		}
+	}
+}
+
+func TestLoginAuth(t *testing.T) {
+	a := &loginAuth{username: "user", password: "secret", host: "smtp.example.com"}
+	if _, _, err := a.Start(&netsmtp.ServerInfo{Name: "smtp.example.com", TLS: false}); err == nil {
+		t.Fatal("LOGIN over an unencrypted connection must be refused")
+	}
+	mech, _, err := a.Start(&netsmtp.ServerInfo{Name: "smtp.example.com", TLS: true})
+	if err != nil || mech != "LOGIN" {
+		t.Fatalf("Start = %q, %v", mech, err)
+	}
+	if r, _ := a.Next([]byte("Username:"), true); string(r) != "user" {
+		t.Fatalf("username reply = %q", r)
+	}
+	if r, _ := a.Next([]byte("Password:"), true); string(r) != "secret" {
+		t.Fatalf("password reply = %q", r)
+	}
+	if r, err := a.Next(nil, false); r != nil || err != nil {
+		t.Fatalf("final = %q, %v", r, err)
+	}
 }
 
 // When IMAP is unavailable after delivery, the Sent copy and the draft
@@ -125,9 +271,9 @@ func TestWorkerTransientErrorRetries(t *testing.T) {
 func TestWorkerKeepsPostDeliveryWorkPending(t *testing.T) {
 	f := newWorkerFixture(t)
 	sends := 0
-	f.w.send = func(db.AccountWithSecret, *auth.Crypto, []string, []byte) error {
+	f.w.send = func(db.AccountWithSecret, *auth.Crypto, []string, []byte) ([]string, error) {
 		sends++
-		return nil
+		return nil, nil
 	}
 	drafts, err := f.db.UpsertMailbox(context.Background(), f.accID, db.MailboxUpsertParams{Name: "Drafts"})
 	if err != nil {

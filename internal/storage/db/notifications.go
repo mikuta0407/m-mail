@@ -8,24 +8,34 @@ import (
 )
 
 type NotificationPref struct {
+	AccountID string `json:"account_id"`
+	// AccountName is the account's display_name, else its email address,
+	// else its login name.
+	AccountName    string `json:"account_name"`
 	MailboxID      string `json:"mailbox_id"`
 	MailboxName    string `json:"mailbox_name"`
 	NotifyEnabled  bool   `json:"notify_enabled"`
 	DesktopEnabled bool   `json:"desktop_enabled"`
 }
 
+// notificationPrefColumns is the column list read by scanNotificationPref.
+const notificationPrefColumns = `a.id,
+		       COALESCE(NULLIF(a.display_name, ''), NULLIF(a.email_address, ''), a.username),
+		       m.id, m.name,
+		       COALESCE(p.notify_enabled, 0),
+		       COALESCE(p.desktop_enabled, 0)`
+
 // GetNotificationPrefs returns all notification prefs for the user (includes all mailboxes;
-// ones without a pref row are returned with notify_enabled=false, desktop_enabled=false).
+// ones without a pref row are returned with notify_enabled=false, desktop_enabled=false),
+// ordered by account (oldest first), then mailbox name.
 func (db *DB) GetNotificationPrefs(ctx context.Context, userID string) ([]NotificationPref, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT m.id, m.name,
-		       COALESCE(p.notify_enabled, 0),
-		       COALESCE(p.desktop_enabled, 0)
+		SELECT `+notificationPrefColumns+`
 		FROM mailboxes m
 		JOIN accounts a ON a.id = m.account_id
 		LEFT JOIN mailbox_notification_prefs p ON p.mailbox_id = m.id AND p.user_id = ?
 		WHERE a.user_id = ?
-		ORDER BY m.name ASC`,
+		ORDER BY a.created_at ASC, a.id ASC, m.name ASC`,
 		userID, userID,
 	)
 	if err != nil {
@@ -35,13 +45,10 @@ func (db *DB) GetNotificationPrefs(ctx context.Context, userID string) ([]Notifi
 
 	var prefs []NotificationPref
 	for rows.Next() {
-		var p NotificationPref
-		var notifyInt, desktopInt int
-		if err := rows.Scan(&p.MailboxID, &p.MailboxName, &notifyInt, &desktopInt); err != nil {
+		p, err := scanNotificationPref(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan notification pref: %w", err)
 		}
-		p.NotifyEnabled = notifyInt != 0
-		p.DesktopEnabled = desktopInt != 0
 		prefs = append(prefs, p)
 	}
 	if prefs == nil {
@@ -69,22 +76,28 @@ func (db *DB) UpsertNotificationPref(ctx context.Context, userID, mailboxID stri
 // Returns ErrNotFound if the mailbox does not exist or does not belong to the user.
 func (db *DB) GetNotificationPref(ctx context.Context, userID, mailboxID string) (NotificationPref, error) {
 	row := db.QueryRowContext(ctx, `
-		SELECT m.id, m.name,
-		       COALESCE(p.notify_enabled, 0),
-		       COALESCE(p.desktop_enabled, 0)
+		SELECT `+notificationPrefColumns+`
 		FROM mailboxes m
 		JOIN accounts a ON a.id = m.account_id
 		LEFT JOIN mailbox_notification_prefs p ON p.mailbox_id = m.id AND p.user_id = ?
 		WHERE m.id = ? AND a.user_id = ?`,
 		userID, mailboxID, userID,
 	)
-	var p NotificationPref
-	var notifyInt, desktopInt int
-	if err := row.Scan(&p.MailboxID, &p.MailboxName, &notifyInt, &desktopInt); err != nil {
+	p, err := scanNotificationPref(row)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return NotificationPref{}, ErrNotFound
 		}
 		return NotificationPref{}, fmt.Errorf("scan notification pref: %w", err)
+	}
+	return p, nil
+}
+
+func scanNotificationPref(sc interface{ Scan(dest ...any) error }) (NotificationPref, error) {
+	var p NotificationPref
+	var notifyInt, desktopInt int
+	if err := sc.Scan(&p.AccountID, &p.AccountName, &p.MailboxID, &p.MailboxName, &notifyInt, &desktopInt); err != nil {
+		return NotificationPref{}, err
 	}
 	p.NotifyEnabled = notifyInt != 0
 	p.DesktopEnabled = desktopInt != 0

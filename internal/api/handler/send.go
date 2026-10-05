@@ -49,6 +49,12 @@ type sendRequest struct {
 	DraftUID       uint32   `json:"draft_uid"`
 	// DraftUIDValidity is the UIDVALIDITY DraftUID belongs to (0 = unknown).
 	DraftUIDValidity uint32 `json:"draft_uid_validity"`
+	// The message this one replies to or forwards (optional): it is flagged
+	// \Answered ("reply") or $Forwarded ("forward") once delivered.
+	OriginalMailboxID   string `json:"original_mailbox_id"`
+	OriginalUID         uint32 `json:"original_uid"`
+	OriginalUIDValidity uint32 `json:"original_uid_validity"`
+	OriginalAction      string `json:"original_action"`
 }
 
 type draftRequest struct {
@@ -87,6 +93,12 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	action, ok := normalizeOriginalAction(req.OriginalAction)
+	if !ok {
+		writeError(w, http.StatusBadRequest, `original_action must be "reply" or "forward"`, "BAD_REQUEST")
+		return
+	}
+
 	account, err := h.db.GetAccount(r.Context(), userID, req.AccountID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -110,10 +122,32 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		draftMailboxID = req.DraftMailboxID
 	}
 
+	// Flagging the original is best effort: one that is not the user's is
+	// ignored rather than failing the send.
+	var original db.OutboxOriginal
+	if action != "" && req.OriginalMailboxID != "" && req.OriginalUID > 0 &&
+		h.isUserMailbox(r.Context(), userID, req.OriginalMailboxID) {
+		original = db.OutboxOriginal{
+			MailboxID:   req.OriginalMailboxID,
+			UID:         req.OriginalUID,
+			UIDValidity: req.OriginalUIDValidity,
+			Action:      action,
+		}
+	}
+
 	// Deliver the copy without the Bcc header (otherwise every recipient
 	// would see the Bcc list); keep the full copy for the Sent folder.
-	item, err := h.db.CreateOutboxItemWithDraft(r.Context(), req.AccountID, msg.Deliver, msg.Full,
-		rcpt.envelope(), req.Subject, draftMailboxID, req.DraftUID, req.DraftUIDValidity)
+	item, err := h.db.CreateOutbox(r.Context(), db.CreateOutboxParams{
+		AccountID:        req.AccountID,
+		MimeRaw:          msg.Deliver,
+		SentMimeRaw:      msg.Full,
+		ToAddrs:          rcpt.envelope(),
+		Subject:          req.Subject,
+		DraftMailboxID:   draftMailboxID,
+		DraftUID:         req.DraftUID,
+		DraftUIDValidity: req.DraftUIDValidity,
+		Original:         original,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
@@ -123,6 +157,34 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		"outbox_id": item.ID,
 		"status":    item.Status,
 	})
+}
+
+// normalizeOriginalAction maps original_action to an outbox action ("" if
+// absent); "reply-all" counts as a reply. ok is false for anything else.
+func normalizeOriginalAction(s string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "":
+		return "", true
+	case "reply", "reply-all", "reply_all", "replyall":
+		return db.OriginalActionReply, true
+	case "forward":
+		return db.OriginalActionForward, true
+	}
+	return "", false
+}
+
+// isUserMailbox reports whether mailboxID belongs to one of the user's
+// accounts.
+func (h *SendHandler) isUserMailbox(ctx context.Context, userID, mailboxID string) bool {
+	mailbox, err := h.db.GetMailboxByID(ctx, mailboxID)
+	if err == nil {
+		_, err = h.db.GetAccount(ctx, userID, mailbox.AccountID)
+	}
+	if err != nil {
+		slog.Warn("send: ignoring original from a mailbox not owned by the user", "mailbox", mailboxID)
+		return false
+	}
+	return true
 }
 
 // isDraftsMailbox reports whether mailboxID is the Drafts mailbox of the
@@ -143,6 +205,11 @@ func (h *SendHandler) isDraftsMailbox(ctx context.Context, accountID, mailboxID 
 }
 
 // GET /api/outbox/:id
+//
+// Response: id, status (pending | sending | sent | failed), error (latest
+// failure, "" if none; also set while a retry is pending), retries,
+// draft_saved (after a failure, the message is in the Drafts mailbox) and
+// rejected_recipients (refused by the server; never null).
 func (h *SendHandler) OutboxGet(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	id := chi.URLParam(r, "id")
@@ -156,11 +223,17 @@ func (h *SendHandler) OutboxGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
 	}
+	rejected := item.RejectedRecipients
+	if rejected == nil {
+		rejected = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":      item.ID,
-		"status":  item.Status,
-		"error":   item.Error,
-		"retries": item.Retries,
+		"id":                  item.ID,
+		"status":              item.Status,
+		"error":               item.Error,
+		"retries":             item.Retries,
+		"draft_saved":         item.DraftSaved,
+		"rejected_recipients": rejected,
 	})
 }
 
@@ -374,11 +447,9 @@ func composeMIME(account db.Account, rcpt recipients, subject, bodyText, bodyHTM
 	h.SetSubject(subject)
 	h.SetMessageID(newMessageID(account.FromAddress()))
 
-	senderName := account.SenderName
-	if senderName == "" {
-		senderName = account.DisplayName
-	}
-	h.SetAddressList("From", []*mail.Address{{Name: senderName, Address: account.FromAddress()}})
+	// display_name is only a UI label for the account (e.g. "Work"): without
+	// a sender_name the From has no display name.
+	h.SetAddressList("From", []*mail.Address{{Name: account.SenderName, Address: account.FromAddress()}})
 	if len(rcpt.To) > 0 {
 		h.SetAddressList("To", rcpt.To)
 	}

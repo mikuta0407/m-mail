@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	dbpkg "github.com/mikuta0407/m-mail/db"
+	"github.com/mikuta0407/m-mail/internal/auth"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
@@ -252,5 +254,126 @@ func TestComposeMIME_ThreadingHeaders(t *testing.T) {
 		if got := h.Get("References"); got != "<r1@example.com> <p@example.com>" {
 			t.Errorf("%+v: References = %q", tc, got)
 		}
+	}
+}
+
+// display_name is a UI label ("仕事用"); it must not become the From name.
+func TestComposeMIME_NoDisplayNameFallback(t *testing.T) {
+	msg, err := composeMIME(db.Account{DisplayName: "仕事用", EmailAddress: "a@example.com"},
+		mustRecipients(t, []string{"b@example.com"}, nil, nil), "Hi", "body", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := readHeader(t, msg.Deliver)
+	from, err := h.AddressList("From")
+	if err != nil || len(from) != 1 || from[0].Name != "" || from[0].Address != "a@example.com" {
+		t.Fatalf("From = %v (%v)", from, err)
+	}
+}
+
+func TestNormalizeOriginalAction(t *testing.T) {
+	for in, want := range map[string]string{"": "", "reply": "reply", "Reply-All": "reply", "forward": "forward"} {
+		if got, ok := normalizeOriginalAction(in); !ok || got != want {
+			t.Errorf("normalizeOriginalAction(%q) = %q, %v", in, got, ok)
+		}
+	}
+	if _, ok := normalizeOriginalAction("delete"); ok {
+		t.Error("unknown action accepted")
+	}
+}
+
+func TestSendRecordsOriginalAndOutboxGetShape(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.New(":memory:", dbpkg.Migrations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	newAccount := func(email string) (db.User, db.Account) {
+		user, err := database.CreateUser(ctx, email, "pw")
+		if err != nil {
+			t.Fatal(err)
+		}
+		acc, err := database.CreateAccount(ctx, user.ID, db.CreateAccountParams{
+			IMAPHost: "imap.example.com", IMAPPort: 993, IMAPTLS: "tls",
+			SMTPHost: "smtp.example.com", SMTPPort: 587, SMTPTLS: "starttls",
+			Username: email, EncryptedSecret: []byte("enc"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return user, acc
+	}
+	me, myAcc := newAccount("me@example.com")
+	_, otherAcc := newAccount("other@example.com")
+	myInbox, _ := database.UpsertMailbox(ctx, myAcc.ID, db.MailboxUpsertParams{Name: "INBOX"})
+	otherInbox, _ := database.UpsertMailbox(ctx, otherAcc.ID, db.MailboxUpsertParams{Name: "INBOX"})
+
+	sessions := auth.NewSessionStore(bytes.Repeat([]byte{0x05}, 64), nil, false)
+	rec := httptest.NewRecorder()
+	if err := sessions.SetUserID(rec, httptest.NewRequest(http.MethodGet, "/", nil), me.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	cookies := rec.Result().Cookies()
+	h := &SendHandler{db: database, sessions: sessions}
+
+	send := func(body string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/send", strings.NewReader(body))
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.SendMessage(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("send: status %d body %s", rec.Code, rec.Body)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	res := send(`{"account_id":"` + myAcc.ID + `","to":["x@example.com"],"subject":"re","body_text":"b",
+		"original_mailbox_id":"` + myInbox.ID + `","original_uid":5,"original_uid_validity":9,"original_action":"reply"}`)
+	item, err := database.GetOutboxItem(ctx, me.ID, res["outbox_id"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Original != (db.OutboxOriginal{MailboxID: myInbox.ID, UID: 5, UIDValidity: 9, Action: "reply"}) {
+		t.Fatalf("original = %+v", item.Original)
+	}
+
+	// Another user's mailbox is ignored.
+	res = send(`{"account_id":"` + myAcc.ID + `","to":["x@example.com"],"subject":"fw","body_text":"b",
+		"original_mailbox_id":"` + otherInbox.ID + `","original_uid":5,"original_action":"forward"}`)
+	item, _ = database.GetOutboxItem(ctx, me.ID, res["outbox_id"].(string))
+	if item.Original.MailboxID != "" {
+		t.Fatalf("foreign original recorded: %+v", item.Original)
+	}
+
+	// GET /api/outbox/{id} shape.
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", item.ID)
+	req := httptest.NewRequest(http.MethodGet, "/api/outbox/"+item.ID, nil)
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rec = httptest.NewRecorder()
+	h.OutboxGet(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("outbox get: %d %s", rec.Code, rec.Body)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["error"] != "" || got["draft_saved"] != false || got["status"] != "pending" {
+		t.Fatalf("outbox get = %v", got)
+	}
+	if rr, ok := got["rejected_recipients"].([]any); !ok || len(rr) != 0 {
+		t.Fatalf("rejected_recipients = %#v, want []", got["rejected_recipients"])
 	}
 }
