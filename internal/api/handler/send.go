@@ -59,6 +59,20 @@ type sendRequest struct {
 	OriginalUID         uint32 `json:"original_uid"`
 	OriginalUIDValidity uint32 `json:"original_uid_validity"`
 	OriginalAction      string `json:"original_action"`
+	// SourceDraft is another copy of the draft (optional), e.g. one that
+	// was refused as draft_mailbox_id (not in Drafts) or left in the
+	// previous From account: without original_*, the original is read from
+	// it. It is not deleted.
+	SourceDraft *draftSource `json:"source_draft"`
+}
+
+// draftSource names an earlier copy of a draft by UID, or by Message-ID if
+// the UID is unknown (UID 0).
+type draftSource struct {
+	MailboxID   string `json:"mailbox_id"`
+	UID         uint32 `json:"uid"`
+	UIDValidity uint32 `json:"uid_validity"`
+	MessageID   string `json:"message_id"`
 }
 
 type draftRequest struct {
@@ -73,11 +87,15 @@ type draftRequest struct {
 	References string   `json:"references"`
 	// The message the draft replies to or forwards (optional), recorded in
 	// the draft (OriginalHeader) so sending it later flags that message.
-	// Without it, an updated draft keeps the one of its previous version.
+	// Without it, an updated draft keeps the one of its previous version,
+	// and a new draft takes the one of SourceDraft.
 	OriginalMailboxID   string `json:"original_mailbox_id"`
 	OriginalUID         uint32 `json:"original_uid"`
 	OriginalUIDValidity uint32 `json:"original_uid_validity"`
 	OriginalAction      string `json:"original_action"`
+	// SourceDraft is the copy a new draft replaces (optional): e.g. the one
+	// in the previous From account, or one that could not be updated.
+	SourceDraft *draftSource `json:"source_draft"`
 }
 
 // POST /api/send
@@ -130,7 +148,7 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	// actually been delivered (and its Sent copy stored), so a failed send
 	// never loses it. A draft reference outside the Drafts mailbox is
 	// refused: the client then sends without it.
-	var draftMailboxID string
+	var draftMailboxID, draftMessageID string
 	draftUID, draftUIDValidity := req.DraftUID, req.DraftUIDValidity
 	if req.DraftMailboxID != "" && (req.DraftUID > 0 || req.DraftMessageID != "") {
 		if !h.isDraftsMailbox(r.Context(), account.ID, req.DraftMailboxID) {
@@ -141,9 +159,10 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		if draftUID == 0 {
 			draftUID, draftUIDValidity = h.findDraftByMessageID(r.Context(), account.ID, draftMailboxID, req.DraftMessageID)
 			if draftUID == 0 {
-				// It stays in Drafts after sending; nothing else is lost.
-				slog.Warn("send: draft with unknown UID not found; it will not be deleted", "account", account.ID)
-				draftMailboxID = ""
+				// Not found yet (e.g. the server indexes new messages
+				// late): the outbox worker looks it up again by
+				// Message-ID when it deletes the draft.
+				draftMessageID = req.DraftMessageID
 			}
 		}
 	}
@@ -153,11 +172,17 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	reqOriginal := db.OutboxOriginal{
 		MailboxID: req.OriginalMailboxID, UID: req.OriginalUID, UIDValidity: req.OriginalUIDValidity, Action: action,
 	}
-	if action == "" && req.OriginalMailboxID == "" && draftMailboxID != "" {
-		// A reply / forward resumed from a draft: the draft recorded it.
-		reqOriginal = h.draftOriginal(r.Context(), account.ID, draftMailboxID, draftUID, draftUIDValidity)
-	}
 	original := h.checkOriginal(r.Context(), userID, reqOriginal)
+	if action == "" && req.OriginalMailboxID == "" {
+		// A reply / forward resumed from a draft: the draft recorded it.
+		if draftMailboxID != "" {
+			original = h.checkOriginal(r.Context(), userID,
+				h.draftOriginal(r.Context(), account.ID, draftMailboxID, draftUID, draftUIDValidity))
+		}
+		if original.MailboxID == "" {
+			original = h.sourceOriginal(r.Context(), userID, req.SourceDraft)
+		}
+	}
 
 	// Deliver the copy without the Bcc header (otherwise every recipient
 	// would see the Bcc list); keep the full copy for the Sent folder.
@@ -170,6 +195,7 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		DraftMailboxID:   draftMailboxID,
 		DraftUID:         draftUID,
 		DraftUIDValidity: draftUIDValidity,
+		DraftMessageID:   draftMessageID,
 		Original:         original,
 	})
 	if err != nil {
@@ -258,6 +284,25 @@ func (h *SendHandler) draftOriginal(ctx context.Context, accountID, mailboxID st
 	return o
 }
 
+// sourceOriginal reads the original recorded in src, a copy of the draft
+// in one of the user's mailboxes (validated with checkOriginal); the zero
+// value if there is none.
+func (h *SendHandler) sourceOriginal(ctx context.Context, userID string, src *draftSource) db.OutboxOriginal {
+	if src == nil || src.MailboxID == "" || (src.UID == 0 && src.MessageID == "") ||
+		!h.isUserMailbox(ctx, userID, src.MailboxID) {
+		return db.OutboxOriginal{}
+	}
+	mailbox, err := h.db.GetMailboxByID(ctx, src.MailboxID)
+	if err != nil {
+		return db.OutboxOriginal{}
+	}
+	uid, uidValidity := src.UID, src.UIDValidity
+	if uid == 0 {
+		uid, uidValidity = h.findDraftByMessageID(ctx, mailbox.AccountID, mailbox.ID, src.MessageID)
+	}
+	return h.checkOriginal(ctx, userID, h.draftOriginal(ctx, mailbox.AccountID, mailbox.ID, uid, uidValidity))
+}
+
 // requestOriginal returns the original given in a draft request (validated
 // with checkOriginal), the zero value if none.
 func (h *SendHandler) requestOriginal(ctx context.Context, userID string, req draftRequest) db.OutboxOriginal {
@@ -314,8 +359,13 @@ func (h *SendHandler) isDraftsMailbox(ctx context.Context, accountID, mailboxID 
 //
 // Response: id, status (pending | sending | sent | failed), error (latest
 // failure, "" if none; also set while a retry is pending), retries,
-// draft_saved (after a failure, the message is in the Drafts mailbox) and
-// rejected_recipients (refused by the server; never null).
+// draft_saved (after a failure, the message is in the Drafts mailbox),
+// rejected_recipients (refused by the server; never null), delivered_to
+// (recipients that already got it while others are being retried; never
+// null), pending_recipients (still to be delivered to while pending /
+// sending; never null) and post_delivery_done (the follow-up work is over:
+// Sent copy stored, draft deleted, original flagged; after a failure, the
+// Drafts copy saved).
 func (h *SendHandler) OutboxGet(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	id := chi.URLParam(r, "id")
@@ -333,6 +383,10 @@ func (h *SendHandler) OutboxGet(w http.ResponseWriter, r *http.Request) {
 	if rejected == nil {
 		rejected = []string{}
 	}
+	pending := []string{}
+	if item.Status == "pending" || item.Status == "sending" {
+		pending = append(pending, item.ToAddrs...)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":                  item.ID,
 		"status":              item.Status,
@@ -340,6 +394,9 @@ func (h *SendHandler) OutboxGet(w http.ResponseWriter, r *http.Request) {
 		"retries":             item.Retries,
 		"draft_saved":         item.DraftSaved,
 		"rejected_recipients": rejected,
+		"delivered_to":        item.DeliveredTo,
+		"pending_recipients":  pending,
+		"post_delivery_done":  item.FollowUpDone(),
 	})
 }
 
@@ -364,10 +421,17 @@ func (h *SendHandler) DraftCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A draft re-created from another copy (resumed from Drafts, so the
+	// client doesn't know the original) keeps the original of that copy.
+	original := h.requestOriginal(r.Context(), userID, req)
+	if original.MailboxID == "" && req.OriginalAction == "" {
+		original = h.sourceOriginal(r.Context(), userID, req.SourceDraft)
+	}
+
 	// Drafts may be incomplete: unparsable addresses are kept as typed.
 	rcpt, _ := parseRecipients(req.To, req.CC, req.BCC, false)
 	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References,
-		originalHeaders(h.requestOriginal(r.Context(), userID, req))...)
+		originalHeaders(original)...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "build message failed", "INTERNAL_ERROR")
 		return
