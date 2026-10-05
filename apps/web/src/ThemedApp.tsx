@@ -19,6 +19,11 @@ export default function ThemedApp() {
     staleTime: Infinity,
   })
 
+  // index.html ships with the default name; apply APP_NAME once known.
+  useEffect(() => {
+    if (appConfig?.app_name) document.title = appConfig.app_name
+  }, [appConfig?.app_name])
+
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     const handler = (e: MediaQueryListEvent) => setSystemDark(e.matches)
