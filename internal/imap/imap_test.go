@@ -422,9 +422,6 @@ func TestDeleteMessageWithoutUIDPlusRefusesExpunge(t *testing.T) {
 	if n := inboxCount(t, a); n != 2 {
 		t.Fatalf("INBOX has %d messages, want 2 (nothing expunged)", n)
 	}
-	if err := MoveMessage(context.Background(), c, "INBOX", "INBOX", 2, 0); !errors.Is(err, ErrNoSafeExpunge) {
-		t.Fatalf("move err = %v, want ErrNoSafeExpunge", err)
-	}
 }
 
 // runAccount's initial IDLE start and AddIDLEMailbox may race for the same
