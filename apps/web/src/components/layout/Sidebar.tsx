@@ -64,7 +64,11 @@ function buildTree(mailboxes: Mailbox[]): MailboxTreeNode[] {
     const node: MailboxTreeNode = { mailbox: mb, displayName, children: [] }
     nodeMap.set(mb.name, node)
 
-    if (parts.length > 1) {
+    // Special folders (Sent, Trash, ...) always sit at the root, in the
+    // fixed-order section with their icons, also where the server nests
+    // them (INBOX.Sent on "INBOX."-namespace servers, [Gmail]/Sent Mail).
+    // Their own children still nest under them.
+    if (parts.length > 1 && !getSpecialMeta(mb)) {
       const parentName = parts.slice(0, -1).join(mb.delimiter ?? '/')
       const parent = nodeMap.get(parentName)
       if (parent) {
