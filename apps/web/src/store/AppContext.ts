@@ -21,6 +21,13 @@ export interface ComposeState {
     bcc?: string[]
     quoteText?: string
   }
+  /** Message replied to / forwarded: the server flags it after delivery. */
+  original?: {
+    mailboxId: string
+    uid: number
+    uidValidity?: number
+    action: 'reply' | 'forward'
+  }
   /** Set when editing an existing draft: autosave replaces it, send deletes it. */
   draftMailboxId?: string
   draftUid?: number
@@ -39,8 +46,17 @@ export interface AppContextValue {
   compose: ComposeState
   /** Incremented on every openCompose so the modal remounts with fresh state. */
   composeKey: number
-  openCompose: (opts?: Partial<Omit<ComposeState, 'open'>>) => void
+  /**
+   * Open the compose window. When one is already open, its guard runs first
+   * (saving the draft); if that is refused the current window stays.
+   */
+  openCompose: (opts?: Partial<Omit<ComposeState, 'open'>>) => Promise<void>
   closeCompose: () => void
+  /**
+   * The open compose window registers a guard that saves its work and
+   * resolves false when it must not be replaced. Returns an unregister fn.
+   */
+  registerComposeGuard: (guard: () => Promise<boolean>) => () => void
   addToast: (title: string, body: string) => void
   removeToast: (id: string) => void
   layoutMode: LayoutMode

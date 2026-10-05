@@ -20,7 +20,9 @@ import { listAccounts } from '../../api/accounts'
 import { listMailboxes, refreshUnread } from '../../api/mailboxes'
 import { syncMailbox, markAllRead } from '../../api/messages'
 import { useApp } from '../../store/AppContext'
-import type { Account, Mailbox } from '../../api/types'
+import type { Account, Mailbox, MailboxRole } from '../../api/types'
+import { isNoselect, mailboxPath, mailboxRole } from '../../utils/mailbox'
+import { readStorage, writeStorage } from '../../utils/storage'
 
 // ── Tree types ───────────────────────────────────────────────────────────────
 
@@ -32,34 +34,19 @@ interface MailboxTreeNode {
 
 // ── Special folder metadata ──────────────────────────────────────────────────
 
-const SPECIAL_ATTRS: Record<string, { order: number; icon: string }> = {
-  '\\inbox':   { order: 0, icon: '📥' },
-  '\\sent':    { order: 1, icon: '📤' },
-  '\\drafts':  { order: 2, icon: '📝' },
-  '\\trash':   { order: 3, icon: '🗑️' },
-  '\\junk':    { order: 4, icon: '⚠️' },
-  '\\archive': { order: 5, icon: '📦' },
+const SPECIAL_ROLES: Record<Exclude<MailboxRole, ''>, { order: number; icon: string }> = {
+  inbox:   { order: 0, icon: '📥' },
+  sent:    { order: 1, icon: '📤' },
+  drafts:  { order: 2, icon: '📝' },
+  trash:   { order: 3, icon: '🗑️' },
+  junk:    { order: 4, icon: '⚠️' },
+  archive: { order: 5, icon: '📦' },
 }
 
-const SPECIAL_NAMES: Record<string, { order: number; icon: string }> = {
-  inbox:     { order: 0, icon: '📥' },
-  sent:      { order: 1, icon: '📤' },
-  'sent items': { order: 1, icon: '📤' },
-  drafts:    { order: 2, icon: '📝' },
-  trash:     { order: 3, icon: '🗑️' },
-  deleted:   { order: 3, icon: '🗑️' },
-  junk:      { order: 4, icon: '⚠️' },
-  spam:      { order: 4, icon: '⚠️' },
-  archive:   { order: 5, icon: '📦' },
-}
-
+/** Special folder metadata from the server's role (name heuristics on old servers). */
 function getSpecialMeta(m: Mailbox): { order: number; icon: string } | null {
-  for (const attr of m.attributes ?? []) {
-    const meta = SPECIAL_ATTRS[attr.toLowerCase()]
-    if (meta) return meta
-  }
-  const meta = SPECIAL_NAMES[m.name.split('/').pop()!.toLowerCase()]
-  return meta ?? null
+  const role = mailboxRole(m)
+  return role ? SPECIAL_ROLES[role] : null
 }
 
 // ── Tree building ─────────────────────────────────────────────────────────────
@@ -71,13 +58,14 @@ function buildTree(mailboxes: Mailbox[]): MailboxTreeNode[] {
   const sorted = [...mailboxes].sort((a, b) => a.name.localeCompare(b.name))
 
   for (const mb of sorted) {
-    const parts = mb.name.split('/')
-    const displayName = parts[parts.length - 1]
+    // Split on the server's hierarchy delimiter ('.' on many servers).
+    const parts = mailboxPath(mb)
+    const displayName = parts[parts.length - 1] || mb.name
     const node: MailboxTreeNode = { mailbox: mb, displayName, children: [] }
     nodeMap.set(mb.name, node)
 
     if (parts.length > 1) {
-      const parentName = parts.slice(0, -1).join('/')
+      const parentName = parts.slice(0, -1).join(mb.delimiter ?? '/')
       const parent = nodeMap.get(parentName)
       if (parent) {
         parent.children.push(node)
@@ -116,22 +104,23 @@ function sortKey(accountId: string, parentName: string) {
 }
 
 function loadCollapsed(accountId: string, mailboxName: string): boolean {
-  return localStorage.getItem(collapseKey(accountId, mailboxName)) === 'true'
+  return readStorage(collapseKey(accountId, mailboxName)) === 'true'
 }
 function saveCollapsed(accountId: string, mailboxName: string, value: boolean) {
-  localStorage.setItem(collapseKey(accountId, mailboxName), String(value))
+  writeStorage(collapseKey(accountId, mailboxName), String(value))
 }
 
 function loadOrder(accountId: string, parentName: string): string[] {
   try {
-    const raw = localStorage.getItem(sortKey(accountId, parentName))
-    return raw ? JSON.parse(raw) : []
+    const raw = readStorage(sortKey(accountId, parentName))
+    const parsed: unknown = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
   } catch {
     return []
   }
 }
 function saveOrder(accountId: string, parentName: string, ids: string[]) {
-  localStorage.setItem(sortKey(accountId, parentName), JSON.stringify(ids))
+  writeStorage(sortKey(accountId, parentName), JSON.stringify(ids))
 }
 
 // ── Sortable mailbox item ─────────────────────────────────────────────────────
@@ -152,12 +141,14 @@ function SortableMailboxItem({
   const isActive = activeMailboxId === node.mailbox.id
   const hasChildren = node.children.length > 0
   const meta = getSpecialMeta(node.mailbox)
+  // \Noselect: a hierarchy node only (e.g. [Gmail]); can't be opened or receive messages.
+  const selectable = !isNoselect(node.mailbox)
 
   // Blue indicator: new mail since folder was last opened
   const lastSeenKey = `lastSeen:${node.mailbox.id}`
   const [lastSeenUnread, setLastSeenUnread] = useState<number>(() => {
-    const stored = localStorage.getItem(lastSeenKey)
-    return stored !== null ? parseInt(stored, 10) : node.mailbox.unread_count
+    const stored = parseInt(readStorage(lastSeenKey) ?? '', 10)
+    return isNaN(stored) ? node.mailbox.unread_count : stored
   })
   // While this folder is open, its last-seen count follows the live count
   // (adjusted during render, so the indicator never flashes on).
@@ -169,7 +160,7 @@ function SortableMailboxItem({
   // Persist the last-seen count while this folder is open
   useEffect(() => {
     if (isActive) {
-      localStorage.setItem(lastSeenKey, String(node.mailbox.unread_count))
+      writeStorage(lastSeenKey, String(node.mailbox.unread_count))
     }
   }, [isActive, node.mailbox.unread_count, lastSeenKey])
 
@@ -191,7 +182,8 @@ function SortableMailboxItem({
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
     useSortable({
       id: node.mailbox.id,
-      data: { type: 'folder', accountId, parentName },
+      // Read by AppShell when a message is dropped here.
+      data: { type: 'folder', accountId, parentName, selectable },
     })
 
   const style = {
@@ -229,7 +221,17 @@ function SortableMailboxItem({
   // Highlight this folder when a message is dragged over it
   const [isDropOver, setIsDropOver] = useState(false)
   useDndMonitor({
-    onDragOver({ over }) { setIsDropOver(over?.id === node.mailbox.id) },
+    onDragOver({ active, over }) {
+      const drag = active.data.current
+      // Only highlight folders the message can actually be moved to.
+      setIsDropOver(
+        over?.id === node.mailbox.id &&
+          drag?.type === 'message' &&
+          drag.accountId === accountId &&
+          drag.mailboxId !== node.mailbox.id &&
+          selectable,
+      )
+    },
     onDragEnd() { setIsDropOver(false) },
     onDragCancel() { setIsDropOver(false) },
   })
@@ -251,97 +253,112 @@ function SortableMailboxItem({
     },
   })
 
+  const row = (
+    <Flex
+      align="center"
+      justify="between"
+      style={{
+        paddingLeft: `calc(var(--space-2) + ${depth * 14}px)`,
+        paddingRight: 'var(--space-2)',
+        paddingTop: 2,
+        paddingBottom: 2,
+        borderRadius: 'var(--radius-2)',
+        background: isDropOver
+          ? 'var(--accent-4)'
+          : isActive
+          ? 'var(--accent-3)'
+          : 'transparent',
+        cursor: selectable ? 'pointer' : 'default',
+        userSelect: 'none',
+        outline: isDropOver ? '2px solid var(--accent-7)' : 'none',
+      }}
+    >
+      {/* drag handle + collapse toggle */}
+      <Flex align="center" gap="1" style={{ flex: 1, minWidth: 0 }}>
+        {/* drag handle */}
+        <Box
+          {...attributes}
+          {...listeners}
+          style={{
+            cursor: 'grab',
+            color: 'var(--gray-7)',
+            fontSize: 10,
+            flexShrink: 0,
+            paddingRight: 2,
+          }}
+        >
+          ⠿
+        </Box>
+
+        {/* collapse toggle (only for parents) */}
+        {hasChildren ? (
+          <Box
+            onClick={toggleCollapse}
+            style={{
+              cursor: 'pointer',
+              fontSize: 9,
+              color: 'var(--gray-8)',
+              flexShrink: 0,
+              width: 12,
+            }}
+          >
+            {collapsed ? '▶' : '▼'}
+          </Box>
+        ) : (
+          <Box style={{ width: 12, flexShrink: 0 }} />
+        )}
+
+        {/* icon */}
+        {meta && depth === 0 && (
+          <Text style={{ fontSize: 12, flexShrink: 0 }}>{meta.icon}</Text>
+        )}
+
+        {/* name */}
+        <Text
+          size="1"
+          weight={node.mailbox.unread_count > 0 ? 'bold' : 'regular'}
+          style={{
+            color: isActive
+              ? 'var(--accent-11)'
+              : !selectable
+              ? 'var(--gray-10)'
+              : hasNewMail
+              ? 'var(--blue-11)'
+              : 'var(--gray-12)',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {node.displayName}
+        </Text>
+      </Flex>
+
+      {/* unread badge */}
+      {node.mailbox.unread_count > 0 && (
+        <Badge color="blue" size="1" variant="soft" style={{ flexShrink: 0 }}>
+          {node.mailbox.unread_count}
+        </Badge>
+      )}
+    </Flex>
+  )
+
+  const link = selectable ? (
+    <NavLink to={`/mailbox/${accountId}/${node.mailbox.id}`} style={{ textDecoration: 'none' }}>
+      {row}
+    </NavLink>
+  ) : (
+    // Not a link: a \Noselect folder only groups its children.
+    <Box aria-disabled="true" title="This folder only contains other folders">
+      {row}
+    </Box>
+  )
+
   return (
     <ContextMenu.Root>
       <Box ref={setNodeRef} style={style}>
         <ContextMenu.Trigger>
-          <NavLink to={`/mailbox/${accountId}/${node.mailbox.id}`} style={{ textDecoration: 'none' }}>
-            <Flex
-              align="center"
-              justify="between"
-              style={{
-                paddingLeft: `calc(var(--space-2) + ${depth * 14}px)`,
-                paddingRight: 'var(--space-2)',
-                paddingTop: 2,
-                paddingBottom: 2,
-                borderRadius: 'var(--radius-2)',
-                background: isDropOver
-                  ? 'var(--accent-4)'
-                  : isActive
-                  ? 'var(--accent-3)'
-                  : 'transparent',
-                cursor: 'pointer',
-                userSelect: 'none',
-                outline: isDropOver ? '2px solid var(--accent-7)' : 'none',
-              }}
-            >
-              {/* drag handle + collapse toggle */}
-              <Flex align="center" gap="1" style={{ flex: 1, minWidth: 0 }}>
-                {/* drag handle */}
-                <Box
-                  {...attributes}
-                  {...listeners}
-                  style={{
-                    cursor: 'grab',
-                    color: 'var(--gray-7)',
-                    fontSize: 10,
-                    flexShrink: 0,
-                    paddingRight: 2,
-                  }}
-                >
-                  ⠿
-                </Box>
-
-                {/* collapse toggle (only for parents) */}
-                {hasChildren ? (
-                  <Box
-                    onClick={toggleCollapse}
-                    style={{
-                      cursor: 'pointer',
-                      fontSize: 9,
-                      color: 'var(--gray-8)',
-                      flexShrink: 0,
-                      width: 12,
-                    }}
-                  >
-                    {collapsed ? '▶' : '▼'}
-                  </Box>
-                ) : (
-                  <Box style={{ width: 12, flexShrink: 0 }} />
-                )}
-
-                {/* icon */}
-                {meta && depth === 0 && (
-                  <Text style={{ fontSize: 12, flexShrink: 0 }}>{meta.icon}</Text>
-                )}
-
-                {/* name */}
-                <Text
-                  size="1"
-                  weight={node.mailbox.unread_count > 0 ? 'bold' : 'regular'}
-                  style={{
-                    color: isActive
-                      ? 'var(--accent-11)'
-                      : hasNewMail
-                      ? 'var(--blue-11)'
-                      : 'var(--gray-12)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {node.displayName}
-                </Text>
-              </Flex>
-
-              {/* unread badge */}
-              {node.mailbox.unread_count > 0 && (
-                <Badge color="blue" size="1" variant="soft" style={{ flexShrink: 0 }}>
-                  {node.mailbox.unread_count}
-                </Badge>
-              )}
-            </Flex>
-          </NavLink>
+          {link}
         </ContextMenu.Trigger>
 
         {/* children */}
@@ -366,13 +383,13 @@ function SortableMailboxItem({
       <ContextMenu.Content>
         <ContextMenu.Item
           onClick={() => syncMutation.mutate()}
-          disabled={syncMutation.isPending}
+          disabled={!selectable || syncMutation.isPending}
         >
           {syncMutation.isPending ? 'Syncing…' : 'Resync folder'}
         </ContextMenu.Item>
         <ContextMenu.Item
           onClick={() => markReadMutation.mutate()}
-          disabled={markReadMutation.isPending}
+          disabled={!selectable || markReadMutation.isPending}
         >
           {markReadMutation.isPending ? 'Marking…' : 'Mark all as read'}
         </ContextMenu.Item>
@@ -505,13 +522,16 @@ function AccountSection({ account }: { account: Account }) {
 
 export default function Sidebar() {
   const { openCompose } = useApp()
+  const { accountId: routeAccountId } = useParams()
 
   const { data: accounts } = useQuery({
     queryKey: ['accounts'],
     queryFn: listAccounts,
   })
 
-  const firstAccountId = accounts?.[0]?.id ?? ''
+  // Compose from the account being viewed, else the first account.
+  const composeAccountId =
+    (routeAccountId && accounts?.some((a) => a.id === routeAccountId) ? routeAccountId : accounts?.[0]?.id) ?? ''
 
   return (
     <Flex
@@ -530,7 +550,7 @@ export default function Sidebar() {
       <Box px="1" pt="1">
         <Button
           size="2"
-          onClick={() => openCompose({ accountId: firstAccountId })}
+          onClick={() => void openCompose({ accountId: composeAccountId })}
           style={{ width: '100%', cursor: 'pointer' }}
         >
           Compose

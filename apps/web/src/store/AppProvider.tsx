@@ -1,11 +1,12 @@
-import { useState, useCallback, useMemo, type ReactNode } from 'react'
+import { useState, useCallback, useMemo, useRef, type ReactNode } from 'react'
 import type { User } from '../api/types'
+import { readStorage, writeStorage } from '../utils/storage'
 import { AppContext, ToastListContext, type ColorScheme, type ComposeState, type LayoutMode, type Toast } from './AppContext'
 
 let toastCounter = 0
 
 function loadLayoutMode(): LayoutMode {
-  const saved = localStorage.getItem('layoutMode')
+  const saved = readStorage('layoutMode')
   if (saved === 'three-pane' || saved === 'two-pane-switch' || saved === 'two-pane-split') {
     return saved
   }
@@ -13,14 +14,14 @@ function loadLayoutMode(): LayoutMode {
 }
 
 function loadColorScheme(): ColorScheme {
-  const saved = localStorage.getItem('colorScheme')
+  const saved = readStorage('colorScheme')
   if (saved === 'light' || saved === 'dark' || saved === 'system') return saved
   return 'system'
 }
 
 function loadBlockRemoteImages(): boolean {
   // Blocking is the safe default; only an explicit opt-out turns it off.
-  return localStorage.getItem('blockRemoteImages') !== 'false'
+  return readStorage('blockRemoteImages') !== 'false'
 }
 
 export function AppProvider({ children }: { children: ReactNode }) {
@@ -33,7 +34,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [checkedUids, setCheckedUids] = useState<Map<string, Set<number>>>(new Map())
   const [blockRemoteImages, setBlockRemoteImagesState] = useState<boolean>(loadBlockRemoteImages)
 
-  const openCompose = useCallback((opts: Partial<Omit<ComposeState, 'open'>> = {}) => {
+  const composeGuardRef = useRef<(() => Promise<boolean>) | null>(null)
+
+  const registerComposeGuard = useCallback((guard: () => Promise<boolean>) => {
+    composeGuardRef.current = guard
+    return () => {
+      if (composeGuardRef.current === guard) composeGuardRef.current = null
+    }
+  }, [])
+
+  const openCompose = useCallback(async (opts: Partial<Omit<ComposeState, 'open'>> = {}) => {
+    // Replacing an open compose window remounts it: let it save first.
+    const guard = composeGuardRef.current
+    if (guard && !(await guard())) return
     setCompose({ open: true, accountId: opts.accountId ?? '', ...opts })
     setComposeKey((k) => k + 1)
   }, [])
@@ -60,12 +73,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const setLayoutMode = useCallback((mode: LayoutMode) => {
     setLayoutModeState(mode)
-    localStorage.setItem('layoutMode', mode)
+    writeStorage('layoutMode', mode)
   }, [])
 
   const setColorScheme = useCallback((scheme: ColorScheme) => {
     setColorSchemeState(scheme)
-    localStorage.setItem('colorScheme', scheme)
+    writeStorage('colorScheme', scheme)
   }, [])
 
   const toggleCheck = useCallback((mailboxId: string, uid: number) => {
@@ -94,7 +107,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const setBlockRemoteImages = useCallback((v: boolean) => {
     setBlockRemoteImagesState(v)
-    localStorage.setItem('blockRemoteImages', String(v))
+    writeStorage('blockRemoteImages', String(v))
   }, [])
 
   const clearChecked = useCallback((mailboxId: string) => {
@@ -107,14 +120,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo(() => ({
     user, setUser,
-    compose, composeKey, openCompose, closeCompose,
+    compose, composeKey, openCompose, closeCompose, registerComposeGuard,
     addToast, removeToast,
     layoutMode, setLayoutMode,
     colorScheme, setColorScheme,
     checkedUids, toggleCheck, rangeCheck, clearChecked,
     blockRemoteImages, setBlockRemoteImages,
   }), [
-    user, compose, composeKey, openCompose, closeCompose, addToast, removeToast,
+    user, compose, composeKey, openCompose, closeCompose, registerComposeGuard, addToast, removeToast,
     layoutMode, setLayoutMode, colorScheme, setColorScheme,
     checkedUids, toggleCheck, rangeCheck, clearChecked,
     blockRemoteImages, setBlockRemoteImages,

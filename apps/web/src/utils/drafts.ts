@@ -1,14 +1,9 @@
-import type { Mailbox, MessageDetail } from '../api/types'
+import type { MessageDetail } from '../api/types'
 import type { ComposeState } from '../store/AppContext'
 import { messageText } from './htmlToText'
 
-/** Drafts folder detection, same rules as the sidebar: \Drafts attribute, else name. */
-export function isDraftsMailbox(mailboxes: Mailbox[], mailboxId: string): boolean {
-  const mb = mailboxes.find((m) => m.id === mailboxId)
-  if (!mb) return false
-  if (mb.attributes?.some((a) => a.toLowerCase() === '\\drafts')) return true
-  return mb.name.split('/').pop()?.toLowerCase() === 'drafts'
-}
+/** Drafts folder detection: the server's role (see utils/mailbox). */
+export { isDraftsMailbox } from './mailbox'
 
 /** Compose options that reopen a saved draft for editing. */
 export function draftComposeOptions(

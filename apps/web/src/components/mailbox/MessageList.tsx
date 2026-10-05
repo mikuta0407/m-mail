@@ -7,7 +7,10 @@ import { listMailboxes } from '../../api/mailboxes'
 import { useApp } from '../../store/AppContext'
 import { useDeleteMessages, useMailboxErrorHandler, useMoveMessages } from '../../hooks/useMessageActions'
 import { messageText } from '../../utils/htmlToText'
-import { draftComposeOptions, isDraftsMailbox } from '../../utils/drafts'
+import { draftComposeOptions } from '../../utils/drafts'
+import { isDraftsMailbox, isSentMailbox, moveTargets } from '../../utils/mailbox'
+import { afterFlagsChanged } from '../../utils/messageCache'
+import { readStorage, writeStorage } from '../../utils/storage'
 import type { MessageHeader, Mailbox } from '../../api/types'
 
 type SortField = 'date' | 'subject' | 'from'
@@ -29,17 +32,8 @@ function formatDate(dateStr: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
-function isSentMailbox(mailboxes: Mailbox[], mailboxId: string): boolean {
-  const mb = mailboxes.find((m) => m.id === mailboxId)
-  if (!mb) return false
-  const nameLower = mb.name.split('/').pop()?.toLowerCase() ?? ''
-  if (nameLower === 'sent' || nameLower === 'sent items') return true
-  return mb.attributes?.some((a) => a.toLowerCase() === '\\sent') ?? false
-}
-
-
 function loadPref<T>(key: string, defaultVal: T, valid: T[]): T {
-  const saved = localStorage.getItem(key) as T
+  const saved = readStorage(key) as T
   return valid.includes(saved) ? saved : defaultVal
 }
 
@@ -88,10 +82,8 @@ function DraggableMessageRow({
   const flagMutation = useMutation({
     mutationFn: ({ add, remove }: { add?: string[]; remove?: string[] }) =>
       updateFlags(mailboxId, msg.uid, { add, remove }, uidValidity),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
-      queryClient.invalidateQueries({ queryKey: ['message', mailboxId, msg.uid] })
-    },
+    // Patch the cached flags (no body refetch) and refresh list + unread badges.
+    onSuccess: (res) => afterFlagsChanged(queryClient, mailboxId, msg.uid, res.flags),
     onError: (err) => reportError(err, mailboxId, 'Failed to update flags'),
   })
 
@@ -101,8 +93,8 @@ function DraggableMessageRow({
 
   async function handleEditAsNew() {
     try {
-      const detail = await getMessage(mailboxId, msg.uid)
-      openCompose({
+      const detail = await getMessage(mailboxId, msg.uid, uidValidity)
+      await openCompose({
         accountId,
         mode: 'new',
         replyTo: {
@@ -248,7 +240,7 @@ function DraggableMessageRow({
       </ContextMenu.Trigger>
 
       <ContextMenu.Content>
-        <ContextMenu.Item onClick={() => flagMutation.mutate(isSeen ? { add: ['\\Seen'] } : { remove: ['\\Seen'] })}>
+        <ContextMenu.Item onClick={() => flagMutation.mutate(isSeen ? { remove: ['\\Seen'] } : { add: ['\\Seen'] })}>
           {isSeen ? 'Mark as Unread' : 'Mark as Read'}
         </ContextMenu.Item>
         <ContextMenu.Item onClick={() => flagMutation.mutate(isFlagged ? { remove: ['\\Flagged'] } : { add: ['\\Flagged'] })}>
@@ -276,7 +268,7 @@ function DraggableMessageRow({
 
         <ContextMenu.Separator />
         <ContextMenu.Item asChild>
-          <a href={rawURL(mailboxId, msg.uid)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none', color: 'inherit' }}>
+          <a href={rawURL(mailboxId, msg.uid, uidValidity)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none', color: 'inherit' }}>
             Save as .eml
           </a>
         </ContextMenu.Item>
@@ -287,7 +279,7 @@ function DraggableMessageRow({
             Edit as New Message
           </ContextMenu.Item>
         ) : (
-          <ContextMenu.Item onClick={() => openCompose({ accountId })}>
+          <ContextMenu.Item onClick={() => void openCompose({ accountId })}>
             New Message
           </ContextMenu.Item>
         )}
@@ -363,22 +355,24 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     if (field === sortField) {
       const next: SortDir = sortDir === 'asc' ? 'desc' : 'asc'
       setSortDir(next)
-      localStorage.setItem('msgSortDir', next)
+      writeStorage('msgSortDir', next)
     } else {
       setSortField(field)
-      localStorage.setItem('msgSortField', field)
+      writeStorage('msgSortField', field)
       const next: SortDir = field === 'date' ? 'desc' : 'asc'
       setSortDir(next)
-      localStorage.setItem('msgSortDir', next)
+      writeStorage('msgSortDir', next)
     }
-  }, [sortField, sortDir])
+    // A new order starts at the first page.
+    onPageChange(1)
+  }, [sortField, sortDir, onPageChange])
 
   const handleViewMode = useCallback((mode: ListViewMode) => {
     setViewMode(mode)
-    localStorage.setItem('msgViewMode', mode)
+    writeStorage('msgViewMode', mode)
   }, [])
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, isPlaceholderData } = useQuery({
     queryKey: ['messages', mailboxId, page, sortField, sortDir],
     queryFn: () => listMessages(mailboxId, { page, sort: sortField, dir: sortDir }),
     // Keep showing the previous page/sort while the next one loads, but never
@@ -397,7 +391,8 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     enabled: !!accountId,
   })
 
-  const otherMailboxes = mailboxes.filter((m) => m.id !== mailboxId)
+  // Same account only (cross-account moves are refused) and no \Noselect nodes.
+  const otherMailboxes = moveTargets(mailboxes, mailboxId)
   const currentIsSent = isSentMailbox(mailboxes, mailboxId)
   const currentIsDrafts = isDraftsMailbox(mailboxes, mailboxId)
 
@@ -408,6 +403,13 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     },
   })
+
+  // The list shrank (e.g. the last item of the last page was deleted):
+  // move back to the last existing page.
+  const lastPage = data ? Math.max(1, Math.ceil(data.total / (data.page_size || 50))) : 1
+  useEffect(() => {
+    if (data && !isPlaceholderData && page > lastPage) onPageChange(lastPage)
+  }, [data, isPlaceholderData, page, lastPage, onPageChange])
 
   if (isLoading) {
     return (
@@ -441,9 +443,9 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     try {
       const detail = await queryClient.fetchQuery({
         queryKey: ['message', mailboxId, uid],
-        queryFn: () => getMessage(mailboxId, uid),
+        queryFn: () => getMessage(mailboxId, uid, uidValidity),
       })
-      openCompose(draftComposeOptions(detail, accountId, mailboxId))
+      await openCompose(draftComposeOptions(detail, accountId, mailboxId))
     } catch (err) {
       reportError(err, mailboxId, 'Failed to open draft')
     }
@@ -521,9 +523,10 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
           </IconButton>
 
           {/* Pagination */}
-          {totalPages > 1 && (
+          {/* Visible on any page past the first, so there is always a way back. */}
+          {(totalPages > 1 || page > 1) && (
             <>
-              <Text size="1" color="gray" style={{ marginLeft: 4 }}>{page}/{totalPages}</Text>
+              <Text size="1" color="gray" style={{ marginLeft: 4 }}>{page}/{Math.max(totalPages, 1)}</Text>
               <IconButton
                 variant="soft"
                 size="1"

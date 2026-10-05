@@ -3,11 +3,11 @@ import { useQuery, useMutation, useQueryClient, useQueries } from '@tanstack/rea
 import {
   Box, Flex, Heading, Text, Switch, Separator, Spinner,
   Button, Dialog, TextField, TextArea, IconButton, Badge,
-  SegmentedControl, Callout,
+  SegmentedControl, Callout, AlertDialog,
 } from '@radix-ui/themes'
 import { listNotificationPrefs, updateNotificationPref } from '../api/settings'
 import { listSignatures, createSignature, updateSignature, deleteSignature } from '../api/signatures'
-import { listFilters, createFilter, updateFilter, deleteFilter } from '../api/filters'
+import { listFilters, createFilter, updateFilter, deleteFilter, runFilter } from '../api/filters'
 import { listAccounts } from '../api/accounts'
 import { listMailboxes } from '../api/mailboxes'
 import { getAdminSettings, updateAdminSettings } from '../api/admin'
@@ -24,6 +24,7 @@ import type {
 } from '../api/types'
 import { useApp } from '../store/AppContext'
 import type { ColorScheme, LayoutMode } from '../store/AppContext'
+import { isNoselect } from '../utils/mailbox'
 
 async function requestDesktopPermission(): Promise<boolean> {
   if (!('Notification' in window)) return false
@@ -110,7 +111,8 @@ const MAX_FILTER_CONDITIONS = 64
 const CONDITION_FIELD_OPTIONS: { value: FilterConditionField; label: string }[] = [
   { value: 'mailbox', label: 'Mailbox' },
   { value: 'from', label: 'From' },
-  { value: 'to', label: 'To' },
+  // Only the To header (not Cc / Bcc).
+  { value: 'to', label: 'To header' },
   { value: 'subject', label: 'Subject' },
   { value: 'header', label: 'Header' },
 ]
@@ -132,6 +134,17 @@ function defaultMailboxCondition(mailboxes: Mailbox[]): FilterCondition {
   return { field: 'mailbox', value: mailboxes[0]?.id ?? '', sort_order: 0 }
 }
 
+/** Folders a filter can watch or move to (\Noselect nodes hold no mail). */
+function filterMailboxes(mailboxes: Mailbox[]): Mailbox[] {
+  return mailboxes.filter((m) => !isNoselect(m))
+}
+
+/** An extra option keeping a value that isn't among the folders visible. */
+function MissingOption({ value, options }: { value: string; options: Mailbox[] }) {
+  if (!value || options.some((m) => m.id === value)) return null
+  return <option value={value}>(missing folder)</option>
+}
+
 function conditionSummary(condition: FilterCondition, mailboxNameByID: Map<string, string>): string {
   if (condition.field === 'mailbox') return `Mailbox is ${mailboxName(condition.value, mailboxNameByID)}`
   if (condition.field === 'header') return `${condition.header_name || 'Header'} contains ${condition.value}`
@@ -143,16 +156,19 @@ function FilterDialog({
   filter,
   accounts,
   mailboxesByAccount,
+  mailboxesLoading,
   onClose,
 }: {
   filter: MailFilter | null
   accounts: Account[]
   mailboxesByAccount: Map<string, Mailbox[]>
+  /** Accounts whose folder list is still loading. */
+  mailboxesLoading: Set<string>
   onClose: () => void
 }) {
   const queryClient = useQueryClient()
   const initialAccountID = filter?.account_id ?? accounts[0]?.id ?? ''
-  const initialMailboxes = mailboxesByAccount.get(initialAccountID) ?? []
+  const initialMailboxes = filterMailboxes(mailboxesByAccount.get(initialAccountID) ?? [])
   const [name, setName] = useState(filter?.name ?? '')
   const [enabled, setEnabled] = useState(filter?.enabled ?? true)
   const [accountID, setAccountID] = useState(initialAccountID)
@@ -163,7 +179,24 @@ function FilterDialog({
   )
   const [error, setError] = useState<string | null>(null)
 
-  const accountMailboxes = mailboxesByAccount.get(accountID) ?? []
+  const accountMailboxes = filterMailboxes(mailboxesByAccount.get(accountID) ?? [])
+  const loadingMailboxes = mailboxesLoading.has(accountID)
+
+  // Opened before the folders loaded: the empty target / mailbox-condition
+  // values would show the first option while saving ''. Fill them in once
+  // the folders are known (adjusted during render).
+  const firstMailboxID = accountMailboxes[0]?.id ?? ''
+  if (firstMailboxID && targetMailboxID === '') {
+    setTargetMailboxID(firstMailboxID)
+  }
+  if (firstMailboxID && conditions.some((c) => c.field === 'mailbox' && c.value === '')) {
+    setConditions(conditions.map((c) => (c.field === 'mailbox' && c.value === '' ? { ...c, value: firstMailboxID } : c)))
+  }
+
+  // A value that isn't among the folders (deleted / renamed folder).
+  const isMissing = (id: string) => !loadingMailboxes && !!id && !accountMailboxes.some((m) => m.id === id)
+  const targetMissing = isMissing(targetMailboxID)
+  const conditionMissing = conditions.some((c) => c.field === 'mailbox' && isMissing(c.value))
 
   const saveMutation = useMutation({
     mutationFn: () => {
@@ -191,7 +224,7 @@ function FilterDialog({
   })
 
   function handleAccountChange(nextAccountID: string) {
-    const nextMailboxes = mailboxesByAccount.get(nextAccountID) ?? []
+    const nextMailboxes = filterMailboxes(mailboxesByAccount.get(nextAccountID) ?? [])
     setAccountID(nextAccountID)
     setTargetMailboxID(nextMailboxes[0]?.id ?? '')
     setConditions([defaultMailboxCondition(nextMailboxes)])
@@ -258,10 +291,14 @@ function FilterDialog({
               <Text as="label" size="2" weight="medium">Move to</Text>
               <Box mt="1">
                 <select value={targetMailboxID} onChange={(e) => setTargetMailboxID(e.target.value)} style={{ ...selectStyle, width: '100%' }}>
+                  <MissingOption value={targetMailboxID} options={accountMailboxes} />
                   {accountMailboxes.map((mailbox) => (
                     <option key={mailbox.id} value={mailbox.id}>{mailbox.name}</option>
                   ))}
                 </select>
+                {targetMissing && (
+                  <Text size="1" color="red" as="p" mt="1">This folder no longer exists. Choose another target.</Text>
+                )}
               </Box>
             </Box>
           </Flex>
@@ -297,8 +334,13 @@ function FilterDialog({
                     <select
                       value={condition.value}
                       onChange={(e) => updateCondition(index, { value: e.target.value })}
-                      style={{ ...selectStyle, minWidth: 220 }}
+                      style={{
+                        ...selectStyle,
+                        minWidth: 220,
+                        ...(isMissing(condition.value) ? { border: '1px solid var(--red-9)' } : {}),
+                      }}
                     >
+                      <MissingOption value={condition.value} options={accountMailboxes} />
                       {accountMailboxes.map((mailbox) => (
                         <option key={mailbox.id} value={mailbox.id}>{mailbox.name}</option>
                       ))}
@@ -320,13 +362,25 @@ function FilterDialog({
             <Text size="1" color="gray" mt="2" as="p">{conditions.length}/{MAX_FILTER_CONDITIONS} conditions</Text>
           </Box>
 
+          {/* Server-side validation errors (e.g. a filter cycle) show here. */}
           {error && <Text size="2" color="red">{error}</Text>}
-          {accountMailboxes.length === 0 && <Text size="2" color="red">No mailboxes are available for this account.</Text>}
+          {conditionMissing && (
+            <Text size="2" color="red">A Mailbox condition refers to a folder that no longer exists.</Text>
+          )}
+          {loadingMailboxes ? (
+            <Text size="2" color="gray">Loading folders…</Text>
+          ) : accountMailboxes.length === 0 && (
+            <Text size="2" color="red">No mailboxes are available for this account.</Text>
+          )}
           <Flex gap="2" justify="end">
             <Dialog.Close>
               <Button variant="soft" color="gray">Cancel</Button>
             </Dialog.Close>
-            <Button onClick={() => saveMutation.mutate()} loading={saveMutation.isPending} disabled={accountMailboxes.length === 0}>
+            <Button
+              onClick={() => saveMutation.mutate()}
+              loading={saveMutation.isPending}
+              disabled={accountMailboxes.length === 0 || !targetMailboxID || targetMissing || conditionMissing}
+            >
               Save
             </Button>
           </Flex>
@@ -337,6 +391,32 @@ function FilterDialog({
 }
 
 // ── Main settings page ───────────────────────────────────────────────────────
+
+interface PrefGroup {
+  accountId: string
+  accountName: string
+  prefs: NotificationPref[]
+}
+
+/** Notification prefs grouped by account, in server order. */
+function groupPrefsByAccount(prefs: NotificationPref[], accounts: Account[]): PrefGroup[] {
+  const groups = new Map<string, PrefGroup>()
+  for (const pref of prefs) {
+    const accountId = pref.account_id ?? ''
+    let group = groups.get(accountId)
+    if (!group) {
+      const account = accounts.find((a) => a.id === accountId)
+      group = {
+        accountId,
+        accountName: pref.account_name || account?.display_name || account?.username || '',
+        prefs: [],
+      }
+      groups.set(accountId, group)
+    }
+    group.prefs.push(pref)
+  }
+  return [...groups.values()]
+}
 
 const LAYOUT_OPTIONS: { mode: LayoutMode; label: string; description: string }[] = [
   { mode: 'three-pane',      label: '3-pane',        description: 'Folder / List / Message side by side' },
@@ -399,7 +479,7 @@ function AdminSection() {
 
 export default function SettingsPage() {
   const queryClient = useQueryClient()
-  const { colorScheme, setColorScheme, layoutMode, setLayoutMode, blockRemoteImages, setBlockRemoteImages, user } = useApp()
+  const { colorScheme, setColorScheme, layoutMode, setLayoutMode, blockRemoteImages, setBlockRemoteImages, user, addToast } = useApp()
 
   // Notifications
   const { data: prefs, isLoading: prefsLoading } = useQuery({
@@ -424,7 +504,9 @@ export default function SettingsPage() {
   })
   const mailboxesByAccount = new Map<string, Mailbox[]>()
   const mailboxNameByID = new Map<string, string>()
+  const mailboxesLoading = new Set<string>()
   accounts.forEach((account, index) => {
+    if (mailboxQueries[index]?.isPending) mailboxesLoading.add(account.id)
     const mailboxes = mailboxQueries[index]?.data ?? []
     mailboxesByAccount.set(account.id, mailboxes)
     mailboxes.forEach((mailbox) => mailboxNameByID.set(mailbox.id, mailbox.name))
@@ -439,6 +521,41 @@ export default function SettingsPage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['filters'] }),
   })
   const [editingFilter, setEditingFilter] = useState<MailFilter | null | 'new'>(null)
+
+  function handleDeleteFilter(filter: MailFilter) {
+    if (!confirm(`Delete the filter "${filter.name}"?`)) return
+    deleteFilterMutation.mutate(filter.id)
+  }
+
+  // "Run now": apply a filter to the existing messages (may take minutes).
+  const [runConfirm, setRunConfirm] = useState<MailFilter | null>(null)
+  const [runningFilters, setRunningFilters] = useState<Set<string>>(() => new Set())
+  async function handleRunFilter(filter: MailFilter) {
+    setRunningFilters((prev) => new Set(prev).add(filter.id))
+    try {
+      const res = await runFilter(filter.id)
+      addToast(
+        `Filter "${filter.name}"`,
+        `Moved ${res.moved} of ${res.matched} matching messages (scanned ${res.scanned}).`,
+      )
+    } catch (err) {
+      addToast(`Filter "${filter.name}" failed`, err instanceof Error ? err.message : String(err))
+    } finally {
+      setRunningFilters((prev) => {
+        const next = new Set(prev)
+        next.delete(filter.id)
+        return next
+      })
+      // Even a failed run may have moved some messages.
+      queryClient.invalidateQueries({ queryKey: ['messages'] })
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+    }
+  }
+  const runSources = runConfirm
+    ? runConfirm.conditions
+        .filter((c) => c.field === 'mailbox' && c.value)
+        .map((c) => mailboxName(c.value, mailboxNameByID))
+    : []
 
   async function handleDesktopToggle(pref: NotificationPref, checked: boolean) {
     if (checked) {
@@ -543,7 +660,9 @@ export default function SettingsPage() {
                     variant="ghost"
                     size="1"
                     color="red"
-                    onClick={() => deleteMutation.mutate(sig.id)}
+                    onClick={() => {
+                      if (confirm(`Delete the signature "${sig.name}"?`)) deleteMutation.mutate(sig.id)
+                    }}
                   >
                     🗑️
                   </IconButton>
@@ -603,13 +722,34 @@ export default function SettingsPage() {
                       {summaries.join(filter.match_mode === 'all' ? ' AND ' : ' OR ')}
                     </Text>
                   </Box>
-                  <Flex gap="1" style={{ flexShrink: 0 }}>
-                    <IconButton variant="ghost" size="1" onClick={() => setEditingFilter(filter)}>Edit</IconButton>
-                    <IconButton variant="ghost" size="1" color="red" onClick={() => deleteFilterMutation.mutate(filter.id)}>
+                  <Flex gap="2" align="center" style={{ flexShrink: 0 }}>
+                    <Button
+                      variant="ghost"
+                      size="1"
+                      onClick={() => setRunConfirm(filter)}
+                      loading={runningFilters.has(filter.id)}
+                      disabled={runningFilters.has(filter.id)}
+                      title="Apply this filter to the existing messages"
+                    >
+                      Run now
+                    </Button>
+                    <Button variant="ghost" size="1" onClick={() => setEditingFilter(filter)}>Edit</Button>
+                    <Button
+                      variant="ghost"
+                      size="1"
+                      color="red"
+                      onClick={() => handleDeleteFilter(filter)}
+                      loading={deleteFilterMutation.isPending && deleteFilterMutation.variables === filter.id}
+                    >
                       Delete
-                    </IconButton>
+                    </Button>
                   </Flex>
                 </Flex>
+                {deleteFilterMutation.isError && deleteFilterMutation.variables === filter.id && (
+                  <Text size="1" color="red" as="p" mt="1">
+                    Failed to delete: {deleteFilterMutation.error.message}
+                  </Text>
+                )}
               </Box>
             )
           })}
@@ -645,35 +785,42 @@ export default function SettingsPage() {
             <Spinner size="2" />
           ) : (
             <>
-              {prefs?.map((pref: NotificationPref) => (
-                <Box key={pref.mailbox_id} mb="4">
-                  <Text weight="medium" size="3">{pref.mailbox_name}</Text>
-                  <Separator size="4" my="2" />
-                  <Flex direction="column" gap="3">
-                    <Flex justify="between" align="center">
-                      <Box>
-                        <Text size="2" weight="medium">New mail notifications</Text>
-                        <Text size="1" color="gray">Get notified when new mail arrives</Text>
-                      </Box>
-                      <Switch
-                        checked={pref.notify_enabled}
-                        onCheckedChange={(checked) =>
-                          updatePrefMutation.mutate({ mailboxId: pref.mailbox_id, pref: { notify_enabled: checked, desktop_enabled: pref.desktop_enabled } })
-                        }
-                      />
-                    </Flex>
-                    <Flex justify="between" align="center">
-                      <Box>
-                        <Text size="2" weight="medium">Desktop notifications</Text>
-                        <Text size="1" color="gray">Browser desktop notifications (requires permission)</Text>
-                      </Box>
-                      <Switch
-                        checked={pref.desktop_enabled}
-                        disabled={!pref.notify_enabled}
-                        onCheckedChange={(checked) => handleDesktopToggle(pref, checked)}
-                      />
-                    </Flex>
-                  </Flex>
+              {groupPrefsByAccount(prefs ?? [], accounts).map((group) => (
+                <Box key={group.accountId} mb="4">
+                  {group.accountName && (
+                    <Heading size="3" mb="2">{group.accountName}</Heading>
+                  )}
+                  {group.prefs.map((pref: NotificationPref) => (
+                    <Box key={pref.mailbox_id} mb="4" pl={group.accountName ? '3' : '0'}>
+                      <Text weight="medium" size="3">{pref.mailbox_name}</Text>
+                      <Separator size="4" my="2" />
+                      <Flex direction="column" gap="3">
+                        <Flex justify="between" align="center">
+                          <Box>
+                            <Text size="2" weight="medium">New mail notifications</Text>
+                            <Text size="1" color="gray">Get notified when new mail arrives</Text>
+                          </Box>
+                          <Switch
+                            checked={pref.notify_enabled}
+                            onCheckedChange={(checked) =>
+                              updatePrefMutation.mutate({ mailboxId: pref.mailbox_id, pref: { notify_enabled: checked, desktop_enabled: pref.desktop_enabled } })
+                            }
+                          />
+                        </Flex>
+                        <Flex justify="between" align="center">
+                          <Box>
+                            <Text size="2" weight="medium">Desktop notifications</Text>
+                            <Text size="1" color="gray">Browser desktop notifications (requires permission)</Text>
+                          </Box>
+                          <Switch
+                            checked={pref.desktop_enabled}
+                            disabled={!pref.notify_enabled}
+                            onCheckedChange={(checked) => handleDesktopToggle(pref, checked)}
+                          />
+                        </Flex>
+                      </Flex>
+                    </Box>
+                  ))}
                 </Box>
               ))}
               {!prefs?.length && (
@@ -693,11 +840,46 @@ export default function SettingsPage() {
           onClose={() => setEditingSig(null)}
         />
       )}
+      <AlertDialog.Root open={runConfirm !== null} onOpenChange={(open) => !open && setRunConfirm(null)}>
+        <AlertDialog.Content maxWidth="460px">
+          <AlertDialog.Title>Run filter "{runConfirm?.name}"?</AlertDialog.Title>
+          <AlertDialog.Description size="2">
+            {runSources.length > 0 ? (
+              <>
+                Apply this filter to all existing messages in {runSources.join(', ')}?
+                Matching messages will be moved to{' '}
+                {runConfirm ? mailboxName(runConfirm.target_mailbox_id, mailboxNameByID) : ''}.
+                {runConfirm && !runConfirm.enabled && ' The filter is disabled, but it will still be applied once.'}
+              </>
+            ) : (
+              'This filter has no Mailbox condition, so there are no folders to apply it to.'
+            )}
+          </AlertDialog.Description>
+          <Flex gap="3" mt="4" justify="end">
+            <AlertDialog.Cancel>
+              <Button variant="soft" color="gray">Cancel</Button>
+            </AlertDialog.Cancel>
+            <AlertDialog.Action>
+              <Button
+                disabled={runSources.length === 0}
+                onClick={() => {
+                  if (runConfirm) void handleRunFilter(runConfirm)
+                  setRunConfirm(null)
+                }}
+              >
+                Run now
+              </Button>
+            </AlertDialog.Action>
+          </Flex>
+        </AlertDialog.Content>
+      </AlertDialog.Root>
+
       {editingFilter !== null && (
         <FilterDialog
           filter={editingFilter === 'new' ? null : editingFilter}
           accounts={accounts}
           mailboxesByAccount={mailboxesByAccount}
+          mailboxesLoading={mailboxesLoading}
           onClose={() => setEditingFilter(null)}
         />
       )}

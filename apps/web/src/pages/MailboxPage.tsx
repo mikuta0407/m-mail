@@ -4,10 +4,16 @@ import { Flex, Box, Text, IconButton } from '@radix-ui/themes'
 import MessageList from '../components/mailbox/MessageList'
 import MessageView from '../components/message/MessageView'
 import { useApp } from '../store/AppContext'
+import { readStorage, writeStorage } from '../utils/storage'
 
 function loadListWidth(): number {
-  const saved = parseFloat(localStorage.getItem('threePane.listWidth') ?? '')
+  const saved = parseFloat(readStorage('threePane.listWidth') ?? '')
   return isNaN(saved) ? 25 : Math.min(50, Math.max(15, saved))
+}
+
+function loadSplitPercent(): number {
+  const saved = parseFloat(readStorage('twoPaneSplit.listHeight') ?? '')
+  return isNaN(saved) ? 40 : Math.min(80, Math.max(15, saved))
 }
 
 export default function MailboxPage() {
@@ -17,10 +23,15 @@ export default function MailboxPage() {
 
   const selectedUid = uidParam ? parseInt(uidParam, 10) : null
 
-  // Page of the current mailbox; derived as 1 after switching to a different
-  // mailbox, so each folder visit starts at the first page.
-  const [pageState, setPageState] = useState({ mailboxId, page: 1 })
-  const page = pageState.mailboxId === mailboxId ? pageState.page : 1
+  // Page of the current mailbox. Reset to 1 whenever the mailbox changes
+  // (adjusted during render), so every folder visit - including returning to
+  // a folder visited before - starts at the first page.
+  const [page, setPage] = useState(1)
+  const [pageMailboxId, setPageMailboxId] = useState(mailboxId)
+  if (pageMailboxId !== mailboxId) {
+    setPageMailboxId(mailboxId)
+    setPage(1)
+  }
 
   // three-pane: draggable vertical divider (percent of total width)
   const [listWidthPct, setListWidthPct] = useState(loadListWidth)
@@ -33,7 +44,7 @@ export default function MailboxPage() {
     const pct = ((e.clientX - rect.left) / rect.width) * 100
     const clamped = Math.min(50, Math.max(15, pct))
     setListWidthPct(clamped)
-    localStorage.setItem('threePane.listWidth', String(clamped))
+    writeStorage('threePane.listWidth', String(clamped))
   }, [])
 
   const onVertMouseUp = useCallback(() => {
@@ -43,7 +54,7 @@ export default function MailboxPage() {
   }, [])
 
   // two-pane-split: draggable divider position (percent of total height)
-  const [splitPercent, setSplitPercent] = useState(40)
+  const [splitPercent, setSplitPercent] = useState(loadSplitPercent)
   const splitContainerRef = useRef<HTMLDivElement>(null)
   const isDraggingSplit = useRef(false)
 
@@ -51,7 +62,9 @@ export default function MailboxPage() {
     if (!isDraggingSplit.current || !splitContainerRef.current) return
     const rect = splitContainerRef.current.getBoundingClientRect()
     const pct = ((e.clientY - rect.top) / rect.height) * 100
-    setSplitPercent(Math.min(80, Math.max(15, pct)))
+    const clamped = Math.min(80, Math.max(15, pct))
+    setSplitPercent(clamped)
+    writeStorage('twoPaneSplit.listHeight', String(clamped))
   }, [])
 
   const onSplitMouseUp = useCallback(() => {
@@ -81,9 +94,7 @@ export default function MailboxPage() {
     navigate(`/mailbox/${accountId}/${mailboxId}`)
   }
 
-  function handlePageChange(p: number) {
-    setPageState({ mailboxId, page: p })
-  }
+  const handlePageChange = useCallback((p: number) => setPage(p), [])
 
   if (!mailboxId) {
     return (

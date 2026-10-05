@@ -19,11 +19,18 @@ export interface Account {
   created_at: string
 }
 
+export type MailboxRole = 'inbox' | 'drafts' | 'sent' | 'trash' | 'junk' | 'archive' | ''
+
 export interface Mailbox {
   id: string
   name: string
+  /** IMAP attributes, e.g. \\Noselect, \\Drafts. */
   attributes: string[]
   unread_count: number
+  /** Hierarchy delimiter ('' for a flat namespace). Missing on old servers. */
+  delimiter?: string
+  /** Special-use role resolved by the server. Missing on old servers. */
+  role?: MailboxRole
 }
 
 export interface EmailAddress {
@@ -108,6 +115,11 @@ export interface SendRequest {
   draft_mailbox_id?: string
   draft_uid?: number
   draft_uid_validity?: number
+  /** Message being replied to / forwarded; flagged \\Answered / $Forwarded after delivery. */
+  original_mailbox_id?: string
+  original_uid?: number
+  original_uid_validity?: number
+  original_action?: 'reply' | 'forward'
 }
 
 export interface SendResponse {
@@ -120,6 +132,10 @@ export interface OutboxItem {
   status: 'pending' | 'sending' | 'sent' | 'failed'
   error?: string
   retries: number
+  /** On failure: the message was saved to the Drafts folder. */
+  draft_saved?: boolean
+  /** Recipients the SMTP server refused (delivered to the rest). */
+  rejected_recipients?: string[]
 }
 
 export interface DraftRequest {
@@ -146,6 +162,8 @@ export interface DeleteMessageResponse {
 }
 
 export interface NotificationPref {
+  account_id?: string
+  account_name?: string
   mailbox_id: string
   mailbox_name: string
   notify_enabled: boolean

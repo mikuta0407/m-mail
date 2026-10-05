@@ -9,6 +9,8 @@ import { listAccounts } from '../api/accounts'
 import { listMailboxes } from '../api/mailboxes'
 import { searchMessages } from '../api/search'
 import type { SearchResultItem } from '../api/search'
+import type { Mailbox } from '../api/types'
+import { isNoselect, mailboxLeafName } from '../utils/mailbox'
 
 const SEARCH_PAGE_SIZE = 50
 
@@ -73,9 +75,17 @@ export default function SearchPage() {
     enabled: !!effectiveAccountId,
   })
 
+  // Folders of the searched account (may differ from the form's selection).
+  const resultAccountId = submitted?.account_id ?? ''
+  const { data: resultMailboxes = [] } = useQuery({
+    queryKey: ['mailboxes', resultAccountId],
+    queryFn: () => listMailboxes(resultAccountId),
+    enabled: !!resultAccountId,
+  })
+
   const hasQuery = submitted && (submitted.q || submitted.from || submitted.subject || submitted.to || submitted.since || submitted.before)
 
-  const { data: results, isLoading, isError } = useQuery({
+  const { data: results, isLoading, isError, error } = useQuery({
     queryKey: ['search', submitted],
     queryFn: () => searchMessages({
       accountId: submitted!.account_id,
@@ -208,7 +218,7 @@ export default function SearchPage() {
                       style={{ flex: 1, padding: '4px 8px', borderRadius: 'var(--radius-2)', border: '1px solid var(--gray-6)', background: 'var(--color-background)', color: 'var(--gray-12)', fontSize: 13 }}
                     >
                       <option value="">All folders</option>
-                      {mailboxes.map((mb) => (
+                      {mailboxes.filter((mb) => !isNoselect(mb)).map((mb) => (
                         <option key={mb.id} value={mb.id}>{mb.name}</option>
                       ))}
                     </select>
@@ -244,7 +254,9 @@ export default function SearchPage() {
           </Flex>
         )}
         {isError && (
-          <Text color="red" size="2">Search failed. Please try again.</Text>
+          <Text color="red" size="2">
+            Search failed: {error instanceof Error ? error.message : 'please try again.'}
+          </Text>
         )}
         {results && (
           <>
@@ -280,7 +292,12 @@ export default function SearchPage() {
             ) : (
               <Flex direction="column" gap="0">
                 {results.results.map((item) => (
-                  <ResultRow key={`${item.mailbox_id}-${item.uid}`} item={item} onClick={handleResultClick} />
+                  <ResultRow
+                    key={`${item.mailbox_id}-${item.uid}`}
+                    item={item}
+                    mailbox={resultMailboxes.find((m) => m.id === item.mailbox_id)}
+                    onClick={handleResultClick}
+                  />
                 ))}
               </Flex>
             )}
@@ -291,7 +308,12 @@ export default function SearchPage() {
   )
 }
 
-function ResultRow({ item, onClick }: { item: SearchResultItem; onClick: (item: SearchResultItem) => void }) {
+function ResultRow({ item, mailbox, onClick }: {
+  item: SearchResultItem
+  /** The result's folder, for its hierarchy delimiter (when loaded). */
+  mailbox?: Mailbox
+  onClick: (item: SearchResultItem) => void
+}) {
   const [hovered, setHovered] = useState(false)
 
   return (
@@ -319,7 +341,7 @@ function ResultRow({ item, onClick }: { item: SearchResultItem; onClick: (item: 
               {item.from[0]?.name || item.from[0]?.address || '(unknown)'}
             </Text>
             <Badge color="gray" size="1" variant="soft" style={{ flexShrink: 0 }}>
-              {item.mailbox_name.split('/').pop()}
+              {mailbox ? mailboxLeafName(mailbox) : item.mailbox_name}
             </Badge>
           </Flex>
           <Text

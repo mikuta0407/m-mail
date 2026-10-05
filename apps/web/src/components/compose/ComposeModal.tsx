@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useId } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import {
   Box,
   Flex,
@@ -16,31 +16,77 @@ import { listAccounts } from '../../api/accounts'
 import { listSignatures } from '../../api/signatures'
 import { useApp, type ComposeMode } from '../../store/AppContext'
 import { useMailboxErrorHandler } from '../../hooks/useMessageActions'
+import { APIError, isAPIError } from '../../api/client'
+import { splitAddrs } from '../../utils/addresses'
 import type { Account, DraftRequest, DraftResponse, SendRequest } from '../../api/types'
 
 const DRAFT_INTERVAL_MS = 30_000
-const OUTBOX_POLL_INTERVAL_MS = 3_000
-const OUTBOX_POLL_ATTEMPTS = 20
+// Outbox polling: the server retries delivery with backoff, which can take
+// minutes. Poll with backoff too, and give up (telling the user) at the cap.
+const OUTBOX_POLL_FIRST_MS = 2_000
+const OUTBOX_POLL_MAX_MS = 30_000
+const OUTBOX_POLL_TOTAL_MS = 15 * 60_000
+const OUTBOX_POLL_MAX_ERRORS = 5
+const OUTBOX_DRAFT_SAVE_CHECKS = 5
+const NOT_DRAFTS_MAILBOX = 'NOT_DRAFTS_MAILBOX'
 
 type AddToast = (title: string, body: string) => void
 
-async function watchOutbox(id: string, addToast: AddToast) {
-  for (let attempt = 0; attempt < OUTBOX_POLL_ATTEMPTS; attempt += 1) {
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function watchOutbox(id: string, addToast: AddToast, queryClient: QueryClient) {
+  const started = Date.now()
+  let delay = OUTBOX_POLL_FIRST_MS
+  let errors = 0
+  while (Date.now() - started < OUTBOX_POLL_TOTAL_MS) {
+    await sleep(delay)
+    delay = Math.min(Math.round(delay * 1.5), OUTBOX_POLL_MAX_MS)
+    let item
     try {
-      const item = await getOutboxItem(id)
-      if (item.status === 'sent') {
-        addToast('Message sent', 'The queued message was delivered.')
-        return
+      item = await getOutboxItem(id)
+      errors = 0
+    } catch (err) {
+      // The outbox entry is gone (or we are logged out): nothing to watch.
+      if (err instanceof APIError && (err.status === 404 || err.status === 401)) return
+      errors += 1
+      if (errors >= OUTBOX_POLL_MAX_ERRORS) break
+      continue
+    }
+    if (item.status === 'sent') {
+      // Sent gets the new copy, Drafts loses the draft.
+      queryClient.invalidateQueries({ queryKey: ['messages'] })
+      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      addToast('Message sent', 'The queued message was delivered.')
+      const rejected = item.rejected_recipients ?? []
+      if (rejected.length > 0) {
+        addToast('Some recipients were rejected', `Not delivered to: ${rejected.join(', ')}`)
       }
-      if (item.status === 'failed') {
-        addToast('Message failed', item.error || 'The queued message could not be delivered.')
-        return
-      }
-    } catch {
       return
     }
-    await new Promise((resolve) => setTimeout(resolve, OUTBOX_POLL_INTERVAL_MS))
+    if (item.status === 'failed') {
+      // The server saves the message to Drafts asynchronously after the
+      // failure: give it a moment before reporting.
+      for (let i = 0; !item.draft_saved && i < OUTBOX_DRAFT_SAVE_CHECKS; i++) {
+        await sleep(OUTBOX_POLL_FIRST_MS)
+        try {
+          item = await getOutboxItem(id)
+        } catch {
+          break
+        }
+      }
+      if (item.draft_saved) {
+        queryClient.invalidateQueries({ queryKey: ['messages'] })
+        queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      }
+      const reason = item.error || 'The queued message could not be delivered.'
+      addToast(
+        'Message failed',
+        item.draft_saved ? `${reason} The message was saved to Drafts.` : reason,
+      )
+      return
+    }
   }
+  addToast('Message still queued', 'Delivery is taking longer than usual. Check the Sent folder later.')
 }
 
 const TITLES: Record<ComposeMode, string> = {
@@ -49,10 +95,6 @@ const TITLES: Record<ComposeMode, string> = {
   replyAll: 'Reply all',
   forward: 'Forward',
   draft: 'Edit Draft',
-}
-
-function splitAddrs(s: string): string[] {
-  return s.split(',').map((a) => a.trim()).filter(Boolean)
 }
 
 interface FormValues {
@@ -83,7 +125,7 @@ interface DraftRef {
 }
 
 export default function ComposeModal() {
-  const { compose, closeCompose, addToast } = useApp()
+  const { compose, closeCompose, addToast, registerComposeGuard } = useApp()
   const { handleStale } = useMailboxErrorHandler()
   const queryClient = useQueryClient()
   const titleId = useId()
@@ -137,6 +179,12 @@ export default function ComposeModal() {
   const savingRef = useRef<Promise<unknown> | null>(null)
   // Set once the modal is sending, discarding or closing: no more autosaves.
   const doneRef = useRef(false)
+  // False once this window was unmounted (e.g. replaced by another compose):
+  // late async completions must not close the window that replaced it.
+  const mountedRef = useRef(true)
+  const closeSelf = useCallback(() => {
+    if (mountedRef.current) closeCompose()
+  }, [closeCompose])
 
   // Keep a ref to current form values to use inside interval (avoids stale closure)
   const formRef = useRef({ accountId, to, cc, bcc, subject, bodyText, baseBody })
@@ -216,8 +264,10 @@ export default function ComposeModal() {
         try {
           res = await updateDraft(prev.mailboxId, prev.uid, req, prev.uidValidity)
         } catch (err) {
-          // The Drafts folder was reset, so the old uid is gone: save anew.
-          if (!handleStale(err, prev.mailboxId)) throw err
+          // Save anew when the old copy can't be replaced: it is not in a
+          // Drafts folder (NOT_DRAFTS_MAILBOX; the original is left alone),
+          // or the Drafts folder was reset so the old uid is gone.
+          if (!isAPIError(err, NOT_DRAFTS_MAILBOX) && !handleStale(err, prev.mailboxId)) throw err
         }
       }
       if (!res) {
@@ -263,6 +313,53 @@ export default function ComposeModal() {
     return () => clearInterval(interval)
   }, [saveDraft])
 
+  // Another compose window is about to replace this one: save the work
+  // first. If saving fails, only a confirmed discard lets it be replaced.
+  useEffect(() => registerComposeGuard(async () => {
+    if (doneRef.current) return true
+    try {
+      await saveDraft()
+      doneRef.current = true
+      return true
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      if (confirm(`The message being written could not be saved as a draft (${reason}).\n\nDiscard it and continue?`)) {
+        doneRef.current = true
+        return true
+      }
+      setError(`Failed to save draft: ${reason}`)
+      return false
+    }
+  }), [registerComposeGuard, saveDraft])
+
+  // Unmounted without send / discard / close (e.g. leaving the app shell):
+  // save what was typed rather than dropping it silently.
+  const saveDraftRef = useRef(saveDraft)
+  useEffect(() => {
+    saveDraftRef.current = saveDraft
+  }, [saveDraft])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (doneRef.current) return
+      saveDraftRef.current().then(
+        (saved) => { if (saved) addToast('Draft saved', 'The unsent message was saved to Drafts.') },
+        (err: unknown) => addToast('Draft not saved', err instanceof Error ? err.message : String(err)),
+      )
+    }
+  }, [addToast])
+
+  // Warn before the page unloads with unsaved changes.
+  useEffect(() => {
+    function onBeforeUnload(e: BeforeUnloadEvent) {
+      if (doneRef.current) return
+      if (snapshot(formRef.current) !== (lastSavedRef.current ?? initialSnapshot)) e.preventDefault()
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [initialSnapshot])
+
   /** Stop autosaving and wait for any save that is still in flight. */
   async function finishSaving() {
     doneRef.current = true
@@ -270,16 +367,33 @@ export default function ComposeModal() {
   }
 
   const sendMutation = useMutation({
-    mutationFn: (req: SendRequest) => sendMessage(req),
+    mutationFn: async (req: SendRequest) => {
+      try {
+        return await sendMessage(req)
+      } catch (err) {
+        // The draft reference isn't in a Drafts folder, so the server won't
+        // delete it with the send: send without it.
+        if (req.draft_mailbox_id && isAPIError(err, NOT_DRAFTS_MAILBOX)) {
+          draftRef.current = null
+          return sendMessage({ ...req, draft_mailbox_id: undefined, draft_uid: undefined, draft_uid_validity: undefined })
+        }
+        throw err
+      }
+    },
     onSuccess: (res, req) => {
       addToast('Message queued', 'm-mail will send it from the outbox.')
-      void watchOutbox(res.outbox_id, addToast)
+      void watchOutbox(res.outbox_id, addToast, queryClient)
       if (req.draft_mailbox_id) {
         queryClient.invalidateQueries({ queryKey: ['messages', req.draft_mailbox_id] })
       }
-      closeCompose()
+      closeSelf()
     },
     onError: (err: Error) => {
+      if (!mountedRef.current) {
+        // This window was already replaced: report it some other way.
+        addToast('Message not sent', err.message)
+        return
+      }
       doneRef.current = false
       sendingRef.current = false
       setSending(false)
@@ -328,6 +442,10 @@ export default function ComposeModal() {
       draft_mailbox_id: draftRef.current?.mailboxId,
       draft_uid: draftRef.current?.uid,
       draft_uid_validity: draftRef.current?.uidValidity,
+      original_mailbox_id: compose.original?.mailboxId,
+      original_uid: compose.original?.uid,
+      original_uid_validity: compose.original?.uidValidity,
+      original_action: compose.original?.action,
     })
   }
 
@@ -350,7 +468,7 @@ export default function ComposeModal() {
         () => {},
       )
     }
-    closeCompose()
+    closeSelf()
   }
 
   async function handleClose() {
@@ -366,7 +484,7 @@ export default function ComposeModal() {
       setError(`Failed to save draft: ${err instanceof Error ? err.message : String(err)}`)
       return
     }
-    closeCompose()
+    closeSelf()
   }
 
   // Escape behaves like the close button (save draft, then close). Escapes

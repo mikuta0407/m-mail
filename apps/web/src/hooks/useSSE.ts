@@ -1,9 +1,13 @@
 import { useEffect, useRef } from 'react'
+import { matchPath, useLocation, useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { useApp } from '../store/AppContext'
 import { getMe } from '../api/auth'
 import { APIError } from '../api/client'
-import type { NotificationPref } from '../api/types'
+import { listMailboxes } from '../api/mailboxes'
+import type { Mailbox, NotificationPref } from '../api/types'
+import { applyFlagsToCache, cachedSeen } from '../utils/messageCache'
+import { findInbox } from '../utils/mailbox'
 
 interface MailNewData {
   account_id: string
@@ -21,9 +25,12 @@ interface FlagsUpdatedData {
 }
 
 interface MailMovedData {
+  account_id?: string
   source_mailbox_id: string
   target_mailbox_id: string
+  /** 0 for a bulk move (filter run) of count messages. */
   uid: number
+  count?: number
 }
 
 interface SyncStatusData {
@@ -34,7 +41,10 @@ interface SyncStatusData {
 
 // Event names sent by the server (internal/notify/sse.go). The server only
 // sends named events, so there is no generic onmessage handler.
-const EVENT_TYPES = ['mail.new', 'mail.moved', 'unread.count', 'flags.updated', 'sync.status', 'mailbox.reset', 'resync'] as const
+const EVENT_TYPES = [
+  'mail.new', 'mail.moved', 'unread.count', 'flags.updated', 'sync.status',
+  'mailbox.reset', 'mailboxes.changed', 'resync',
+] as const
 
 interface SSEEvent {
   type: (typeof EVENT_TYPES)[number]
@@ -51,6 +61,13 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
   useEffect(() => {
     notifPrefsRef.current = notifPrefs
   }, [notifPrefs])
+  // Latest route, read by event handlers without reconnecting.
+  const { pathname } = useLocation()
+  const navigate = useNavigate()
+  const routeRef = useRef({ pathname, navigate })
+  useEffect(() => {
+    routeRef.current = { pathname, navigate }
+  })
 
   useEffect(() => {
     if (!enabled) return
@@ -145,17 +162,34 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
         }
         case 'flags.updated': {
           const data = event.data as FlagsUpdatedData
+          if (!data.uid) {
+            // uid 0: the whole mailbox changed (mark-all-read).
+            queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
+            queryClient.invalidateQueries({ queryKey: ['message', data.mailbox_id] })
+            queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+            break
+          }
+          // Patch the cached flags instead of refetching the message body.
+          const wasSeen = cachedSeen(queryClient, data.mailbox_id, data.uid)
+          applyFlagsToCache(queryClient, data.mailbox_id, data.uid, data.flags)
           queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
-          queryClient.invalidateQueries({
-            queryKey: ['message', data.mailbox_id, data.uid],
-          })
+          // Unread badges: the server also sends unread.count after its own
+          // flag changes; refresh here only when \Seen (possibly) changed.
+          if (wasSeen !== data.flags.includes('\\Seen')) {
+            queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+          }
           break
         }
         case 'mail.moved': {
           const data = event.data as MailMovedData
           queryClient.invalidateQueries({ queryKey: ['messages', data.source_mailbox_id] })
           queryClient.invalidateQueries({ queryKey: ['messages', data.target_mailbox_id] })
-          queryClient.invalidateQueries({ queryKey: ['message', data.source_mailbox_id, data.uid] })
+          if (data.uid) {
+            queryClient.invalidateQueries({ queryKey: ['message', data.source_mailbox_id, data.uid] })
+          } else {
+            // Bulk move: which uids left is unknown, recheck any cached message.
+            queryClient.invalidateQueries({ queryKey: ['message', data.source_mailbox_id] })
+          }
           queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
           break
         }
@@ -182,11 +216,47 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
           break
         }
+        case 'mailboxes.changed': {
+          // Folders were created / deleted / renamed on the server.
+          const data = event.data as { account_id: string }
+          void handleMailboxesChanged(data.account_id)
+          break
+        }
         case 'resync': {
           // The server dropped events for us (slow consumer): refetch everything.
           queryClient.invalidateQueries()
           break
         }
+      }
+    }
+
+    async function handleMailboxesChanged(accountId: string) {
+      const before = queryClient.getQueryData<Mailbox[]>(['mailboxes', accountId])
+      let after: Mailbox[]
+      try {
+        after = await queryClient.fetchQuery({
+          queryKey: ['mailboxes', accountId],
+          queryFn: () => listMailboxes(accountId),
+          staleTime: 0,
+        })
+      } catch {
+        return
+      }
+      const present = new Set(after.map((m) => m.id))
+      // Drop everything cached for folders that vanished.
+      for (const mb of before ?? []) {
+        if (present.has(mb.id)) continue
+        queryClient.removeQueries({ queryKey: ['messages', mb.id] })
+        queryClient.removeQueries({ queryKey: ['message', mb.id] })
+      }
+      queryClient.invalidateQueries({ queryKey: ['notification-prefs'] })
+      // The open folder is gone: go to the account's INBOX.
+      const { pathname: path, navigate: nav } = routeRef.current
+      const m = matchPath('/mailbox/:accountId/:mailboxId/*', path)
+      if (m?.params.accountId === accountId && m.params.mailboxId && !present.has(m.params.mailboxId)) {
+        const inbox = findInbox(after)
+        nav(inbox ? `/mailbox/${accountId}/${inbox.id}` : '/accounts', { replace: true })
+        addToast('Folder removed', 'The open folder no longer exists on the server.')
       }
     }
 

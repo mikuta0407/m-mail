@@ -37,8 +37,8 @@ export function listMessages(
   return apiFetch(`/api/mailboxes/${mailboxID}/messages${qs ? `?${qs}` : ''}`)
 }
 
-export function getMessage(mailboxID: string, uid: number): Promise<MessageDetail> {
-  return apiFetch(`/api/mailboxes/${mailboxID}/messages/${uid}`)
+export function getMessage(mailboxID: string, uid: number, uidValidity?: number): Promise<MessageDetail> {
+  return apiFetch(withUidValidity(`/api/mailboxes/${mailboxID}/messages/${uid}`, uidValidity))
 }
 
 export function updateFlags(
@@ -53,12 +53,12 @@ export function updateFlags(
   })
 }
 
-export function attachmentURL(mailboxID: string, uid: number, partID: string): string {
-  return `/api/mailboxes/${mailboxID}/messages/${uid}/attachments/${partID}`
+export function attachmentURL(mailboxID: string, uid: number, partID: string, uidValidity?: number): string {
+  return withUidValidity(`/api/mailboxes/${mailboxID}/messages/${uid}/attachments/${partID}`, uidValidity)
 }
 
-export function inlineURL(mailboxID: string, uid: number, cid: string): string {
-  return `/api/mailboxes/${mailboxID}/messages/${uid}/inline/${encodeURIComponent(cid)}`
+export function inlineURL(mailboxID: string, uid: number, cid: string, uidValidity?: number): string {
+  return withUidValidity(`/api/mailboxes/${mailboxID}/messages/${uid}/inline/${encodeURIComponent(cid)}`, uidValidity)
 }
 
 export function moveMessage(
@@ -97,10 +97,10 @@ export function markAllRead(mailboxID: string): Promise<void> {
   return apiFetch(`/api/mailboxes/${mailboxID}/mark-all-read`, { method: 'POST' })
 }
 
-export function rawURL(mailboxID: string, uid: number): string {
-  return `/api/mailboxes/${mailboxID}/messages/${uid}/raw`
+export function rawURL(mailboxID: string, uid: number, uidValidity?: number): string {
+  return withUidValidity(`/api/mailboxes/${mailboxID}/messages/${uid}/raw`, uidValidity)
 }
 
-export function sourceURL(mailboxID: string, uid: number): string {
-  return `/api/mailboxes/${mailboxID}/messages/${uid}/raw?source=1`
+export function sourceURL(mailboxID: string, uid: number, uidValidity?: number): string {
+  return withUidValidity(`/api/mailboxes/${mailboxID}/messages/${uid}/raw`, uidValidity, { source: '1' })
 }

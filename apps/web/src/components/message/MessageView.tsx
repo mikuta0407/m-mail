@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Flex,
@@ -15,11 +16,12 @@ import {
 import { getMessage, updateFlags, attachmentURL, inlineURL, rawURL, sourceURL } from '../../api/messages'
 import { listAccounts } from '../../api/accounts'
 import { listMailboxes } from '../../api/mailboxes'
-import { handleUnauthorized } from '../../api/client'
+import { handleUnauthorized, isAPIError } from '../../api/client'
 import { useApp } from '../../store/AppContext'
 import { useMailboxErrorHandler } from '../../hooks/useMessageActions'
 import { messageText } from '../../utils/htmlToText'
 import { draftComposeOptions, isDraftsMailbox } from '../../utils/drafts'
+import { afterFlagsChanged, cachedUidValidity } from '../../utils/messageCache'
 import type { Attachment, EmailAddress, MessageDetail } from '../../api/types'
 
 interface Props {
@@ -99,7 +101,7 @@ const REMOTE_CSS_URL = /url\(\s*(['"]?)\s*(https?:)?\/\/[^)]*\)/gi
  */
 function prepareMessageHTML(
   html: string,
-  opts: { blockRemote: boolean; mailboxId: string; uid: number },
+  opts: { blockRemote: boolean; mailboxId: string; uid: number; uidValidity?: number },
 ): string {
   // DOMParser documents are inert: nothing is fetched while we edit.
   const doc = new DOMParser().parseFromString(html, 'text/html')
@@ -108,7 +110,7 @@ function prepareMessageHTML(
     const src = img.getAttribute('src') ?? ''
     if (src.toLowerCase().startsWith('cid:')) {
       const cid = normalizeCID(src)
-      if (cid) img.setAttribute('src', inlineURL(opts.mailboxId, opts.uid, cid))
+      if (cid) img.setAttribute('src', inlineURL(opts.mailboxId, opts.uid, cid, opts.uidValidity))
     } else if (opts.blockRemote && REMOTE_URL.test(src)) {
       img.removeAttribute('src')
     }
@@ -167,10 +169,22 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   // Reset per message: MailboxPage keys this component by mailbox + uid.
   const [imagesAllowed, setImagesAllowed] = useState(false)
 
-  const { data: msg, isLoading, isError } = useQuery({
+  const navigate = useNavigate()
+
+  const { data: msg, isLoading, isError, error } = useQuery({
     queryKey: ['message', mailboxId, uid],
-    queryFn: () => getMessage(mailboxId, uid),
+    // The list / search result this was opened from knows the UIDVALIDITY,
+    // so a uid from a since-reset mailbox is refused instead of misread.
+    queryFn: () => getMessage(mailboxId, uid, cachedUidValidity(queryClient, mailboxId)),
   })
+
+  // The mailbox was reset: the uid in the URL means nothing any more.
+  useEffect(() => {
+    if (isAPIError(error, 'UIDVALIDITY_CHANGED')) {
+      handleStale(error, mailboxId)
+      navigate(`/mailbox/${accountId}/${mailboxId}`, { replace: true })
+    }
+  }, [error, handleStale, mailboxId, accountId, navigate])
 
   const { data: accounts } = useQuery({
     queryKey: ['accounts'],
@@ -186,25 +200,28 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
 
   const blockRemote = blockRemoteImages && !imagesAllowed
   const htmlBody = msg?.html_body
+  const msgUidValidity = msg?.uid_validity
   const srcDoc = useMemo(
-    () => (htmlBody ? prepareMessageHTML(htmlBody, { blockRemote, mailboxId, uid }) : ''),
-    [htmlBody, blockRemote, mailboxId, uid],
+    () => (htmlBody ? prepareMessageHTML(htmlBody, { blockRemote, mailboxId, uid, uidValidity: msgUidValidity }) : ''),
+    [htmlBody, blockRemote, mailboxId, uid, msgUidValidity],
   )
 
-  const markReadMutation = useMutation({
+  const { mutate: markRead } = useMutation({
     mutationFn: (uidValidity: number) => updateFlags(mailboxId, uid, { add: ['\\Seen'] }, uidValidity),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
-      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
-    },
+    onSuccess: (res) => afterFlagsChanged(queryClient, mailboxId, uid, res.flags),
     onError: (err) => { handleStale(err, mailboxId) },
   })
 
+  // Mark read once per open (this component is keyed by mailbox + uid),
+  // whenever the data says unseen: a cached copy may say seen while the
+  // refetch reveals the message was marked unread meanwhile.
+  const markedReadRef = useRef(false)
+  const isUnseen = !!msg && !msg.flags.includes('\\Seen')
   useEffect(() => {
-    if (msg && !msg.flags.includes('\\Seen')) {
-      markReadMutation.mutate(msg.uid_validity)
-    }
-  }, [msg?.uid]) // eslint-disable-line react-hooks/exhaustive-deps
+    if (!isUnseen || markedReadRef.current || msgUidValidity === undefined) return
+    markedReadRef.current = true
+    markRead(msgUidValidity)
+  }, [isUnseen, msgUidValidity, markRead])
 
   if (isLoading) {
     return (
@@ -226,9 +243,10 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     if (!msg) return
     const fromAddr = msg.from?.[0]?.address ?? ''
     const replyToAddr = msg.reply_to?.[0]?.address ?? fromAddr
-    openCompose({
+    void openCompose({
       accountId,
       mode: 'reply',
+      original: { mailboxId, uid, uidValidity: msg.uid_validity, action: 'reply' },
       replyTo: {
         messageId: msg.message_id ?? '',
         ...replyThreading(msg),
@@ -243,9 +261,10 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     if (!msg) return
     // A forward starts a new conversation: no In-Reply-To. References keeps
     // the link to the original so clients can still relate the two.
-    openCompose({
+    void openCompose({
       accountId,
       mode: 'forward',
+      original: { mailboxId, uid, uidValidity: msg.uid_validity, action: 'forward' },
       replyTo: {
         messageId: msg.message_id ?? '',
         inReplyTo: '',
@@ -288,9 +307,10 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     const ccList = dedupe((msg.cc ?? []).map((a) => a.address).filter(notSelf))
       .filter((a) => !toKeys.has(a.toLowerCase()))
 
-    openCompose({
+    void openCompose({
       accountId,
       mode: 'replyAll',
+      original: { mailboxId, uid, uidValidity: msg.uid_validity, action: 'reply' },
       replyTo: {
         messageId: msg.message_id ?? '',
         ...replyThreading(msg),
@@ -303,7 +323,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   }
 
   async function handleShowSource() {
-    const url = sourceURL(mailboxId, uid)
+    const url = sourceURL(mailboxId, uid, msg?.uid_validity)
     try {
       const res = await fetch(url)
       if (res.status === 401 && handleUnauthorized(url)) return
@@ -328,10 +348,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
       ? updateFlags(mailboxId, uid, { remove: ['\\Flagged'] }, uidValidity)
       : updateFlags(mailboxId, uid, { add: ['\\Flagged'] }, uidValidity)
     op.then(
-      () => {
-        queryClient.invalidateQueries({ queryKey: ['message', mailboxId, uid] })
-        queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
-      },
+      (res) => afterFlagsChanged(queryClient, mailboxId, uid, res.flags),
       (err: unknown) => reportError(err, mailboxId, 'Failed to update flag'),
     )
   }
@@ -349,14 +366,14 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
               ★
             </IconButton>
             {isDraft && (
-              <Button size="2" onClick={() => openCompose(draftComposeOptions(msg, accountId, mailboxId))}>
+              <Button size="2" onClick={() => void openCompose(draftComposeOptions(msg, accountId, mailboxId))}>
                 Edit draft
               </Button>
             )}
             <Button size="2" variant="soft" onClick={handleReply}>Reply</Button>
             <Button size="2" variant="soft" onClick={handleReplyAll}>Reply All</Button>
             <Button size="2" variant="soft" onClick={handleForward}>Forward</Button>
-            <a href={rawURL(mailboxId, uid)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none' }}>
+            <a href={rawURL(mailboxId, uid, msg.uid_validity)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none' }}>
               <Button size="2" variant="soft" color="gray" asChild>
                 <span>⬇ eml</span>
               </Button>
@@ -393,7 +410,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
             {msg.attachments.map((att) => (
               <a
                 key={att.part_id}
-                href={attachmentURL(mailboxId, uid, att.part_id)}
+                href={attachmentURL(mailboxId, uid, att.part_id, msg.uid_validity)}
                 download={att.filename}
                 style={{ textDecoration: 'none' }}
               >

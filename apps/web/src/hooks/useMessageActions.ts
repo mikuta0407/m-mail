@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { matchPath, useLocation, useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { useApp } from '../store/AppContext'
@@ -62,7 +62,13 @@ function useAfterRemoval() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const { clearChecked } = useApp()
+  // The open message when the (async) operation completes, not when it
+  // started: the user may have opened another message meanwhile.
   const open = useOpenMessage()
+  const openRef = useRef(open)
+  useEffect(() => {
+    openRef.current = open
+  })
 
   return useCallback((t: BulkTarget, removed: number[], otherMailboxId?: string) => {
     queryClient.invalidateQueries({ queryKey: ['messages', t.mailboxId] })
@@ -72,10 +78,11 @@ function useAfterRemoval() {
       queryClient.removeQueries({ queryKey: ['message', t.mailboxId, uid] })
     }
     clearChecked(t.mailboxId)
-    if (open && open.mailboxId === t.mailboxId && removed.includes(open.uid)) {
+    const current = openRef.current
+    if (current && current.mailboxId === t.mailboxId && removed.includes(current.uid)) {
       navigate(`/mailbox/${t.accountId}/${t.mailboxId}`)
     }
-  }, [queryClient, navigate, clearChecked, open])
+  }, [queryClient, navigate, clearChecked])
 }
 
 function countLabel(n: number): string {

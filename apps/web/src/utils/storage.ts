@@ -1,0 +1,16 @@
+/** localStorage access that tolerates storage being unavailable (private mode, quota, blocked). */
+export function readStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+export function writeStorage(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    // keep the in-memory value only
+  }
+}

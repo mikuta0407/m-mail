@@ -76,8 +76,15 @@ export default function AppShell() {
       const uid = data.uid as number
       const sourceMailboxId = data.mailboxId as string
       const targetMailboxId = String(over.id)
-      // Only move if dropped on a different mailbox (not another message)
-      if (targetMailboxId && targetMailboxId !== sourceMailboxId && !targetMailboxId.startsWith('msg-')) {
+      const target = over.data.current
+      // Only move when dropped on a different folder of the same account
+      // (the server refuses cross-account moves) that can hold messages.
+      const validTarget =
+        target?.type === 'folder' &&
+        target.accountId === data.accountId &&
+        target.selectable !== false &&
+        targetMailboxId !== sourceMailboxId
+      if (validTarget) {
         const checked = checkedUids.get(sourceMailboxId)
         const uids = checked && checked.has(uid) && checked.size > 1
           ? Array.from(checked)
