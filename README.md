@@ -24,9 +24,9 @@ As of 2026-06-18:
 - Encrypted IMAP/SMTP secrets using AES-256-GCM
 - IMAP mailbox discovery and cached unread counts
 - Message list, message detail, flag updates, mark-all-read, folder sync
-- Server-side message sorting by date/from/subject
+- Server-side message sorting by date/from/subject (`UID SORT` when the server supports it)
 - IMAP search across one mailbox or all account mailboxes
-- Automatic mail filters with source mailbox scoping, AND/OR condition matching, and IMAP move actions
+- Automatic mail filters with source mailbox scoping, AND/OR condition matching, IMAP move actions, and on-demand runs over existing mail
 - HTML email sanitization with bluemonday
 - Attachment download with safe content headers
 - Raw `.eml` download and message source view
@@ -227,6 +227,18 @@ For the current MVP these remain local preferences rather than server-side setti
 
 - Default signatures are inserted automatically for new messages only.
 - Replies and forwards preserve the quoted content without auto-inserting the default signature; users can add signatures manually if needed.
+- Once a reply or forward is delivered, the original message is flagged `\Answered` / `$Forwarded`.
+- Opening another compose window saves the current one as a draft first (and asks before discarding it if saving fails).
+- Recipients are separated by commas or semicolons; quoted display names such as `"Doe, John" <j@example.com>` are kept intact.
+- If the SMTP server rejects some recipients, the message is still delivered to the others and the rejected addresses are reported.
+- A message that fails permanently is saved to the Drafts folder unless its original draft still exists.
+
+## Mailbox Sync
+
+- The folder list is synced with IMAP LIST when an account starts and every 5 minutes afterwards; folders removed on the server are deleted from the database (an access to a vanished folder triggers an immediate resync).
+- Folders with notifications enabled are watched with IMAP IDLE, at most 5 IDLE connections per account (6 including the operation connection, below Dovecot's default limit of 10). Filters for other folders run on a 1-minute poll.
+- `\Noselect` folders cannot be opened or used as move targets.
+- On servers without SORT (e.g. Gmail), the first date/from/subject sort of a large folder fetches every envelope; later sorts use a cache.
 
 ## Mail Filters
 
@@ -234,7 +246,12 @@ For the current MVP these remain local preferences rather than server-side setti
 - Each filter has one or more source mailbox conditions, one target mailbox, and up to 64 total conditions.
 - Conditions can match `from`, `to`, `Subject`, arbitrary header name/value pairs, and source mailboxes.
 - A filter can require all non-mailbox conditions to match, or any non-mailbox condition to match.
+- The `to` condition matches the To header only (not Cc).
 - Matching messages are moved with the IMAP move path. The UI receives SSE updates for both source and target folders so message lists and unread counts refresh after the move.
+- Filters apply automatically to new mail. Mail that arrived while m-mail was stopped is caught up from the last processed position after a restart (without desktop notifications). A message whose move failed is retried on the next pass.
+- "Run now" on a filter applies it to all existing messages in its source mailboxes (disabled filters can be run too).
+- Enabled filters that would move messages around in a loop (e.g. INBOX → X and X → INBOX) are rejected on save.
+- If a source mailbox disappears from the server, that condition is removed and the filter is disabled; filters whose target disappears are deleted.
 
 ## Non-Goals For The Current MVP
 
