@@ -380,6 +380,24 @@ func TestSendRecordsOriginalAndOutboxGetShape(t *testing.T) {
 	if rr, ok := got["rejected_recipients"].([]any); !ok || len(rr) != 0 {
 		t.Fatalf("rejected_recipients = %#v, want []", got["rejected_recipients"])
 	}
+	if d, ok := got["delivered_to"].([]any); !ok || len(d) != 0 {
+		t.Fatalf("delivered_to = %#v, want []", got["delivered_to"])
+	}
+	if p, ok := got["pending_recipients"].([]any); !ok || len(p) != 1 || p[0] != "x@example.com" {
+		t.Fatalf("pending_recipients = %#v", got["pending_recipients"])
+	}
+	if got["post_delivery_done"] != false {
+		t.Fatalf("post_delivery_done = %v before delivery", got["post_delivery_done"])
+	}
+
+	// A source draft that cannot be read (here: IMAP unavailable, or not
+	// the user's) leaves the message without an original.
+	res = send(`{"account_id":"` + myAcc.ID + `","to":["x@example.com"],"subject":"re","body_text":"b",
+		"source_draft":{"mailbox_id":"` + otherInbox.ID + `","uid":3}}`)
+	item, _ = database.GetOutboxItem(ctx, me.ID, res["outbox_id"].(string))
+	if item.Original.MailboxID != "" {
+		t.Fatalf("original from an unreadable source draft: %+v", item.Original)
+	}
 }
 
 // A draft with incomplete recipients keeps exactly what was typed: valid
@@ -495,5 +513,24 @@ func TestSendRejectsDraftOutsideDrafts(t *testing.T) {
 	item, err := database.GetOutboxItem(ctx, user.ID, out["outbox_id"].(string))
 	if err != nil || item.DraftMailboxID != drafts.ID || item.DraftUID != 4 {
 		t.Fatalf("draft not recorded: %+v %v", item, err)
+	}
+
+	// A draft whose UID is unknown and cannot be found yet (server without
+	// UIDPLUS) is recorded by Message-ID, for the worker to delete it.
+	body := `{"account_id":"` + acc.ID + `","to":["x@example.com"],"subject":"s","body_text":"b",
+		"draft_mailbox_id":"` + drafts.ID + `","draft_uid":0,"draft_message_id":"<d1@example.com>"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/send", strings.NewReader(body))
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rec = httptest.NewRecorder()
+	h.SendMessage(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("draft by Message-ID: %d %s", rec.Code, rec.Body)
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	item, err = database.GetOutboxItem(ctx, user.ID, out["outbox_id"].(string))
+	if err != nil || item.DraftMailboxID != drafts.ID || item.DraftUID != 0 || item.DraftMessageID != "<d1@example.com>" {
+		t.Fatalf("draft by Message-ID not recorded: %+v %v", item, err)
 	}
 }

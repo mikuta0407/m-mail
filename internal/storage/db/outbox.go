@@ -27,7 +27,10 @@ type OutboxItem struct {
 	// Post-delivery work (see migration 00008).
 	SentCopyPending bool   `json:"-"` // Sent-folder APPEND still to do
 	DraftMailboxID  string `json:"-"` // draft to delete after delivery ("" = none)
-	DraftUID        uint32 `json:"-"`
+	// DraftUID is 0 if unknown (server without UIDPLUS): the draft is then
+	// found by DraftMessageID.
+	DraftUID       uint32 `json:"-"`
+	DraftMessageID string `json:"-"`
 	// DraftUIDValidity is the UIDVALIDITY DraftUID belongs to (0 = unknown).
 	DraftUIDValidity uint32 `json:"-"`
 	PostAttempts     int    `json:"-"`
@@ -49,8 +52,29 @@ type OutboxItem struct {
 
 	// DeliveredTo lists recipients that already accepted the message while
 	// others were refused temporarily; ToAddrs then holds only those still
-	// to be retried (see migration 00014). Never nil.
+	// to be retried (see migration 00014). Never nil. The follow-up work
+	// is started when it is first set (see migration 00015).
 	DeliveredTo []string `json:"-"`
+}
+
+// Delivered reports whether the message has reached some recipients: it
+// is 'sent', or partially delivered while others are still being retried.
+func (i OutboxItem) Delivered() bool {
+	return i.Status == "sent" || len(i.DeliveredTo) > 0
+}
+
+// FollowUpDone reports whether the work after the outcome is over: for a
+// delivered message the Sent copy, draft deletion and flagging of the
+// original; for a failed one saving it to Drafts (and deleting the draft
+// that copy supersedes). False while the outcome is not known yet.
+func (i OutboxItem) FollowUpDone() bool {
+	switch {
+	case i.Status == "failed":
+		return !i.DraftSavePending && !(i.DraftSaved && i.DraftMailboxID != "")
+	case i.Delivered():
+		return !i.SentCopyPending && i.DraftMailboxID == "" && !i.OriginalFlagPending
+	}
+	return false
 }
 
 // Original actions recorded with an outbox item.
@@ -116,7 +140,7 @@ func ParseOutboxOriginal(v string) (o OutboxOriginal, ok bool) {
 
 // outboxColumns is the column list read by scanOutbox.
 const outboxColumns = `id, account_id, status, mime_raw, sent_mime_raw, to_addrs, subject, error, retries, next_retry_at, created_at,
-		sent_copy_pending, draft_mailbox_id, draft_uid, draft_uid_validity, post_attempts,
+		sent_copy_pending, draft_mailbox_id, draft_uid, draft_uid_validity, draft_message_id, post_attempts,
 		rejected_recipients, draft_saved, draft_save_pending,
 		original_mailbox_id, original_uid, original_uid_validity, original_action, original_flag_pending,
 		delivered_to`
@@ -151,6 +175,8 @@ type CreateOutboxParams struct {
 	DraftMailboxID   string
 	DraftUID         uint32
 	DraftUIDValidity uint32
+	// DraftMessageID finds the draft when DraftUID is 0 (unknown).
+	DraftMessageID string
 	// Original to flag once delivered (MailboxID "" = none); the caller must
 	// have verified that the mailbox belongs to the account.
 	Original OutboxOriginal
@@ -162,9 +188,11 @@ func (db *DB) CreateOutbox(ctx context.Context, p CreateOutboxParams) (OutboxIte
 	if err != nil {
 		return OutboxItem{}, fmt.Errorf("marshal to_addrs: %w", err)
 	}
-	var draftMB, draftU any // NULL unless a draft is given
+	var draftMB, draftU, draftMsgID any // NULL unless a draft is given
 	if p.DraftMailboxID != "" && p.DraftUID > 0 {
 		draftMB, draftU = p.DraftMailboxID, int64(p.DraftUID)
+	} else if p.DraftMailboxID != "" && p.DraftMessageID != "" {
+		draftMB, draftMsgID = p.DraftMailboxID, p.DraftMessageID
 	}
 	var origMB any // NULL unless an original is given
 	var orig OutboxOriginal
@@ -175,10 +203,10 @@ func (db *DB) CreateOutbox(ctx context.Context, p CreateOutboxParams) (OutboxIte
 	}
 	row := db.QueryRowContext(ctx, `
 		INSERT INTO outbox (account_id, mime_raw, sent_mime_raw, to_addrs, subject, draft_mailbox_id, draft_uid, draft_uid_validity,
-		                    original_mailbox_id, original_uid, original_uid_validity, original_action)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		                    draft_message_id, original_mailbox_id, original_uid, original_uid_validity, original_action)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		RETURNING `+outboxColumns,
-		p.AccountID, p.MimeRaw, p.SentMimeRaw, string(toJSON), p.Subject, draftMB, draftU, int64(p.DraftUIDValidity),
+		p.AccountID, p.MimeRaw, p.SentMimeRaw, string(toJSON), p.Subject, draftMB, draftU, int64(p.DraftUIDValidity), draftMsgID,
 		origMB, int64(orig.UID), int64(orig.UIDValidity), orig.Action,
 	)
 	return scanOutboxItem(row)
@@ -254,14 +282,18 @@ func (db *DB) MarkOutboxSent(ctx context.Context, id string) error {
 // copy if sentCopy, draft deletion if one was recorded, flagging the
 // original if one was recorded) becomes due at postAt. rejected lists the
 // recipients the server refused (nil = none); the error of earlier
-// attempts is cleared.
+// attempts is cleared. If the item was partially delivered before
+// (delivered_to set), that work was started then and is left as it is.
 func (db *DB) MarkOutboxDelivered(ctx context.Context, id string, sentCopy bool, postAt time.Time, rejected []string) error {
 	_, err := db.ExecContext(ctx,
-		`UPDATE outbox SET status='sent', sent_copy_pending=?, post_attempts=0, next_retry_at=?,
-		        error=NULL, rejected_recipients=?,
-		        original_flag_pending = CASE WHEN original_mailbox_id IS NOT NULL AND original_uid > 0 THEN 1 ELSE 0 END,
+		`UPDATE outbox SET status='sent', error=NULL, rejected_recipients=?,
+		        sent_copy_pending = CASE WHEN delivered_to != '' THEN sent_copy_pending ELSE ? END,
+		        post_attempts = CASE WHEN delivered_to != '' THEN post_attempts ELSE 0 END,
+		        post_retry_at = CASE WHEN delivered_to != '' THEN post_retry_at ELSE ? END,
+		        original_flag_pending = CASE WHEN delivered_to != '' THEN original_flag_pending
+		                                     WHEN original_mailbox_id IS NOT NULL AND original_uid > 0 THEN 1 ELSE 0 END,
 		        updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
-		sentCopy, formatOutboxTime(postAt), encodeRecipients(rejected), id,
+		encodeRecipients(rejected), sentCopy, formatOutboxTime(postAt), id,
 	)
 	return err
 }
@@ -280,7 +312,7 @@ func (db *DB) MarkOutboxFailed(ctx context.Context, id, errMsg string) error {
 func (db *DB) MarkOutboxFailedSavingDraft(ctx context.Context, id, errMsg string, rejected []string, saveDraft bool, saveAt time.Time) error {
 	_, err := db.ExecContext(ctx,
 		`UPDATE outbox SET status='failed', error=?, rejected_recipients=?,
-		        draft_save_pending=?, post_attempts=0, next_retry_at=?,
+		        draft_save_pending=?, post_attempts=0, post_retry_at=?,
 		        updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
 		errMsg, encodeRecipients(rejected), saveDraft, formatOutboxTime(saveAt), id,
 	)
@@ -309,6 +341,11 @@ type RequeueOutboxParams struct {
 	Rejected []string
 	// DeliveredTo are the recipients that already got the message.
 	DeliveredTo []string
+	// StartPostDelivery: the message has just reached its first recipients;
+	// the post-delivery work (as for MarkOutboxDelivered with a Sent copy)
+	// becomes due at PostAt while the others are retried.
+	StartPostDelivery bool
+	PostAt            time.Time
 }
 
 // RequeueOutbox puts an item back to 'pending' for another delivery attempt
@@ -323,25 +360,33 @@ func (db *DB) RequeueOutbox(ctx context.Context, id string, p RequeueOutboxParam
 	_, err = db.ExecContext(ctx,
 		`UPDATE outbox SET status='pending', retries=?, next_retry_at=?, error=?, to_addrs=?,
 		        rejected_recipients=?, delivered_to=?,
+		        sent_copy_pending = CASE WHEN ? THEN 1 ELSE sent_copy_pending END,
+		        post_attempts = CASE WHEN ? THEN 0 ELSE post_attempts END,
+		        post_retry_at = CASE WHEN ? THEN ? ELSE post_retry_at END,
+		        original_flag_pending = CASE WHEN ? THEN (original_mailbox_id IS NOT NULL AND original_uid > 0)
+		                                     ELSE original_flag_pending END,
 		        updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
 		p.Retries, formatOutboxTime(p.NextRetry), p.Error, string(toJSON),
-		encodeRecipients(p.Rejected), encodeRecipients(p.DeliveredTo), id,
+		encodeRecipients(p.Rejected), encodeRecipients(p.DeliveredTo),
+		p.StartPostDelivery, p.StartPostDelivery, p.StartPostDelivery, formatOutboxTime(p.PostAt), p.StartPostDelivery, id,
 	)
 	return err
 }
 
 // GetPostDeliveryOutboxItems returns up to 10 items with follow-up work that
-// is due and below maxAttempts: for delivered items the Sent copy, draft
-// deletion or flagging of the original; for failed items saving the
+// is due and below maxAttempts: for delivered items (also partially
+// delivered ones still being retried for other recipients) the Sent copy,
+// draft deletion or flagging of the original; for failed items saving the
 // message to Drafts and then deleting the draft it was composed from.
 func (db *DB) GetPostDeliveryOutboxItems(ctx context.Context, maxAttempts int) ([]OutboxItem, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT `+outboxColumns+`
 		FROM outbox
-		WHERE ((status = 'sent' AND (sent_copy_pending = 1 OR draft_uid IS NOT NULL OR original_flag_pending = 1))
-		    OR (status = 'failed' AND (draft_save_pending = 1 OR (draft_saved = 1 AND draft_uid IS NOT NULL))))
+		WHERE (((status = 'sent' OR (status IN ('pending', 'sending') AND delivered_to != ''))
+		        AND (sent_copy_pending = 1 OR draft_mailbox_id IS NOT NULL OR original_flag_pending = 1))
+		    OR (status = 'failed' AND (draft_save_pending = 1 OR (draft_saved = 1 AND draft_mailbox_id IS NOT NULL))))
 		  AND post_attempts < ?
-		  AND next_retry_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+		  AND post_retry_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
 		ORDER BY created_at ASC
 		LIMIT 10`,
 		maxAttempts,
@@ -352,13 +397,13 @@ func (db *DB) GetPostDeliveryOutboxItems(ctx context.Context, maxAttempts int) (
 	return collectOutboxRows(rows)
 }
 
-// ClaimOutboxPostDelivery pushes next_retry_at of a due delivered (or
+// ClaimOutboxPostDelivery pushes post_retry_at of a due delivered (or
 // failed) item to until, so no other attempt picks it up meanwhile. Returns
 // false if the item was not due.
 func (db *DB) ClaimOutboxPostDelivery(ctx context.Context, id string, until time.Time) (bool, error) {
 	res, err := db.ExecContext(ctx,
-		`UPDATE outbox SET next_retry_at=? WHERE id=? AND status IN ('sent', 'failed')
-		   AND next_retry_at <= strftime('%Y-%m-%dT%H:%M:%SZ','now')`,
+		`UPDATE outbox SET post_retry_at=? WHERE id=? AND (status IN ('sent', 'failed') OR delivered_to != '')
+		   AND post_retry_at <= strftime('%Y-%m-%dT%H:%M:%SZ','now')`,
 		formatOutboxTime(until), id,
 	)
 	if err != nil {
@@ -380,7 +425,7 @@ func (db *DB) CompleteOutboxSentCopy(ctx context.Context, id string) error {
 // CompleteOutboxDraftDeletion records that the draft no longer needs deleting.
 func (db *DB) CompleteOutboxDraftDeletion(ctx context.Context, id string) error {
 	_, err := db.ExecContext(ctx,
-		`UPDATE outbox SET draft_mailbox_id=NULL, draft_uid=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
+		`UPDATE outbox SET draft_mailbox_id=NULL, draft_uid=NULL, draft_message_id=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
 		id,
 	)
 	return err
@@ -409,7 +454,7 @@ func (db *DB) CompleteOutboxDraftSave(ctx context.Context, id string, saved bool
 // ScheduleOutboxPostRetry records a failed post-delivery attempt.
 func (db *DB) ScheduleOutboxPostRetry(ctx context.Context, id string, attempts int, next time.Time) error {
 	_, err := db.ExecContext(ctx,
-		`UPDATE outbox SET post_attempts=?, next_retry_at=?, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
+		`UPDATE outbox SET post_attempts=?, post_retry_at=?, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
 		attempts, formatOutboxTime(next), id,
 	)
 	return err
@@ -425,9 +470,9 @@ func (db *DB) DeleteFinishedOutboxItems(ctx context.Context, cutoff time.Time, m
 	res, err := db.ExecContext(ctx, `
 		DELETE FROM outbox
 		WHERE updated_at < ?
-		  AND ((status = 'sent' AND ((sent_copy_pending = 0 AND draft_uid IS NULL AND original_flag_pending = 0)
+		  AND ((status = 'sent' AND ((sent_copy_pending = 0 AND draft_mailbox_id IS NULL AND original_flag_pending = 0)
 		                             OR post_attempts >= ?))
-		    OR (status = 'failed' AND ((draft_save_pending = 0 AND (draft_uid IS NULL OR draft_saved = 0))
+		    OR (status = 'failed' AND ((draft_save_pending = 0 AND (draft_mailbox_id IS NULL OR draft_saved = 0))
 		                             OR post_attempts >= ?)))`,
 		formatOutboxTime(cutoff), maxAttempts, maxAttempts,
 	)
@@ -490,14 +535,14 @@ func scanOutboxItemRow(rows *sql.Rows) (OutboxItem, error) {
 
 func scanOutbox(sc outboxScanner) (OutboxItem, error) {
 	var item OutboxItem
-	var errMsg, draftMB, origMB sql.NullString
+	var errMsg, draftMB, draftMsgID, origMB sql.NullString
 	var draftUID sql.NullInt64
 	var draftUIDValidity, origUID, origUIDValidity int64
 	var toJSON, rejectedJSON, deliveredJSON string
 	err := sc.Scan(
 		&item.ID, &item.AccountID, &item.Status, &item.MimeRaw, &item.SentMimeRaw, &toJSON,
 		&item.Subject, &errMsg, &item.Retries, &item.NextRetryAt, &item.CreatedAt,
-		&item.SentCopyPending, &draftMB, &draftUID, &draftUIDValidity, &item.PostAttempts,
+		&item.SentCopyPending, &draftMB, &draftUID, &draftUIDValidity, &draftMsgID, &item.PostAttempts,
 		&rejectedJSON, &item.DraftSaved, &item.DraftSavePending,
 		&origMB, &origUID, &origUIDValidity, &item.Original.Action, &item.OriginalFlagPending,
 		&deliveredJSON,
@@ -508,10 +553,13 @@ func scanOutbox(sc outboxScanner) (OutboxItem, error) {
 	if errMsg.Valid {
 		item.Error = errMsg.String
 	}
-	if draftMB.Valid && draftUID.Valid {
+	if draftMB.Valid && (draftUID.Valid || draftMsgID.String != "") {
 		item.DraftMailboxID = draftMB.String
 		item.DraftUID = uint32(draftUID.Int64)
 		item.DraftUIDValidity = uint32(draftUIDValidity)
+		if !draftUID.Valid {
+			item.DraftMessageID = draftMsgID.String
+		}
 	}
 	if origMB.Valid {
 		item.Original.MailboxID = origMB.String

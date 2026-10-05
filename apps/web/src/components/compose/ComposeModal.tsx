@@ -10,6 +10,7 @@ import {
   IconButton,
   Heading,
   Select,
+  DropdownMenu,
 } from '@radix-ui/themes'
 import { sendMessage, getOutboxItem, createDraft, updateDraft, deleteDraft } from '../../api/send'
 import { listAccounts } from '../../api/accounts'
@@ -19,7 +20,7 @@ import { useMailboxErrorHandler } from '../../hooks/useMessageActions'
 import { APIError, isAPIError } from '../../api/client'
 import { splitAddrs } from '../../utils/addresses'
 import { registerComposeSaver } from '../../utils/drafts'
-import type { Account, DraftRequest, DraftResponse, SendRequest } from '../../api/types'
+import type { Account, DraftRequest, DraftResponse, DraftSource, OutboxItem, SendRequest } from '../../api/types'
 
 const DRAFT_INTERVAL_MS = 30_000
 // Outbox polling: the server retries temporary failures with backoff for up
@@ -29,7 +30,9 @@ const OUTBOX_POLL_FIRST_MS = 2_000
 const OUTBOX_POLL_MAX_MS = 30_000
 const OUTBOX_POLL_TOTAL_MS = 15 * 60_000
 const OUTBOX_POLL_MAX_ERRORS = 5
-const OUTBOX_DRAFT_SAVE_CHECKS = 5
+// After the outcome the server stores the Sent copy / deletes the draft (or
+// saves a failed message to Drafts) in the background, within a minute.
+const OUTBOX_FOLLOW_UP_WAIT_MS = 60_000
 const NOT_DRAFTS_MAILBOX = 'NOT_DRAFTS_MAILBOX'
 
 type AddToast = (title: string, body: string) => void
@@ -41,10 +44,33 @@ async function watchOutbox(id: string, addToast: AddToast, queryClient: QueryCli
   let delay = OUTBOX_POLL_FIRST_MS
   let errors = 0
   let delayedShown = false
+  let refreshed = false
+  let last: OutboxItem | null = null
+  // Sent gets the new copy, Drafts loses the draft (or gets the failed
+  // message): refresh once the server has done that, not before.
+  const refreshLists = () => {
+    if (refreshed) return
+    refreshed = true
+    queryClient.invalidateQueries({ queryKey: ['messages'] })
+    queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+  }
+  /** Poll until the work after the outcome is over (bounded). */
+  async function followUp(item: OutboxItem): Promise<OutboxItem> {
+    const until = Date.now() + OUTBOX_FOLLOW_UP_WAIT_MS
+    while (item.post_delivery_done === false && Date.now() < until) {
+      await sleep(OUTBOX_POLL_FIRST_MS)
+      try {
+        item = await getOutboxItem(id)
+      } catch {
+        break
+      }
+    }
+    return item
+  }
   while (Date.now() - started < OUTBOX_POLL_TOTAL_MS) {
     await sleep(delay)
     delay = Math.min(Math.round(delay * 1.5), OUTBOX_POLL_MAX_MS)
-    let item
+    let item: OutboxItem
     try {
       item = await getOutboxItem(id)
       errors = 0
@@ -55,39 +81,36 @@ async function watchOutbox(id: string, addToast: AddToast, queryClient: QueryCli
       if (errors >= OUTBOX_POLL_MAX_ERRORS) break
       continue
     }
+    last = item
+    const delivered = item.delivered_to ?? []
     if (item.status === 'pending' && item.retries > 0 && !delayedShown) {
       delayedShown = true
+      const waiting = item.pending_recipients ?? []
       addToast(
-        'Delivery delayed',
-        `${item.error || 'The mail server is not accepting the message yet.'} m-mail keeps retrying for up to 2 days.`,
+        delivered.length > 0 ? 'Partially delivered' : 'Delivery delayed',
+        delivered.length > 0
+          ? `Delivered to ${delivered.join(', ')}. Not accepted yet: ${waiting.join(', ') || 'some recipients'}. m-mail keeps retrying them for up to 2 days.`
+          : `${item.error || 'The mail server is not accepting the message yet.'} m-mail keeps retrying for up to 2 days.`,
       )
     }
+    // Partially delivered: the Sent copy and draft deletion don't wait for
+    // the remaining recipients.
+    if (delivered.length > 0 && item.status !== 'sent' && item.post_delivery_done) refreshLists()
     if (item.status === 'sent') {
-      // Sent gets the new copy, Drafts loses the draft.
-      queryClient.invalidateQueries({ queryKey: ['messages'] })
-      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
       addToast('Message sent', 'The queued message was delivered.')
       const rejected = item.rejected_recipients ?? []
       if (rejected.length > 0) {
         addToast('Some recipients were rejected', `Not delivered to: ${rejected.join(', ')}`)
       }
+      await followUp(item)
+      refreshLists()
       return
     }
     if (item.status === 'failed') {
       // The server saves the message to Drafts asynchronously after the
       // failure: give it a moment before reporting.
-      for (let i = 0; !item.draft_saved && i < OUTBOX_DRAFT_SAVE_CHECKS; i++) {
-        await sleep(OUTBOX_POLL_FIRST_MS)
-        try {
-          item = await getOutboxItem(id)
-        } catch {
-          break
-        }
-      }
-      if (item.draft_saved) {
-        queryClient.invalidateQueries({ queryKey: ['messages'] })
-        queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
-      }
+      item = await followUp(item)
+      if (item.draft_saved) refreshLists()
       const reason = item.error || 'The queued message could not be delivered.'
       addToast(
         'Message failed',
@@ -95,6 +118,13 @@ async function watchOutbox(id: string, addToast: AddToast, queryClient: QueryCli
       )
       return
     }
+  }
+  if (last?.delivered_to?.length) {
+    addToast(
+      'Still retrying some recipients',
+      `Delivered to ${last.delivered_to.join(', ')}; m-mail keeps retrying the others in the background (for up to 2 days).`,
+    )
+    return
   }
   addToast(
     'Message still queued',
@@ -124,11 +154,26 @@ function snapshot(f: FormValues): string {
 }
 
 /**
- * The default signature as inserted into a new message: after a blank line,
- * below the "-- " delimiter unless the signature already starts with one.
+ * A signature below the "-- " delimiter, unless it already starts with one
+ * ("-- " or a "--" line, e.g. "-- Taro" or "--\nTaro").
  */
+function delimitedSignature(body: string): string {
+  return /^--( |[ \t]*(\r?\n|$))/.test(body) ? body : `-- \n${body}`
+}
+
+/** The default signature as inserted into a new message: after a blank line. */
 function signatureBlock(body: string): string {
-  return /^--[ \t]*(\r?\n|$)/.test(body) ? `\n\n${body}` : `\n\n-- \n${body}`
+  return `\n\n${delimitedSignature(body)}`
+}
+
+/** A signature inserted at `at` in text, on lines of its own. */
+function insertSignatureAt(text: string, at: number, body: string): { text: string; caret: number } {
+  const before = text.slice(0, at)
+  const after = text.slice(at)
+  const lead = before === '' || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n'
+  const head = before + lead + delimitedSignature(body)
+  const trail = after === '' || after.startsWith('\n') ? '' : '\n'
+  return { text: head + trail + after, caret: head.length }
 }
 
 /** requested if it is one of accounts, else the first account (if any). */
@@ -145,6 +190,20 @@ interface DraftRef {
   accountId: string
   /** Message-ID of the draft: identifies it while uid is 0 (unknown). */
   messageId?: string
+}
+
+/**
+ * d as the source of a new copy: the server takes the original it replies
+ * to / forwards from it (compose doesn't know it for a resumed draft).
+ */
+function draftSource(d: DraftRef): DraftSource {
+  return { mailbox_id: d.mailboxId, uid: d.uid, uid_validity: d.uidValidity, message_id: d.messageId }
+}
+
+interface SendVars {
+  req: SendRequest
+  /** Draft saved under another From account: deleted once sent. */
+  otherDraft: DraftRef | null
 }
 
 export default function ComposeModal() {
@@ -181,6 +240,11 @@ export default function ComposeModal() {
   // also guards against a double click while the last autosave finishes.
   const [sending, setSending] = useState(false)
   const sendingRef = useRef(false)
+  // Settles once the send started by handleSend was queued (true) or not
+  // (false), for the guard to wait on.
+  const sendDoneRef = useRef<Promise<boolean> | null>(null)
+  // Caret in the body (null: not placed yet), where signatures are inserted.
+  const bodyCaretRef = useRef<number | null>(null)
 
   // Draft ref: tracks the most recent auto-saved draft.
   // Initialized from compose state when editing an existing draft.
@@ -304,7 +368,7 @@ export default function ComposeModal() {
         }
       }
       if (!res) {
-        res = await createDraft(req)
+        res = await createDraft(prev ? { ...req, source_draft: draftSource(prev) } : req)
         // From was switched: drop the copy left in the previous account.
         if (prev && prev.accountId !== form.accountId) {
           await deleteDraft(prev.mailboxId, prev.uid, prev.uidValidity, prev.messageId).catch(() => {})
@@ -354,6 +418,10 @@ export default function ComposeModal() {
   // out: save the work first. If saving fails, only a confirmed discard lets
   // it go.
   const guard = useCallback(async (): Promise<boolean> => {
+    const send = sendDoneRef.current
+    // A send in flight: this window closes once it is queued. If it fails,
+    // what was typed is saved as a draft below (not just the last autosave).
+    if (send && (await send)) return true
     if (doneRef.current) return true
     try {
       await saveDraft()
@@ -407,12 +475,13 @@ export default function ComposeModal() {
   }
 
   const sendMutation = useMutation({
-    mutationFn: async (req: SendRequest) => {
+    mutationFn: async ({ req }: SendVars) => {
       try {
         return await sendMessage(req)
       } catch (err) {
         // The draft reference isn't in a Drafts folder, so the server won't
-        // delete it with the send: send without it.
+        // delete it with the send: send without it (still taking the
+        // original it recorded from it).
         if (req.draft_mailbox_id && isAPIError(err, NOT_DRAFTS_MAILBOX)) {
           draftRef.current = null
           return sendMessage({
@@ -421,16 +490,30 @@ export default function ComposeModal() {
             draft_uid: undefined,
             draft_uid_validity: undefined,
             draft_message_id: undefined,
+            source_draft: req.source_draft ?? {
+              mailbox_id: req.draft_mailbox_id,
+              uid: req.draft_uid ?? 0,
+              uid_validity: req.draft_uid_validity,
+              message_id: req.draft_message_id,
+            },
           })
         }
         throw err
       }
     },
-    onSuccess: (res, req) => {
+    onSuccess: (res, { req, otherDraft }) => {
       addToast('Message queued', 'm-mail will send it from the outbox.')
       void watchOutbox(res.outbox_id, addToast, queryClient)
       if (req.draft_mailbox_id) {
         queryClient.invalidateQueries({ queryKey: ['messages', req.draft_mailbox_id] })
+      }
+      // Deleted only now: the server read the original from it.
+      if (otherDraft) {
+        if (draftRef.current === otherDraft) draftRef.current = null
+        deleteDraft(otherDraft.mailboxId, otherDraft.uid, otherDraft.uidValidity, otherDraft.messageId).then(
+          () => queryClient.invalidateQueries({ queryKey: ['messages', otherDraft.mailboxId] }),
+          () => {},
+        )
       }
       closeSelf()
     },
@@ -447,8 +530,17 @@ export default function ComposeModal() {
     },
   })
 
-  async function handleSend() {
+  function handleSend() {
     if (sendingRef.current) return
+    const done = send()
+    sendDoneRef.current = done
+    void done.finally(() => {
+      if (sendDoneRef.current === done) sendDoneRef.current = null
+    })
+  }
+
+  /** Queue the message; resolves whether it was queued. */
+  async function send(): Promise<boolean> {
     sendingRef.current = true
     setSending(true)
     setError(null)
@@ -460,7 +552,7 @@ export default function ComposeModal() {
       setError('To and Subject are required')
       sendingRef.current = false
       setSending(false)
-      return
+      return false
     }
 
     // Wait for an in-flight autosave so the draft we hand to the server for
@@ -470,14 +562,12 @@ export default function ComposeModal() {
     await finishSaving()
 
     // A draft saved under another From account isn't the server's to delete
-    // with this send; remove it here.
+    // with this send; it is deleted here once the message is queued.
     const draft = draftRef.current
-    if (draft && draft.accountId !== accountId) {
-      draftRef.current = null
-      deleteDraft(draft.mailboxId, draft.uid, draft.uidValidity, draft.messageId).catch(() => {})
-    }
+    const otherDraft = draft && draft.accountId !== accountId ? draft : null
+    const sendDraft = otherDraft ? null : draft
 
-    sendMutation.mutate({
+    const req: SendRequest = {
       account_id: accountId,
       to: toList,
       cc: ccList.length ? ccList : undefined,
@@ -487,14 +577,33 @@ export default function ComposeModal() {
       in_reply_to: compose.replyTo?.inReplyTo || undefined,
       references: compose.replyTo?.references || undefined,
       // Include the auto-saved (or pre-existing) draft so the server can delete it
-      draft_mailbox_id: draftRef.current?.mailboxId,
-      draft_uid: draftRef.current?.uid,
-      draft_uid_validity: draftRef.current?.uidValidity,
-      draft_message_id: draftRef.current && !draftRef.current.uid ? draftRef.current.messageId : undefined,
+      draft_mailbox_id: sendDraft?.mailboxId,
+      draft_uid: sendDraft?.uid,
+      draft_uid_validity: sendDraft?.uidValidity,
+      draft_message_id: sendDraft && !sendDraft.uid ? sendDraft.messageId : undefined,
       original_mailbox_id: compose.original?.mailboxId,
       original_uid: compose.original?.uid,
       original_uid_validity: compose.original?.uidValidity,
       original_action: compose.original?.action,
+      source_draft: otherDraft ? draftSource(otherDraft) : undefined,
+    }
+    try {
+      await sendMutation.mutateAsync({ req, otherDraft })
+      return true
+    } catch {
+      // Reported by onError.
+      return false
+    }
+  }
+
+  function insertSignature(sigBody: string) {
+    const at = Math.min(bodyCaretRef.current ?? bodyText.length, bodyText.length)
+    const { text, caret } = insertSignatureAt(bodyText, at, sigBody)
+    setBodyText(text)
+    bodyCaretRef.current = caret
+    requestAnimationFrame(() => {
+      bodyRef.current?.focus()
+      bodyRef.current?.setSelectionRange(caret, caret)
     })
   }
 
@@ -670,6 +779,9 @@ export default function ComposeModal() {
           placeholder="Write your message..."
           value={bodyText}
           onChange={(e) => setBodyText(e.target.value)}
+          onSelect={(e) => {
+            bodyCaretRef.current = e.currentTarget.selectionEnd
+          }}
           style={{ flex: 1, minHeight: 200, border: 'none', resize: 'none', padding: 'var(--space-2) 0' }}
           variant="soft"
         />
@@ -678,14 +790,34 @@ export default function ComposeModal() {
         {draftStatus && !error && <Text size="1" color="gray">{draftStatus}</Text>}
 
         <Flex justify="between" align="center" pt="2" style={{ borderTop: '1px solid var(--gray-4)' }}>
-          <Button
-            size="2"
-            onClick={handleSend}
-            loading={sending}
-            disabled={closing}
-          >
-            Send
-          </Button>
+          <Flex gap="2" align="center">
+            <Button
+              size="2"
+              onClick={handleSend}
+              loading={sending}
+              disabled={closing}
+            >
+              Send
+            </Button>
+            {/* Signatures are only added to new messages automatically. */}
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger disabled={busy || !signatures?.length}>
+                <Button variant="soft" color="gray" size="2" title="Insert signature">
+                  Signature
+                  <DropdownMenu.TriggerIcon />
+                </Button>
+              </DropdownMenu.Trigger>
+              {/* Above the compose window (z-index 1000). */}
+              <DropdownMenu.Content style={{ zIndex: 1001 }}>
+                {signatures?.map((sig) => (
+                  <DropdownMenu.Item key={sig.id} onSelect={() => insertSignature(sig.body)}>
+                    {sig.name || '(unnamed)'}
+                    {sig.is_default ? ' (default)' : ''}
+                  </DropdownMenu.Item>
+                ))}
+              </DropdownMenu.Content>
+            </DropdownMenu.Root>
+          </Flex>
           <IconButton variant="ghost" color="red" size="2" onClick={handleDiscard} disabled={busy} title="Discard draft" aria-label="Discard draft">
             🗑
           </IconButton>
