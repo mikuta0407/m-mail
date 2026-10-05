@@ -4,9 +4,9 @@ ifneq (,$(wildcard .env))
   export
 endif
 
-# Go packages of this module. Listed explicitly because `./...` also walks
-# apps/web/node_modules, where some npm packages ship stray .go files.
-GO_PKGS := ./cmd/... ./internal/... ./db/... ./static/...
+# Go packages of this module. apps/web has its own (empty) go.mod, so `./...`
+# does not walk node_modules, where some npm packages ship stray .go files.
+GO_PKGS := ./...
 
 .PHONY: dev-api dev-web build build-web migrate migrate-down test vet lint docker-build docker-up docker-down
 

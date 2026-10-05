@@ -1,0 +1,15 @@
+# Keep the build context small and free of local state and secrets.
+.git
+.claude
+.env
+*.db
+*.db-shm
+*.db-wal
+bin/
+static/dist/*
+!static/dist/.gitkeep
+# Host node_modules would overwrite the platform-specific packages that
+# `npm ci` installs in the image (esbuild/rollup native binaries).
+apps/web/node_modules
+data/
+apps/web/dist
