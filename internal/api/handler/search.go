@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -11,6 +14,8 @@ import (
 	"github.com/mikuta0407/m-mail/internal/auth"
 	imappkg "github.com/mikuta0407/m-mail/internal/imap"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
+
+	imap "github.com/emersion/go-imap/v2"
 )
 
 type SearchHandler struct {
@@ -49,6 +54,18 @@ const (
 
 // Search handles GET /api/search
 // Query params: account_id, mailbox_id (optional), q, from, subject, to, since, before (YYYY-MM-DD), offset, limit
+//
+// q, from, subject and to are split into whitespace-separated terms ("quoted
+// phrases" stay one term) that must all match; to matches To or Cc. since
+// and before are inclusive calendar dates compared with the Date header's
+// date (IMAP SENTSINCE / SENTBEFORE, as written by the sender, time zone
+// disregarded).
+//
+// With mailbox_id, a failed search is an error (400
+// SEARCH_CHARSET_UNSUPPORTED if the server can't search the text, 404
+// MAILBOX_NOT_FOUND, 502 IMAP_ERROR). Across mailboxes, \Noselect ones are
+// skipped and failing ones are listed in failed_mailboxes with partial
+// set; only when every mailbox failed is the search an error.
 func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 
@@ -128,23 +145,44 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "forbidden", "FORBIDDEN")
 			return
 		}
+		if !imappkg.Selectable(mb) {
+			writeError(w, http.StatusBadRequest, "the mailbox cannot hold messages", "MAILBOX_NOT_SELECTABLE")
+			return
+		}
 		mailboxes = []db.Mailbox{mb}
 	} else {
-		var err error
-		mailboxes, err = h.db.ListMailboxes(r.Context(), accountID)
+		all, err := h.db.ListMailboxes(r.Context(), accountID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 			return
+		}
+		for _, mb := range all {
+			if imappkg.Selectable(mb) {
+				mailboxes = append(mailboxes, mb)
+			}
 		}
 	}
 
 	var results []searchResultItem
 	total := 0
 	candidateLimit := offset + limit
+	failed := []string{}
+	var lastErr error
+	allBadCharset := true
 	for _, mb := range mailboxes {
 		headers, mailboxTotal, uidValidity, err := imappkg.SearchMessages(r.Context(), client, mb.Name, crit, imappkg.SearchOptions{Limit: candidateLimit})
 		if err != nil {
-			// Skip mailboxes that fail (e.g. not selectable)
+			if errors.Is(err, context.Canceled) || specificMailboxID != "" {
+				h.writeSearchError(w, accountID, err)
+				return
+			}
+			if imappkg.IsMailboxGone(err) {
+				h.manager.RequestResync(accountID)
+			}
+			slog.Warn("search failed in mailbox", "account", accountID, "mailbox", mb.Name, "error", err)
+			failed = append(failed, mb.Name)
+			lastErr = err
+			allBadCharset = allBadCharset && isBadCharset(err)
 			continue
 		}
 		total += mailboxTotal
@@ -164,6 +202,16 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 				Seen:        h.Seen,
 			})
 		}
+	}
+
+	if len(mailboxes) > 0 && len(failed) == len(mailboxes) {
+		if allBadCharset {
+			h.writeSearchError(w, accountID, lastErr)
+			return
+		}
+		slog.Warn("search failed in every mailbox", "account", accountID, "error", lastErr)
+		writeError(w, http.StatusBadGateway, "the mail server could not complete the search", "IMAP_ERROR")
+		return
 	}
 
 	// Sort all results by date desc
@@ -187,7 +235,26 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 		"offset":   offset,
 		"limit":    limit,
 		"has_more": offset+len(results) < total && offset+limit <= maxSearchOffset,
+		// Some mailboxes could not be searched: the results are incomplete.
+		"partial":          len(failed) > 0,
+		"failed_mailboxes": failed,
 	})
+}
+
+// writeSearchError reports a failed search of a mailbox.
+func (h *SearchHandler) writeSearchError(w http.ResponseWriter, accountID string, err error) {
+	if isBadCharset(err) {
+		writeError(w, http.StatusBadRequest, "the mail server cannot search for this text", "SEARCH_CHARSET_UNSUPPORTED")
+		return
+	}
+	writeMailboxError(w, h.manager, accountID, "search", err)
+}
+
+// isBadCharset reports whether the server refused the search's charset
+// (UTF-8, used for non-ASCII criteria): NO [BADCHARSET].
+func isBadCharset(err error) bool {
+	var imapErr *imap.Error
+	return errors.As(err, &imapErr) && imapErr.Code == imap.ResponseCodeBadCharset
 }
 
 func parseNonNegativeInt(raw string, fallback int) int {

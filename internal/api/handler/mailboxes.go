@@ -86,12 +86,22 @@ func (h *MailboxHandler) RefreshUnread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	resync := false
 	for _, mb := range mailboxes {
+		if !imappkg.Selectable(mb) {
+			continue // no messages to count (STATUS would fail)
+		}
 		count, err := imappkg.FetchUnseenCount(r.Context(), client, mb.Name)
 		if err != nil {
+			// A mailbox gone from the server means the cached list is stale.
+			resync = resync || imappkg.IsMailboxGone(err)
 			continue // skip unreachable folders; don't abort
 		}
 		_ = h.db.UpdateUnreadCount(r.Context(), mb.ID, count)
+	}
+
+	if resync {
+		h.manager.RequestResync(accountID)
 	}
 
 	w.WriteHeader(http.StatusNoContent)

@@ -69,6 +69,17 @@ type messageDetailResponse struct {
 	References string `json:"references"`
 }
 
+// maxListPage bounds the page parameter of message lists (50 messages a
+// page): far beyond any real mailbox, and small enough that page offsets
+// cannot overflow.
+const maxListPage = 1 << 20
+
+// writeMailboxError reports an IMAP error of an operation on mailbox (see
+// writeMailboxError in helpers.go).
+func (h *MessageHandler) writeMailboxError(w http.ResponseWriter, mailbox db.Mailbox, op string, err error) {
+	writeMailboxError(w, h.manager, mailbox.AccountID, op, err)
+}
+
 // GET /api/mailboxes/:mailboxID/messages
 func (h *MessageHandler) List(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
@@ -79,9 +90,14 @@ func (h *MessageHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	if page < 1 {
-		page = 1
+	page := 1
+	if raw := r.URL.Query().Get("page"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > maxListPage {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("page must be between 1 and %d", maxListPage), "BAD_REQUEST")
+			return
+		}
+		page = n
 	}
 	sortField := r.URL.Query().Get("sort")
 	sortDir := r.URL.Query().Get("dir")
@@ -89,7 +105,7 @@ func (h *MessageHandler) List(w http.ResponseWriter, r *http.Request) {
 
 	headers, total, uidValidity, err := imappkg.FetchHeaders(r.Context(), client, mailbox.Name, page, pageSize, sortField, sortDir)
 	if err != nil {
-		writeIMAPError(w, "list messages", err)
+		h.writeMailboxError(w, mailbox, "list messages", err)
 		return
 	}
 
@@ -128,7 +144,7 @@ func (h *MessageHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 	fetched, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uid, uidValidity)
 	if err != nil {
-		writeIMAPError(w, "fetch message", err)
+		h.writeMailboxError(w, mailbox, "fetch message", err)
 		return
 	}
 
@@ -190,7 +206,7 @@ func (h *MessageHandler) AttachmentGet(w http.ResponseWriter, r *http.Request) {
 
 	fetched, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uid, uidValidity)
 	if err != nil {
-		writeIMAPError(w, "fetch attachment", err)
+		h.writeMailboxError(w, mailbox, "fetch attachment", err)
 		return
 	}
 
@@ -241,7 +257,7 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 
 	fetched, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uid, uidValidity)
 	if err != nil {
-		writeIMAPError(w, "fetch inline part", err)
+		h.writeMailboxError(w, mailbox, "fetch inline part", err)
 		return
 	}
 
@@ -315,13 +331,23 @@ func (h *MessageHandler) Move(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "target mailbox not found", "NOT_FOUND")
 		return
 	}
+	if dstMailbox.ID == srcMailbox.ID || dstMailbox.Name == srcMailbox.Name {
+		writeError(w, http.StatusBadRequest, "the message is already in this mailbox", "SAME_MAILBOX")
+		return
+	}
+	if !imappkg.Selectable(dstMailbox) {
+		writeError(w, http.StatusBadRequest, "the target mailbox cannot hold messages", "MAILBOX_NOT_SELECTABLE")
+		return
+	}
 
+	h.suppressArrival(r.Context(), client, srcMailbox, dstMailbox.ID, uid, uidValidity)
 	if err := imappkg.MoveMessage(r.Context(), client, srcMailbox.Name, dstMailbox.Name, uid, uidValidity); err != nil {
-		writeIMAPError(w, "move message", err)
+		h.writeMailboxError(w, srcMailbox, "move message", err)
 		return
 	}
 	_, _ = h.refreshUnread(r.Context(), userID, client, srcMailbox)
 	_, _ = h.refreshUnread(r.Context(), userID, client, dstMailbox)
+	h.publishMoved(userID, srcMailbox, dstMailbox.ID, uid)
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -362,12 +388,14 @@ func (h *MessageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 			return
 		}
+		h.suppressArrival(r.Context(), client, mailbox, trash.ID, uid, uidValidity)
 		if err := imappkg.MoveMessage(r.Context(), client, mailbox.Name, trash.Name, uid, uidValidity); err != nil {
-			writeIMAPError(w, "move message to trash", err)
+			h.writeMailboxError(w, mailbox, "move message to trash", err)
 			return
 		}
 		_, _ = h.refreshUnread(r.Context(), userID, client, mailbox)
 		_, _ = h.refreshUnread(r.Context(), userID, client, trash)
+		h.publishMoved(userID, mailbox, trash.ID, uid)
 		writeJSON(w, http.StatusOK, map[string]string{"result": "trashed", "target_mailbox_id": trash.ID})
 		return
 	}
@@ -377,11 +405,37 @@ func (h *MessageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := imappkg.DeleteMessage(r.Context(), client, mailbox.Name, uid, uidValidity); err != nil {
-		writeIMAPError(w, "delete message", err)
+		h.writeMailboxError(w, mailbox, "delete message", err)
 		return
 	}
 	_, _ = h.refreshUnread(r.Context(), userID, client, mailbox)
+	h.publishMoved(userID, mailbox, "", uid)
 	writeJSON(w, http.StatusOK, map[string]string{"result": "deleted"})
+}
+
+// suppressArrival keeps a user's own move from being announced as new mail
+// in targetID (when that mailbox is watched for notifications). Best
+// effort: without a Message-ID the move is announced like any arrival.
+func (h *MessageHandler) suppressArrival(ctx context.Context, client *imappkg.Client, source db.Mailbox, targetID string, uid, uidValidity uint32) {
+	messageID, err := imappkg.FetchHeader(ctx, client, source.Name, uid, uidValidity, "Message-Id")
+	if err == nil && messageID != "" {
+		h.manager.SuppressNewMailNotifications(targetID, messageID)
+	}
+}
+
+// publishMoved tells the user's clients (other tabs and devices) that the
+// message uid left source, so they refresh their lists: moved to the
+// mailbox targetID, or deleted permanently if targetID is "".
+func (h *MessageHandler) publishMoved(userID string, source db.Mailbox, targetID string, uid uint32) {
+	h.broker.Publish(userID, notify.Event{
+		Type: notify.EventMailMoved,
+		Data: notify.MailMovedData{
+			AccountID:       source.AccountID,
+			SourceMailboxID: source.ID,
+			TargetMailboxID: targetID,
+			UID:             uid,
+		},
+	})
 }
 
 // refreshUnread re-reads a mailbox's unread count, caches it and notifies
@@ -423,7 +477,7 @@ func (h *MessageHandler) Sync(w http.ResponseWriter, r *http.Request) {
 
 	unseen, err := h.refreshUnread(r.Context(), userID, client, mailbox)
 	if err != nil {
-		writeIMAPError(w, "sync mailbox", err)
+		h.writeMailboxError(w, mailbox, "sync mailbox", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "unread_count": unseen})
@@ -440,7 +494,7 @@ func (h *MessageHandler) MarkAllRead(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := imappkg.MarkAllRead(r.Context(), client, mailbox.Name); err != nil {
-		writeIMAPError(w, "mark all read", err)
+		h.writeMailboxError(w, mailbox, "mark all read", err)
 		return
 	}
 
@@ -481,7 +535,7 @@ func (h *MessageHandler) RawGet(w http.ResponseWriter, r *http.Request) {
 
 	fetched, err := imappkg.FetchRaw(r.Context(), client, mailbox.Name, uid, uidValidity)
 	if err != nil {
-		writeIMAPError(w, "fetch raw message", err)
+		h.writeMailboxError(w, mailbox, "fetch raw message", err)
 		return
 	}
 	raw := fetched.Raw
@@ -552,7 +606,7 @@ func (h *MessageHandler) FlagsUpdate(w http.ResponseWriter, r *http.Request) {
 
 	currentFlags, err := imappkg.StoreAndFetchFlags(r.Context(), client, mailbox.Name, uid, uidValidity, addFlags, removeFlags)
 	if err != nil {
-		writeIMAPError(w, "store flags", err)
+		h.writeMailboxError(w, mailbox, "store flags", err)
 		return
 	}
 

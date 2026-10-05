@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"mime"
 	"strconv"
 	"strings"
 	"time"
 
 	imap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
-	"golang.org/x/net/html/charset"
+
+	mimepkg "github.com/mikuta0407/m-mail/internal/mime"
+	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
 // Address is an email address with optional display name.
@@ -74,6 +75,32 @@ func singleUID(uid uint32) (imap.UIDSet, error) {
 	return set, nil
 }
 
+// IsMailboxGone reports whether err means that the mailbox does not exist
+// (any more) on the server, i.e. the cached mailbox list is stale.
+func IsMailboxGone(err error) bool {
+	return isMailboxGone(err)
+}
+
+// Selectable reports whether a mailbox can hold messages (it has neither
+// \Noselect nor \NonExistent).
+func Selectable(mb db.Mailbox) bool {
+	return selectable(mb)
+}
+
+// pageBounds returns the [start, end) slice bounds of 1-based page of
+// pageSize items out of total, or ok=false if the page is past the end. It
+// never overflows, whatever page is.
+func pageBounds(page, pageSize, total int) (int, int, bool) {
+	if page < 1 || pageSize < 1 || total <= 0 {
+		return 0, 0, false
+	}
+	if page-1 >= (total+pageSize-1)/pageSize {
+		return 0, 0, false
+	}
+	start := (page - 1) * pageSize
+	return start, min(start+pageSize, total), true
+}
+
 // listCriteria selects the messages list views show: messages flagged
 // \Deleted are on their way out (another client, or a delete on a server
 // without UIDPLUS) and are hidden, from the page and from the total alike.
@@ -106,32 +133,17 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 		}
 		uidValidity = selectData.UIDValidity
 
-		criteria := listCriteria()
-		searchData, err := c.UIDSearch(criteria, nil).Wait()
-		if err != nil {
-			return fmt.Errorf("uid search: %w", err)
-		}
-
-		allUIDs := searchData.AllUIDs()
-		total = len(allUIDs)
-		if total == 0 {
-			return nil
-		}
-
-		sortedUIDs, err := client.sortedUIDsLocked(c, mailboxName, selectData.UIDValidity, criteria, allUIDs, true, sortField, sortDir)
+		sortedUIDs, err := client.sortedUIDsLocked(c, mailboxName, selectData.UIDValidity, listCriteria(), true, sortField, sortDir)
 		if err != nil {
 			return err
 		}
-		// SORT results only include messages present at the time; keep
-		// total consistent with what we paginate over.
 		total = len(sortedUIDs)
 
 		// Paginate the sorted UID list
-		start := (page - 1) * pageSize
-		if start >= total {
+		start, end, ok := pageBounds(page, pageSize, total)
+		if !ok {
 			return nil
 		}
-		end := min(start+pageSize, total)
 		headers, err = fetchHeaderPage(c, sortedUIDs[start:end])
 		return err
 	})
@@ -218,13 +230,22 @@ func FetchUnseenCount(ctx context.Context, client *Client, mailboxName string) (
 	return count, err
 }
 
-// unseenCount counts unseen messages with STATUS, or with SEARCH UNSEEN if
-// the mailbox is the selected one: RFC 3501 6.3.10 says STATUS SHOULD NOT
-// be used on the selected mailbox, and some servers answer it with stale
+// unseenCount counts unseen messages with STATUS, or with SEARCH if the
+// mailbox is the selected one: RFC 3501 6.3.10 says STATUS SHOULD NOT be
+// used on the selected mailbox, and some servers answer it with stale
 // counts.
+//
+// The SEARCH leaves out messages flagged \Deleted, as list views do. STATUS
+// UNSEEN cannot: it also counts unseen \Deleted messages. That is accepted
+// rather than selecting every mailbox to SEARCH it (refresh-unread covers
+// all mailboxes, and selecting would also disturb the IDLE / op
+// connection's selected mailbox); \Deleted messages normally only exist
+// briefly (between a STORE and an EXPUNGE, or from clients that don't
+// expunge), and the count is corrected as soon as the mailbox is opened,
+// since listing it re-reads the count while it is selected.
 func unseenCount(c *imapclient.Client, mailboxName string) (int, error) {
 	if sel := c.Mailbox(); sel != nil && sel.Name == mailboxName {
-		data, err := c.UIDSearch(&imap.SearchCriteria{NotFlag: []imap.Flag{imap.FlagSeen}}, nil).Wait()
+		data, err := c.UIDSearch(&imap.SearchCriteria{NotFlag: []imap.Flag{imap.FlagSeen, imap.FlagDeleted}}, nil).Wait()
 		if err != nil {
 			return 0, fmt.Errorf("search unseen: %w", err)
 		}
@@ -384,14 +405,11 @@ func MarkAllRead(ctx context.Context, client *Client, mailboxName string) error 
 
 // decodeHeader applies RFC 2047 word decoding to IMAP header strings.
 // go-imap/v2 may return raw encoded-words (e.g. =?UTF-8?B?...?=) depending
-// on the server implementation; this normalises them to UTF-8.
+// on the server implementation; this normalises them to UTF-8, with the
+// same charset aliases and guessing (unknown charsets, raw 8-bit bytes)
+// as message parsing.
 func decodeHeader(s string) string {
-	dec := mime.WordDecoder{CharsetReader: charset.NewReaderLabel}
-	decoded, err := dec.DecodeHeader(s)
-	if err != nil {
-		return s
-	}
-	return decoded
+	return mimepkg.DecodeHeader(s)
 }
 
 func convertIMAPAddresses(addrs []imap.Address) []Address {

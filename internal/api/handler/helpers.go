@@ -82,6 +82,21 @@ func writeIMAPError(w http.ResponseWriter, op string, err error) {
 	}
 }
 
+// writeMailboxError is writeIMAPError for an operation on a mailbox of
+// accountID. A mailbox the server says does not exist (deleted or renamed
+// by another client) makes the account's mailbox list resync, so clients
+// stop offering it, and is reported as 404 MAILBOX_NOT_FOUND.
+func writeMailboxError(w http.ResponseWriter, manager *imappkg.AccountManager, accountID, op string, err error) {
+	if imappkg.IsMailboxGone(err) {
+		if manager != nil {
+			manager.RequestResync(accountID)
+		}
+		writeError(w, http.StatusNotFound, "the mailbox no longer exists on the server", "MAILBOX_NOT_FOUND")
+		return
+	}
+	writeIMAPError(w, op, err)
+}
+
 // maxFlagsPerRequest bounds the flags of one flags update.
 const maxFlagsPerRequest = 16
 

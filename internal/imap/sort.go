@@ -32,14 +32,29 @@ type sortKeys struct {
 
 // sortedUIDsLocked returns the UIDs of the selected mailbox matching
 // criteria, ordered by sortField ("date" | "from" | "subject") and sortDir.
-// allUIDs must be the result of UID SEARCH with the same criteria; complete
-// says it lists every message of the mailbox shown in lists, so cache
-// entries of other UIDs are of expunged messages and can be dropped. It
-// prefers server-side SORT (RFC 5256/5957) and otherwise falls back to the
-// local key cache. Caller must be inside Client.Do.
-func (client *Client) sortedUIDsLocked(c *imapclient.Client, mailboxName string, uidValidity uint32, criteria *imap.SearchCriteria, allUIDs []imap.UID, complete bool, sortField, sortDir string) ([]imap.UID, error) {
+// It prefers server-side SORT (RFC 5256/5957), whose result already is the
+// set of matching messages, so the criteria are evaluated once; otherwise
+// it runs UID SEARCH and sorts with the local key cache. complete says the
+// criteria select every message shown in lists, so cache entries of other
+// UIDs are of expunged messages and can be dropped. Caller must be inside
+// Client.Do.
+//
+// The local sort mirrors SORT: keys are compared as the server does (base
+// subject, i;ascii-casemap), ties are in mailbox (UID) order, and
+// descending order is the ascending one reversed as a whole, as with
+// SORT (REVERSE key).
+func (client *Client) sortedUIDsLocked(c *imapclient.Client, mailboxName string, uidValidity uint32, criteria *imap.SearchCriteria, complete bool, sortField, sortDir string) ([]imap.UID, error) {
 	if uids, ok := serverSort(c, criteria, sortField, sortDir); ok {
 		return uids, nil
+	}
+
+	searchData, err := c.UIDSearch(criteria, nil).Wait()
+	if err != nil {
+		return nil, fmt.Errorf("uid search: %w", err)
+	}
+	allUIDs := searchData.AllUIDs()
+	if len(allUIDs) == 0 {
+		return allUIDs, nil
 	}
 
 	if client.sortCache == nil {
@@ -82,31 +97,29 @@ func (client *Client) sortedUIDsLocked(c *imapclient.Client, mailboxName string,
 		}
 	}
 
-	compareKeys := func(a, b imap.UID) int {
-		ka, kb := entry.keys[a], entry.keys[b]
+	uids := slices.Clone(allUIDs)
+	sortUIDs(uids, entry.keys, sortField, sortDir)
+	return uids, nil
+}
+
+// sortUIDs orders uids by their keys like SORT (see sortedUIDsLocked).
+func sortUIDs(uids []imap.UID, keys map[imap.UID]sortKeys, sortField, sortDir string) {
+	slices.SortFunc(uids, func(a, b imap.UID) int {
+		ka, kb := keys[a], keys[b]
+		var c int
 		switch sortField {
 		case "from":
-			return strings.Compare(ka.from, kb.from)
+			c = strings.Compare(ka.from, kb.from)
 		case "subject":
-			return strings.Compare(ka.subject, kb.subject)
+			c = strings.Compare(ka.subject, kb.subject)
 		default:
-			// Equal dates fall back to UID (arrival) order, as SORT does.
-			return cmp.Or(ka.date.Compare(kb.date), cmp.Compare(a, b))
+			c = ka.date.Compare(kb.date)
 		}
-	}
-	uids := slices.Clone(allUIDs)
-	slices.SortStableFunc(uids, func(a, b imap.UID) int {
-		c := compareKeys(a, b)
-		if c == 0 {
-			// Tie-break newest first so equal keys have a stable, useful order.
-			return cmp.Compare(b, a)
-		}
-		if sortDir == "desc" {
-			return -c
-		}
-		return c
+		return cmp.Or(c, cmp.Compare(a, b))
 	})
-	return uids, nil
+	if sortDir == "desc" {
+		slices.Reverse(uids)
+	}
 }
 
 // serverSort uses UID SORT when the server supports the needed sort key.
@@ -157,13 +170,102 @@ func envelopeSortKeys(env *imap.Envelope) sortKeys {
 	}
 	if len(env.From) > 0 {
 		a := env.From[0]
-		if a.Name != "" {
-			k.from = strings.ToLower(decodeHeader(a.Name))
+		if name := decodeHeader(a.Name); name != "" {
+			k.from = asciiLower(name)
 		} else {
-			k.from = strings.ToLower(a.Mailbox + "@" + a.Host)
+			k.from = asciiLower(a.Mailbox + "@" + a.Host)
 		}
 	}
-	k.subject = strings.ToLower(decodeHeader(env.Subject))
+	k.subject = asciiLower(baseSubject(decodeHeader(env.Subject)))
 	k.date = env.Date
 	return k
+}
+
+// asciiLower folds ASCII letters only, like the i;ascii-casemap collation
+// SORT uses.
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, s)
+}
+
+// baseSubject extracts the RFC 5256 section 2.1 base subject of a decoded
+// subject: whitespace is collapsed, then "(fwd)" trailers, "Re:" / "Fw:" /
+// "Fwd:" leaders (with optional "[blob]"s, e.g. list tags) and "[Fwd: ...]"
+// wrappers are removed repeatedly.
+func baseSubject(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	for {
+		// (2) trailers
+		for {
+			t := strings.TrimRight(s, " ")
+			if len(t) >= 5 && strings.EqualFold(t[len(t)-5:], "(fwd)") {
+				t = t[:len(t)-5]
+			}
+			if t == s {
+				break
+			}
+			s = t
+		}
+		// (3)-(5) leaders and blobs
+		for {
+			t := strings.TrimLeft(s, " ")
+			t = stripRefwd(t)
+			if rest, ok := stripBlob(t); ok && strings.TrimSpace(rest) != "" {
+				t = rest
+			}
+			if t == s {
+				break
+			}
+			s = t
+		}
+		// (6) [fwd: ...] wrapper
+		if len(s) >= 6 && strings.EqualFold(s[:5], "[fwd:") && strings.HasSuffix(s, "]") {
+			s = s[5 : len(s)-1]
+			continue
+		}
+		return strings.TrimSpace(s)
+	}
+}
+
+// stripRefwd removes one subj-refwd leader: ("re" / "fw" / "fwd") *WSP
+// *subj-blob ":" (RFC 5256 section 5), or returns s unchanged.
+func stripRefwd(s string) string {
+	l := strings.ToLower(s)
+	var n int
+	switch {
+	case strings.HasPrefix(l, "fwd"):
+		n = 3
+	case strings.HasPrefix(l, "fw"), strings.HasPrefix(l, "re"):
+		n = 2
+	default:
+		return s
+	}
+	rest := strings.TrimLeft(s[n:], " ")
+	for {
+		r, ok := stripBlob(rest)
+		if !ok {
+			break
+		}
+		rest = r
+	}
+	if !strings.HasPrefix(rest, ":") {
+		return s
+	}
+	return rest[1:]
+}
+
+// stripBlob removes one leading subj-blob: "[" *BLOBCHAR "]" *WSP.
+func stripBlob(s string) (string, bool) {
+	if !strings.HasPrefix(s, "[") {
+		return s, false
+	}
+	end := strings.IndexAny(s[1:], "[]")
+	if end < 0 || s[1+end] != ']' {
+		return s, false
+	}
+	return strings.TrimLeft(s[end+2:], " "), true
 }
