@@ -159,6 +159,7 @@ All runtime configuration comes from environment variables or `.env`.
 | `ACCENT_COLOR` | no | Radix UI accent color token, default `blue` |
 | `ALLOW_REGISTRATION` | no | `true`/`false`: force self-registration on/off for users after the first. When set, the admin toggle in the UI is locked. Unset (default): the admin decides (initially open) |
 | `TRUSTED_PROXIES` | no | Comma-separated IPs/CIDRs of reverse proxies (e.g. `127.0.0.1,10.0.0.0/8`) whose `X-Forwarded-For` / `X-Real-IP` are trusted for the client IP. Unset: these headers are ignored. Set this when running behind a proxy, otherwise all clients share the proxy's login rate-limit bucket |
+| `TRUSTED_ORIGINS` | no | Public origins the browser uses, for a reverse proxy that rewrites the `Host` header (comma-separated, `mail.example.com` or `https://mail.example.com`). CSRF protection compares `Origin` with `Host`; without this, a rewritten Host makes every state-changing request, including login, fail with `403 CSRF_ORIGIN_INVALID`. Preferably have the proxy forward `Host` (nginx: `proxy_set_header Host $host;`) |
 | `ALLOW_PRIVATE_MAIL_HOSTS` | no | Default `false`: IMAP/SMTP hosts that resolve to loopback, private or link-local addresses are rejected (prevents using the server to reach internal services). Set to `true` if your mail server is on the LAN or localhost |
 
 ## Architecture
@@ -182,7 +183,8 @@ The MVP intentionally does not cache message bodies or attachments in the databa
 ## Deployment Notes
 
 - Put the app behind HTTPS and set `SECURE=true` so session cookies use the Secure flag.
-- Login sessions stay valid for 7 days after the last use (the cookie is renewed once a day while in use). `SECURE` accepts boolean values (`true`/`false`/`1`/`0`); anything else is a startup error.
+- Login sessions stay valid for 7 days after the last use (the cookie is renewed once a day while in use). The CSRF cookie (`_csrf`, `Path=/`) also lasts 7 days and is reissued automatically on the next request after it expires.
+- Behind a reverse proxy, forward the `Host` header (nginx: `proxy_set_header Host $host;`), or list the public origin in `TRUSTED_ORIGINS`. `SECURE` accepts boolean values (`true`/`false`/`1`/`0`); anything else is a startup error.
 - Persist `DB_PATH`; the Docker setup stores SQLite data in the `m-mail-data` volume at `/data/m-mail.db`.
 - Back up the SQLite database and its WAL files together while the app is stopped, or use SQLite's online backup tooling.
 - Register the first (admin) user before exposing the instance to the internet, and decide whether self-registration should stay open.
@@ -223,23 +225,25 @@ For the current MVP these remain local preferences rather than server-side setti
 
 - Delete moves a message to the account's Trash (the `\Trash` special-use mailbox, or a folder named Trash / Deleted Items / ...).
 - In Trash, or for accounts without one, Delete removes the message permanently after a confirmation.
+- On servers with neither MOVE nor UIDPLUS, a move (including Delete to Trash) copies the message, flags the original `\Deleted` and expunges only when no other message is flagged `\Deleted` (otherwise it stays flagged, hidden from the list).
+- Messages that were already moved or deleted elsewhere are dropped from the list instead of being reported as failures.
 
 ## Display And Search
 
-- HTML mail is shown after sanitizing. Layout markup such as `<style>` blocks, `class`, `<font>`, `align` and element `style` attributes is kept; scripts and remote `@import`/`url()` are removed. While remote images are blocked, remote URLs inside `<style>` are disabled too.
+- HTML mail is shown after sanitizing. Layout markup such as `<style>` blocks, `class`, `<font>`, `align` and element `style` attributes is kept; scripts, `@import` and relative `url()` are removed. Remote `url()` in `<style>` blocks and `style` attributes follows the remote-image setting: disabled while blocked, shown once remote images are loaded. The `<body>` background and text colours are kept on a wrapper element.
 - Mail with an unknown or wrong charset label (`cp932`, `ISO-2022-JP-2`, 8-bit bodies declared `us-ascii`, ...) is decoded by guessing the Japanese charset. `format=flowed` text mail is reflowed for display.
-- Search finds mail containing every whitespace-separated term (wrap a phrase in `"..."` to keep it together). The recipient condition matches To and Cc. Date conditions use the message's Date header (the date shown in the list) and include both the start and end day.
+- Search finds mail containing every whitespace-separated term (wrap a phrase in `"..."` to keep it together). The recipient condition matches To and Cc. Date conditions use the date shown in the list (the Date header, else the received time) in the browser's time zone and include both the start and end day.
 - If some folders could not be searched, the results found are shown with a warning. Servers that cannot search non-ASCII text (no CHARSET UTF-8) return an error.
 
 ## Compose Behavior
 
 - Default signatures are inserted automatically for new messages only, below a `-- ` delimiter line unless the signature already starts with one. An untouched new message containing only the signature closes without a prompt and is not saved as a draft.
-- Replies and forwards preserve the quoted content without auto-inserting the default signature; users can add signatures manually if needed.
+- Replies and forwards preserve the quoted content without auto-inserting the default signature; any signature can be inserted at the cursor from the compose window's "Signature" menu.
 - Once a reply or forward is delivered, the original message is flagged `\Answered` / `$Forwarded`. Reply/forward drafts record the original (an `X-MMail-Original` header), so this also works when the draft is resumed and sent later (the header is never part of the sent message).
 - Opening another compose window, or signing out, saves the current one as a draft first (and asks before discarding it if saving fails).
 - Recipients are separated by commas or semicolons; quoted display names such as `"Doe, John" <j@example.com>` are kept intact. Drafts keep recipients that are not valid addresses yet (e.g. `yamada@`) exactly as typed and restore them when reopened (stored as the display name of the undeliverable address `incomplete@m-mail.invalid`; sending such a recipient is refused).
-- On IMAP servers without UIDPLUS, the UID of a saved draft is looked up by Message-ID; if it cannot be found, the draft is replaced/deleted by Message-ID, so autosaves never pile up copies. Deleting a message flags it `\Deleted` and expunges only when no other message is flagged `\Deleted`; otherwise (another client flagged messages) it stays flagged `\Deleted`, hidden from the list.
-- Temporary send failures (SMTP 4xx, connection errors) are retried for up to 48 hours after queueing, with exponential backoff (30 seconds doubling, capped at 1 hour). When only some recipients are refused temporarily (e.g. greylisting), the message is delivered to the accepted ones and only the refused ones are retried later (nobody receives it twice); those still refused when the retry period ends are reported as rejected.
+- On IMAP servers without UIDPLUS, the UID of a saved draft is looked up by Message-ID; if it cannot be found, the draft is replaced/deleted by Message-ID, so autosaves never pile up copies. A draft whose UID is unknown at send time is also found by Message-ID and deleted after delivery (or after a failed message was saved). Deleting a message flags it `\Deleted` and expunges only when no other message is flagged `\Deleted`; otherwise (another client flagged messages) it stays flagged `\Deleted`, hidden from the list.
+- Temporary send failures (SMTP 4xx, connection errors) are retried for up to 48 hours after queueing, with exponential backoff (30 seconds doubling, capped at 1 hour). When only some recipients are refused temporarily (e.g. greylisting), the message is delivered to the accepted ones and only the refused ones are retried later (nobody receives it twice); the Sent copy, draft deletion and original's flags happen once, as soon as any recipient has received it; those still refused when the retry period ends are reported as rejected.
 - If the SMTP server permanently rejects some recipients, the message is still delivered to the others and the rejected addresses are reported.
 - Failures caused by the account configuration (sending the password without TLS, a server not offering AUTH, a password that cannot be decrypted, an unknown TLS mode) are permanent and not retried.
 - A message that fails permanently (or whose retry period ends) is saved to the Drafts folder as it was to be sent (including Bcc), replacing its original draft if any (autosaves may lag behind what was sent).
@@ -248,11 +252,13 @@ For the current MVP these remain local preferences rather than server-side setti
 
 ## Mailbox Sync
 
-- The folder list is synced with IMAP LIST when an account starts and every 5 minutes afterwards; folders removed on the server are deleted from the database (an access to a vanished folder triggers an immediate resync). When a vanished folder and a newly listed one have the same UIDVALIDITY (a rename on the server), the folder is renamed in place and keeps its filters and notification settings (a folder m-mail never opened has no known UIDVALIDITY and is treated as deleted + created).
+- The folder list is synced with IMAP LIST when an account starts and every 5 minutes afterwards; folders removed on the server are deleted from the database (an access to a vanished folder triggers an immediate resync). When a vanished folder and a newly listed one have the same UIDVALIDITY (a rename on the server), the folder is renamed in place and keeps its filters and notification settings UIDVALIDITY is fetched for every folder on each sync (one LIST on servers with LIST-STATUS, else STATUS). A folder that keeps its name but changes UIDVALIDITY (deleted and recreated) makes clients reload it and restarts its IDLE watch. Changes of the `\Marked` / `\Unmarked` attributes are not treated as folder changes.
 - Folders with notifications enabled are watched with IMAP IDLE, at most 5 IDLE connections per account (6 including the operation connection, below Dovecot's default limit of 10). Enabling notifications for a 6th folder is refused (`IDLE_LIMIT_REACHED`). Filters for other folders run on a 1-minute poll, which also covers a watched folder while its IDLE connection is down.
 - New-mail notifications are not sent for messages that are already `\Seen` or that m-mail itself moved or stored there (filter catch-up after a restart, "Run now", ...). When more than 3 messages arrive at once, one "N new messages" notification is sent instead.
 - `\Noselect` folders cannot be opened, used as move targets or watched for new mail.
-- When the server rejects a login (e.g. wrong password), no connection of that account logs in again for 15 minutes (updating the account's password retries at once).
+- Folders with a special-use role (`Sent`, `Drafts`, `Trash`, ...) are shown among the special folders at the top of the sidebar even when the server nests them under INBOX (`INBOX.Sent`).
+- An IDLE connection closed by the server reconnects after about 10 seconds (10 → 20 → 40 seconds while short-lived disconnects repeat; login/SELECT failures use exponential backoff).
+- When the server rejects a login (e.g. wrong password), no connection of that account logs in again for 15 minutes (updating the account's password retries at once). Changing only an account's display name, sender name, address or SMTP settings does not reconnect IMAP.
 - A connection error is reported only while the operation connection fails or an IDLE connection failed 3 times in a row, and cleared on recovery.
 - On servers without SORT (e.g. Gmail), the first date/from/subject sort of a large folder fetches every envelope; later sorts use a cache.
 
@@ -265,9 +271,9 @@ For the current MVP these remain local preferences rather than server-side setti
 - The `to` condition matches the To header only (not Cc).
 - Matching messages are moved with the IMAP move path. The UI receives SSE updates for both source and target folders so message lists and unread counts refresh after the move.
 - Filters apply automatically to new mail: mail that was already there when a filter was created or enabled (or a source was added) is left alone. Mail that arrived while m-mail was stopped is caught up from the last processed position after a restart (without desktop notifications).
-- A message whose move failed is retried on the next pass. Failures that retrying cannot fix (quota exceeded, no permission, a server with neither MOVE nor UIDPLUS, ...) at once, and other server refusals after 3 consecutive attempts, leave the message unmoved (announced as new mail if the folder is watched) so the messages after it are still filtered. Connection errors are always retried.
-- "Run now" on a filter applies it to all existing messages in its source mailboxes (disabled filters can be run too). It runs in the background and reports the result (scanned / matched / moved) when done; a run stopped by its 30-minute limit or a failure continues where it stopped the next time.
-- Enabled filters that would move messages around in a loop (e.g. INBOX → X and X → INBOX) are rejected on save. A `\Noselect` folder cannot be a target.
+- A message whose move failed is retried on the next pass. Failures that retrying cannot fix (quota exceeded, no permission, ...) at once, and other server refusals after 3 consecutive attempts, leave the message unmoved (announced as new mail if the folder is watched) so the messages after it are still filtered. Connection errors are always retried.
+- "Run now" on a filter applies it to all existing messages in its source mailboxes (disabled filters can be run too). It runs in the background and reports the result (scanned / matched / moved / skipped) when done. Messages the server refuses to move (e.g. over quota) are skipped and the run goes on; a run stopped by its 30-minute limit or a connection error continues where it stopped the next time.
+- Enabled filters that would move messages around in a loop (e.g. INBOX → X and X → INBOX) are rejected on save. A `\Noselect` folder can be neither a target nor a source, and a filter whose only source is its target is rejected.
 - If a source mailbox disappears from the server, that condition is removed from its filters. A filter with other sources left keeps running on them; one left without any source is disabled.
 - A filter whose target disappears from the server (or can no longer be opened) is disabled, not deleted, and its target is cleared; pick a new target to enable it again.
 

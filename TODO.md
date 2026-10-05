@@ -16,8 +16,12 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
   - Automatic filters (IDLE and polled folders, catch-up after restart) and filter "Run now".
   - Folder create/delete/rename on the server being picked up by the 5-minute mailbox sync.
   - Servers without MOVE / UIDPLUS / SORT, `.`-delimited namespaces (`INBOX.`), and SMTP servers offering only AUTH LOGIN.
+  - Browser checks of the 2026-10-05 second-pass UI fixes (multi-selection across UIDVALIDITY changes, in-message `#` links, Signature menu, session-expiry re-login, sidebar special folders under `INBOX.`); they were type-checked only.
+  - Behind a reverse proxy: `Host` forwarding / `TRUSTED_ORIGINS` and the CSRF cookie.
 
 ## P1: Product Finish
+
+- [ ] Treat a folder listed without `\Noselect` but returning no STATUS (Dovecot lists a deleted folder that still has children this way) as unselectable, so filters targeting it are disabled instead of retrying TRYCREATE.
 
 - [ ] Improve search and sorting scalability.
   - Date/from/subject sorting uses UID SORT when the server supports it; otherwise sort keys are cached per mailbox/UIDVALIDITY, but the first sort of a large mailbox on such servers (e.g. Gmail) still fetches every envelope.
@@ -79,6 +83,7 @@ The following areas are implemented enough that they are no longer tracked as op
 - Added regression coverage for `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy` security headers.
 - Added queued-send outbox polling so compose surfaces sent and failed delivery states via toasts.
 - Added account sync status SSE notifications for reconnect/sync progress and failures.
+- Second functional review pass (2026-10-05): CSRF cookie `Path=/` with session lifetime, JSON CSRF errors and `TRUSTED_ORIGINS`, session-expiry re-login, APP_NAME on sign-in, label-only account edits without IMAP restart; UIDVALIDITY recorded for all folders (renames of any folder, recreation resets and IDLE restarts), `\Marked` ignored, Run now skips refused messages, no startup double filtering, suppression leaks, IDLE reconnect delay, filter source validation; detail date fallback, sniffed inline images, 404 for missing UIDs, moves without MOVE/UIDPLUS, unread SSE from list fetches, stable local sort, search term validation and local-time date ranges (`tz`); HTML+plain-footer quoting, mislabelled charsets, quoted encoded-word names, lenient QP/base64/encoded-words, body background, data: images, remote `<style>` url() following the image setting; post-delivery on first partial delivery, draft originals kept on re-create, Message-ID draft deletion without UIDPLUS, follow-up-aware outbox polling, compose kept across in-flight sends, Signature menu; selection tied to UIDVALIDITY, partial bulk failures stay checked, special folders at the sidebar root, filter/list refresh on SSE, search page fixes, filter summary, in-message anchors and 413 message.
 - Functional review pass (2026-10-05): filter stalls on permanent move failures, own-move/seen-mail notifications, IDLE limit handling, filter re-enable backlog, rename handling, search error reporting, outbox retry window/partial delivery/cleanup, non-UIDPLUS drafts, MIME charset/param/base64 leniency, sanitizer policy tests, and frontend compose/navigation fixes.
 - Added automatic mail filters with AND/OR condition matching, up to 64 conditions per filter, source mailbox scoping, IMAP move actions, and SSE refresh for moved messages.
 - IMAP op-client auto-reconnect with command timeouts, account retry/backoff and health checks; IDLE detects new mail by UID and catches up after reconnects.
