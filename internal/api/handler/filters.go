@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -32,9 +30,6 @@ func NewFilterHandler(database *db.DB, sessions *auth.SessionStore, manager *ima
 	return &FilterHandler{db: database, sessions: sessions, manager: manager}
 }
 
-// filterRunTimeout bounds one Run request.
-const filterRunTimeout = 5 * time.Minute
-
 // GET /api/filters
 func (h *FilterHandler) List(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
@@ -57,6 +52,12 @@ func (h *FilterHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if !h.validateFilterParams(w, r, userID, "", &req) {
 		return
 	}
+	if req.Enabled {
+		if err := h.resetStaleSourcePositions(r.Context(), "", req.AccountID, filterSources(req.Conditions)); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+	}
 	filter, err := h.db.CreateFilter(r.Context(), userID, req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
@@ -77,6 +78,33 @@ func (h *FilterHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.validateFilterParams(w, r, userID, filterID, &req) {
 		return
+	}
+	old, err := h.db.GetFilter(r.Context(), userID, filterID)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "filter not found", "NOT_FOUND")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
+	if req.Enabled {
+		// Sources this filter starts to apply to: all of them when it is
+		// (re-)enabled, else those added.
+		var activeBefore map[string]bool
+		if old.Enabled && old.AccountID == req.AccountID {
+			activeBefore = filterSources(old.Conditions)
+		}
+		newSources := map[string]bool{}
+		for id := range filterSources(req.Conditions) {
+			if !activeBefore[id] {
+				newSources[id] = true
+			}
+		}
+		if err := h.resetStaleSourcePositions(r.Context(), filterID, req.AccountID, newSources); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
 	}
 	filter, err := h.db.UpdateFilter(r.Context(), userID, filterID, req)
 	if errors.Is(err, db.ErrNotFound) {
@@ -107,8 +135,10 @@ func (h *FilterHandler) Delete(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/filters/:filterID/run
 // Applies the filter (even a disabled one) to the messages already in its
-// source mailboxes. 200 {"scanned","matched","moved"}; a failed move ends
-// the run with 502 IMAP_ERROR whose body also carries the counts so far.
+// source mailboxes. The run happens in the background: 202 {"started":
+// true} once it started; its result arrives as a filter.run_done event
+// (scanned / matched / moved, and error if it stopped early). A run that
+// was interrupted continues where it stopped when started again.
 func (h *FilterHandler) Run(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	filterID := chi.URLParam(r, "filterID")
@@ -121,37 +151,28 @@ func (h *FilterHandler) Run(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
 	}
-	client := h.manager.GetOpClient(filter.AccountID)
-	if client == nil {
+	if client := h.manager.GetOpClient(filter.AccountID); client == nil {
 		writeError(w, http.StatusServiceUnavailable, "account not connected", "ACCOUNT_NOT_CONNECTED")
+		return
+	}
+	target, err := h.db.GetMailboxByID(r.Context(), filter.TargetMailboxID)
+	if filter.TargetMailboxID == "" || err != nil || target.AccountID != filter.AccountID {
+		writeError(w, http.StatusBadRequest, "target mailbox not found", "BAD_REQUEST")
+		return
+	}
+	if !target.Selectable() {
+		writeError(w, http.StatusBadRequest, "target mailbox cannot receive mail", "BAD_REQUEST")
 		return
 	}
 	if _, busy := h.running.LoadOrStore(filter.ID, struct{}{}); busy {
 		writeError(w, http.StatusConflict, "the filter is already running", "FILTER_RUNNING")
 		return
 	}
-	defer h.running.Delete(filter.ID)
-
-	ctx, cancel := context.WithTimeout(r.Context(), filterRunTimeout)
-	defer cancel()
-	result, err := imappkg.RunFilter(ctx, client, h.db, h.manager.Broker(), userID, filter)
-	if errors.Is(err, imappkg.ErrFilterTargetMissing) {
-		writeError(w, http.StatusBadRequest, "target mailbox not found", "BAD_REQUEST")
+	if err := h.manager.StartFilterRun(userID, filter, func() { h.running.Delete(filter.ID) }); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "account not connected", "ACCOUNT_NOT_CONNECTED")
 		return
 	}
-	if err != nil {
-		slog.Warn("filter run failed", "filter", filter.ID, "moved", result.Moved, "error", err)
-		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"error": fmt.Sprintf("the mail server could not complete the run; %d of %d matching messages were moved",
-				result.Moved, result.Matched),
-			"code":    "IMAP_ERROR",
-			"scanned": result.Scanned,
-			"matched": result.Matched,
-			"moved":   result.Moved,
-		})
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
+	writeJSON(w, http.StatusAccepted, map[string]bool{"started": true})
 }
 
 // validateFilterParams checks req for a create (filterID "") or an update
@@ -166,8 +187,13 @@ func (h *FilterHandler) validateFilterParams(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusNotFound, "account not found", "NOT_FOUND")
 		return false
 	}
-	if !h.mailboxBelongsToAccount(r.Context(), req.TargetMailboxID, req.AccountID) {
+	target, err := h.db.GetMailboxByID(r.Context(), req.TargetMailboxID)
+	if err != nil || target.AccountID != req.AccountID {
 		writeError(w, http.StatusBadRequest, "target mailbox not found", "BAD_REQUEST")
+		return false
+	}
+	if !target.Selectable() {
+		writeError(w, http.StatusBadRequest, "target mailbox cannot receive mail (\\Noselect)", "BAD_REQUEST")
 		return false
 	}
 	for _, condition := range req.Conditions {
@@ -228,6 +254,54 @@ func (h *FilterHandler) filterCycle(ctx context.Context, filterID string, req *d
 func (h *FilterHandler) mailboxBelongsToAccount(ctx context.Context, mailboxID, accountID string) bool {
 	mailbox, err := h.db.GetMailboxByID(ctx, mailboxID)
 	return err == nil && mailbox.AccountID == accountID
+}
+
+// filterSources returns the source mailbox IDs of conditions.
+func filterSources(conditions []db.FilterCondition) map[string]bool {
+	ids := map[string]bool{}
+	for _, c := range conditions {
+		if c.Field == "mailbox" && c.Value != "" {
+			ids[c.Value] = true
+		}
+	}
+	return ids
+}
+
+// resetStaleSourcePositions forgets the filter pass position of the given
+// source mailboxes of a filter (filterID, "" = new) about to be saved
+// enabled, so automatic filtering starts at their current end. A position
+// only advances while some enabled filter covers the mailbox: without the
+// reset, a filter enabled (or a source added) later would be applied to
+// everything delivered meanwhile. Mailboxes another enabled filter covers
+// already, or whose IDLE loop is watching them, have an up-to-date position
+// and keep it. It must run before the filter is saved, so no filter pass
+// sees the filter together with the stale position.
+func (h *FilterHandler) resetStaleSourcePositions(ctx context.Context, filterID, accountID string, sources map[string]bool) error {
+	if len(sources) == 0 {
+		return nil
+	}
+	enabled, err := h.db.ListEnabledFiltersForAccount(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	covered := map[string]bool{}
+	for _, f := range enabled {
+		if f.ID == filterID {
+			continue
+		}
+		for id := range filterSources(f.Conditions) {
+			covered[id] = true
+		}
+	}
+	for id := range sources {
+		if covered[id] || h.manager.IsIDLEWatching(accountID, id) {
+			continue
+		}
+		if err := h.db.ClearLastUID(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (h *FilterHandler) baselineSourceMailboxes(filter db.MailFilter) {

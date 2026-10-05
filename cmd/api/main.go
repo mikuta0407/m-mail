@@ -49,7 +49,15 @@ func main() {
 		slog.Error("failed to open database", "error", err)
 		os.Exit(1)
 	}
-	defer database.Close()
+	// Closed at the end of main, after the IMAP manager has stopped; left
+	// open if the manager's goroutines did not stop in time (they may still
+	// be writing, and the process is about to exit anyway).
+	closeDB := true
+	defer func() {
+		if closeDB {
+			database.Close()
+		}
+	}()
 	slog.Info("database ready", "path", cfg.DBPath)
 
 	crypto, err := auth.NewCrypto(cfg.AppSecretKey)
@@ -149,13 +157,21 @@ func main() {
 		slog.Error("outbox worker did not stop in time")
 	}
 
-	if err := manager.Shutdown(shutdownCtx); err != nil {
-		slog.Error("imap manager shutdown error", "error", err)
+	// The manager gets its own deadline: a slow HTTP drain must not use
+	// up the time its goroutines need to stop before the DB is closed.
+	// Cancelling closes their IMAP connections, so they stop promptly.
+	managerCtx, cancelManager := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelManager()
+	if err := manager.Shutdown(managerCtx); err != nil {
+		slog.Error("imap manager shutdown error; leaving the database open", "error", err)
+		closeDB = false
 	}
 
 	slog.Info("shutdown complete")
 	if exitCode != 0 {
-		database.Close()
+		if closeDB {
+			database.Close()
+		}
 		os.Exit(exitCode)
 	}
 }

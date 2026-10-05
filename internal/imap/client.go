@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	imap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 
 	"github.com/mikuta0407/m-mail/internal/netguard"
@@ -33,6 +34,84 @@ const (
 // ErrClientClosed is returned by Do after Close has been called.
 var ErrClientClosed = errors.New("imap: client closed")
 
+// ErrAuthFailed marks a login the server rejected (wrong password, account
+// locked, ...), as opposed to a connection or server failure.
+var ErrAuthFailed = errors.New("imap: authentication failed")
+
+// authBackoff is how long every connection of an account waits after the
+// server rejected a login. Retrying a wrong password every minute from up
+// to six connections is what gets an IP banned (fail2ban and the like); a
+// password change in m-mail restarts the account and with it the wait. A
+// variable so tests can shorten it.
+var authBackoff = 15 * time.Minute
+
+// authGate is shared by all connections (op and IDLE) of one account: once
+// one login is rejected, none of them logs in again before the gate opens.
+// A nil *authGate never blocks.
+type authGate struct {
+	mu      sync.Mutex
+	until   time.Time
+	lastErr error
+}
+
+// check returns an error wrapping ErrAuthFailed while logins are paused.
+func (g *authGate) check() error {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if now := time.Now(); now.Before(g.until) {
+		return fmt.Errorf("imap: login paused after authentication failure (retry in %s): %w",
+			g.until.Sub(now).Round(time.Second), g.lastErr)
+	}
+	return nil
+}
+
+// remaining returns how long logins are still paused (0 if not).
+func (g *authGate) remaining() time.Duration {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return max(time.Until(g.until), 0)
+}
+
+// report records the outcome of a login attempt: a rejection closes the
+// gate for authBackoff, a successful login opens it.
+func (g *authGate) report(err error) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	switch {
+	case err == nil:
+		g.until, g.lastErr = time.Time{}, nil
+	case errors.Is(err, ErrAuthFailed):
+		g.until, g.lastErr = time.Now().Add(authBackoff), err
+	}
+}
+
+// isAuthRejection reports whether a LOGIN error is the server refusing the
+// credentials rather than a temporary condition.
+func isAuthRejection(err error) bool {
+	var imapErr *imap.Error
+	if !errors.As(err, &imapErr) {
+		return false
+	}
+	switch imapErr.Code {
+	case imap.ResponseCodeAuthenticationFailed, imap.ResponseCodeAuthorizationFailed,
+		imap.ResponseCodeExpired, imap.ResponseCodePrivacyRequired, imap.ResponseCodeContactAdmin:
+		return true
+	case imap.ResponseCodeUnavailable, imap.ResponseCodeLimit, imap.ResponseCodeInUse,
+		imap.ResponseCodeServerBug:
+		return false
+	}
+	return imapErr.Type == imap.StatusResponseTypeNo
+}
+
 // Client wraps an imapclient.Client with exclusive, serialised access.
 // All IMAP operations must go through Do() to prevent command interleaving.
 //
@@ -46,6 +125,12 @@ type Client struct {
 
 	params connectParams
 	closed atomic.Bool
+	// done is closed by Close; it abandons a dial in progress.
+	done      chan struct{}
+	closeOnce sync.Once
+	// gate, if set, pauses logins after an authentication failure; it is
+	// shared with the account's IDLE connections.
+	gate *authGate
 
 	connMu sync.Mutex // guards conn; held only briefly (never across I/O)
 	conn   *imapclient.Client
@@ -72,6 +157,7 @@ type connectParams struct {
 func NewClient(host, port, tlsMode, username, password string) *Client {
 	return &Client{
 		sem:    make(chan struct{}, 1),
+		done:   make(chan struct{}),
 		params: connectParams{host: host, port: port, tlsMode: tlsMode, username: username, password: password},
 	}
 }
@@ -167,8 +253,10 @@ func runWithTimeout(conn *imapclient.Client, fn func(*imapclient.Client) error) 
 		fired.Store(true)
 		conn.Close()
 	})
+	// Deferred so that a panic in fn (recovered further up) cannot leave
+	// the timer to close the shared connection minutes later.
+	defer timer.Stop()
 	err = fn(conn)
-	timer.Stop()
 	return fired.Load(), err
 }
 
@@ -189,7 +277,13 @@ func (c *Client) ensureConnLocked() (*imapclient.Client, error) {
 			c.nextDialAt.Sub(now).Round(time.Second), c.lastDialErr)
 	}
 
-	conn, err := dial(c.params, nil)
+	if err := c.gate.check(); err != nil {
+		return nil, err
+	}
+	conn, err := dialUntil(c.done, c.params, nil)
+	if !errors.Is(err, ErrClientClosed) {
+		c.gate.report(err)
+	}
 	if err != nil {
 		if c.backoff == 0 {
 			c.backoff = initialBackoff
@@ -242,6 +336,7 @@ func (c *Client) Ping(ctx context.Context) error {
 // command; closing the socket makes that command fail promptly.
 func (c *Client) Close() {
 	c.closed.Store(true)
+	c.closeOnce.Do(func() { close(c.done) })
 	c.connMu.Lock()
 	conn := c.conn
 	c.conn = nil
@@ -299,9 +394,38 @@ func dial(p connectParams, opts *imapclient.Options) (*imapclient.Client, error)
 	timer.Stop()
 	if err != nil {
 		conn.Close()
+		if isAuthRejection(err) {
+			return nil, fmt.Errorf("login: %w: %w", ErrAuthFailed, err)
+		}
 		return nil, fmt.Errorf("login: %w", err)
 	}
 	return conn, nil
+}
+
+// dialUntil is dial that gives up (ErrClientClosed) as soon as stop is
+// closed, instead of waiting up to dialTimeout + loginTimeout; a
+// connection completing after that is closed again.
+func dialUntil(stop <-chan struct{}, p connectParams, opts *imapclient.Options) (*imapclient.Client, error) {
+	type result struct {
+		conn *imapclient.Client
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		conn, err := dial(p, opts)
+		ch <- result{conn, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.conn, r.err
+	case <-stop:
+		go func() {
+			if r := <-ch; r.conn != nil {
+				r.conn.Close()
+			}
+		}()
+		return nil, ErrClientClosed
+	}
 }
 
 // dialStartTLSWithTimeout is imapclient.DialStartTLS with a bound on the

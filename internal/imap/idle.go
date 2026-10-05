@@ -56,6 +56,15 @@ type IDLEConfig struct {
 	// (or a filter's target) does not exist, so the mailbox list gets
 	// resynced instead of the loop retrying forever.
 	OnMailboxGone func()
+	// OnReady, if set, is called whenever a connection starts watching the
+	// mailbox, and OnError after each failed connection, so the manager
+	// can track the loop's health. Without them (a loop run on its own)
+	// the loop publishes sync.status "idle" / "error" itself.
+	OnReady func()
+	OnError func(err error)
+	// Gate, if set, is the account's login gate shared with its other
+	// connections (see authGate).
+	Gate *authGate
 }
 
 // idleState survives reconnects so that messages arriving while the
@@ -75,6 +84,11 @@ type idleState struct {
 	// retry is set when a filter move failed: lastUID stays before the
 	// message, which is retried after filterPollInterval.
 	retry bool
+	// failures counts consecutive failed moves of the same message.
+	failures moveFailures
+	// pending collects the mail.new events of one check, published
+	// together (or as one mail.new_batch) when it ends.
+	pending []notify.MailNewData
 	// ready is set once a connection got as far as watching the mailbox;
 	// it resets the reconnect backoff.
 	ready bool
@@ -98,20 +112,29 @@ func IDLELoop(ctx context.Context, cfg IDLEConfig) {
 		if state.ready && time.Since(started) >= idleHealthyAfter {
 			backoff = idleRetryDelay
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		wait := backoff
-		if err != nil && ctx.Err() == nil {
+		if err != nil {
 			if errors.Is(err, errIDLEDial) {
 				wait = max(wait, idleDialRetryMin)
 			}
+			// After a rejected login, wait as long as the whole account.
+			wait = max(wait, cfg.Gate.remaining())
 			if isMailboxGone(err) && cfg.OnMailboxGone != nil {
 				cfg.OnMailboxGone()
 			}
 			slog.Warn("imap: IDLE loop error, reconnecting",
 				"account", cfg.Account.ID, "mailbox", cfg.Mailbox.Name, "error", err, "backoff", wait)
-			cfg.Broker.Publish(cfg.UserID, notify.Event{
-				Type: notify.EventSyncStatus,
-				Data: notify.SyncStatusData{AccountID: cfg.Account.ID, Status: "error", Message: "connection lost, reconnecting"},
-			})
+			if cfg.OnError != nil {
+				cfg.OnError(err)
+			} else {
+				cfg.Broker.Publish(cfg.UserID, notify.Event{
+					Type: notify.EventSyncStatus,
+					Data: notify.SyncStatusData{AccountID: cfg.Account.ID, Status: "error", Message: "connection lost, reconnecting"},
+				})
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -136,7 +159,10 @@ func runIDLE(ctx context.Context, cfg *IDLEConfig, state *idleState) error {
 	}
 
 	a := cfg.Account
-	conn, err := dial(connectParams{
+	if err := cfg.Gate.check(); err != nil {
+		return fmt.Errorf("%w: %w", errIDLEDial, err)
+	}
+	conn, err := dialUntil(ctx.Done(), connectParams{
 		host:     a.IMAPHost,
 		port:     fmt.Sprintf("%d", a.IMAPPort),
 		tlsMode:  a.IMAPTLS,
@@ -167,10 +193,21 @@ func runIDLE(ctx context.Context, cfg *IDLEConfig, state *idleState) error {
 			},
 		},
 	})
+	if !errors.Is(err, ErrClientClosed) {
+		cfg.Gate.report(err)
+	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("%w: %w", errIDLEDial, err)
 	}
 	defer conn.Close()
+	// Cancellation (account stopped, shutdown) closes the connection, which
+	// makes whatever command is in flight (SELECT, a check) fail at once
+	// instead of running to its timeout.
+	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stopClose()
 
 	// Bound every command on this connection; IDLE itself is unbounded but
 	// its liveness is watched via idleCmd.Wait / TCP keepalive.
@@ -255,14 +292,28 @@ func runIDLE(ctx context.Context, cfg *IDLEConfig, state *idleState) error {
 		state.uidValidity = selectData.UIDValidity
 	}
 
-	state.ready = true
-	cfg.Broker.Publish(cfg.UserID, notify.Event{
-		Type: notify.EventSyncStatus,
-		Data: notify.SyncStatusData{AccountID: cfg.Account.ID, Status: "idle"},
-	})
+	if !catchUp {
+		// First connect or new UIDVALIDITY: the stored unread count may
+		// be stale, and no check runs until something changes.
+		if err := cmd(func() error { return fetchAndPublishUnread(ctx, cfg, conn) }); err != nil {
+			return err
+		}
+	}
 
-	// check runs checkMailbox until a capped backlog is worked off.
+	state.ready = true
+	if cfg.OnReady != nil {
+		cfg.OnReady()
+	} else {
+		cfg.Broker.Publish(cfg.UserID, notify.Event{
+			Type: notify.EventSyncStatus,
+			Data: notify.SyncStatusData{AccountID: cfg.Account.ID, Status: "idle"},
+		})
+	}
+
+	// check runs checkMailbox until a capped backlog is worked off, then
+	// announces the new mail it found.
 	check := func() error {
+		defer publishNewMail(cfg, state)
 		for {
 			if err := cmd(func() error { return checkMailbox(ctx, cfg, conn, state) }); err != nil {
 				return err
@@ -405,32 +456,72 @@ func baselineUID(conn *imapclient.Client, selectData *imap.SelectData) (imap.UID
 	return maxUID, nil
 }
 
+// newMailBatchThreshold is the most mail.new events one check publishes
+// for a mailbox; more new messages are announced by one mail.new_batch.
+const newMailBatchThreshold = 3
+
+// publishNewMail publishes the mail.new events collected by a check.
+func publishNewMail(cfg *IDLEConfig, state *idleState) {
+	events := state.pending
+	state.pending = nil
+	if len(events) == 0 || cfg.Broker == nil {
+		return
+	}
+	if len(events) > newMailBatchThreshold {
+		cfg.Broker.Publish(cfg.UserID, notify.Event{
+			Type: notify.EventMailNewBatch,
+			Data: notify.MailNewBatchData{AccountID: cfg.Account.ID, MailboxID: cfg.Mailbox.ID, Count: len(events)},
+		})
+		return
+	}
+	for _, event := range events {
+		cfg.Broker.Publish(cfg.UserID, notify.Event{Type: notify.EventMailNew, Data: event})
+	}
+}
+
+// loadFilterContext returns the account's enabled filters and the mailboxes
+// they refer to, by ID.
+func loadFilterContext(ctx context.Context, cfg *IDLEConfig) ([]db.MailFilter, map[string]db.Mailbox, error) {
+	mailboxByID := map[string]db.Mailbox{cfg.Mailbox.ID: cfg.Mailbox}
+	if cfg.OpClient == nil {
+		return nil, mailboxByID, nil
+	}
+	filters, err := cfg.Database.ListEnabledFiltersForAccount(ctx, cfg.Account.ID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list filters: %w", err)
+	}
+	if len(filters) == 0 {
+		return nil, mailboxByID, nil
+	}
+	mailboxes, err := cfg.Database.ListMailboxes(ctx, cfg.Account.ID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list mailboxes for filters: %w", err)
+	}
+	for _, mailbox := range mailboxes {
+		mailboxByID[mailbox.ID] = mailbox
+	}
+	return filters, mailboxByID, nil
+}
+
 // checkMailbox applies mail filters to up to maxFilterCandidatesBatch
-// messages with UID > state.lastUID, publishes mail.new for those that stay
-// in the mailbox (unless part of the startup backlog) and then refreshes the
-// unread count.
+// messages with UID > state.lastUID, queues mail.new for those that stay
+// in the mailbox (unless part of the startup backlog, already \Seen or
+// put there by m-mail itself) and then refreshes the unread count.
 func checkMailbox(ctx context.Context, cfg *IDLEConfig, conn *imapclient.Client, state *idleState) error {
 	state.more, state.retry = false, false
 
-	filters, err := cfg.Database.ListEnabledFiltersForAccount(ctx, cfg.Account.ID)
+	filters, mailboxByID, err := loadFilterContext(ctx, cfg)
 	if err != nil {
-		slog.Warn("imap: list filters failed", "account", cfg.Account.ID, "error", err)
-		filters = nil
-	}
-	if cfg.OpClient == nil {
-		filters = nil
-	}
-	mailboxByID := map[string]db.Mailbox{cfg.Mailbox.ID: cfg.Mailbox}
-	if len(filters) > 0 {
-		mailboxes, err := cfg.Database.ListMailboxes(ctx, cfg.Account.ID)
-		if err != nil {
-			slog.Warn("imap: list mailboxes for filters failed", "account", cfg.Account.ID, "error", err)
-		} else {
-			for _, mailbox := range mailboxes {
-				mailboxByID[mailbox.ID] = mailbox
-			}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-	} else {
+		// Without the filter list, new mail must not be passed over
+		// unfiltered: keep the position and look again shortly.
+		slog.Warn("imap: load filters failed, retrying", "account", cfg.Account.ID, "error", err)
+		state.retry = true
+		return fetchAndPublishUnread(ctx, cfg, conn)
+	}
+	if len(filters) == 0 {
 		// Nothing to filter: the backlog needs no look.
 		state.lastUID = max(state.lastUID, state.notifyAfter)
 	}
@@ -485,25 +576,38 @@ func checkMailbox(ctx context.Context, cfg *IDLEConfig, conn *imapclient.Client,
 			}
 			if len(filters) > 0 {
 				candidate := candidateFromFetchMessage(msg)
-				result, err := ApplyFiltersToCandidate(ctx, cfg.OpClient, cfg.Database, cfg.Broker, cfg.UserID, cfg.Mailbox, state.uidValidity, mailboxByID, filters, candidate)
+				catchUp := uid <= state.notifyAfter
+				result, err := ApplyFiltersToCandidate(ctx, cfg.OpClient, cfg.Database, cfg.Broker, cfg.UserID, cfg.Mailbox, state.uidValidity, mailboxByID, filters, candidate, catchUp)
 				if err != nil {
-					// Stop before this message so it is retried, rather
-					// than left unfiltered for good.
-					slog.Warn("imap: apply filter to new message failed", "mailbox", cfg.Mailbox.Name, "uid", candidate.UID, "error", err)
 					if isMailboxGone(err) && cfg.OnMailboxGone != nil {
 						cfg.OnMailboxGone()
 					}
-					state.retry, state.more = true, false
-					break
-				}
-				if result.Moved {
+					if !state.failures.skip(uid, err) {
+						// Stop before this message so it is retried,
+						// rather than left unfiltered for good.
+						slog.Warn("imap: apply filter to new message failed, retrying", "mailbox", cfg.Mailbox.Name, "uid", candidate.UID, "error", err)
+						state.retry, state.more = true, false
+						break
+					}
+					// The server keeps refusing: leave the message here
+					// (and announce it) instead of holding up the
+					// mailbox.
+					slog.Warn("imap: apply filter to new message failed, leaving it unfiltered", "mailbox", cfg.Mailbox.Name, "uid", candidate.UID, "error", err)
+				} else if result.Moved {
 					state.lastUID = uid
 					continue
 				}
 			}
 			state.lastUID = uid
-			if uid <= state.notifyAfter || msg.Envelope == nil {
+			if msg.Envelope == nil {
 				continue
+			}
+			// Consume a registration even for mail that is not announced
+			// anyway (\Seen, backlog): left over, it would hide the next
+			// unrelated arrival.
+			ownArrival := arrivals.take(cfg.Mailbox.ID, msg.Envelope.MessageID)
+			if ownArrival || uid <= state.notifyAfter || slices.Contains(msg.Flags, imap.FlagSeen) {
+				continue // moved or saved here by m-mail itself, backlog, or already read
 			}
 			event := notify.MailNewData{
 				AccountID: cfg.Account.ID,
@@ -515,15 +619,12 @@ func checkMailbox(ctx context.Context, cfg *IDLEConfig, conn *imapclient.Client,
 			for _, addr := range convertIMAPAddresses(msg.Envelope.From) {
 				event.From = append(event.From, notify.Address{Name: addr.Name, Address: addr.Address})
 			}
-			cfg.Broker.Publish(cfg.UserID, notify.Event{
-				Type: notify.EventMailNew,
-				Data: event,
-			})
+			state.pending = append(state.pending, event)
 		}
 	}
 	// Let the periodic filter pass (once this loop stops) continue here.
 	if state.lastUID > startUID {
-		_ = cfg.Database.UpdateLastUID(ctx, cfg.Mailbox.ID, int64(state.lastUID))
+		_ = cfg.Database.AdvanceLastUID(ctx, cfg.Mailbox.ID, int64(state.uidValidity), int64(state.lastUID))
 		cfg.Mailbox.LastUID = int64(state.lastUID)
 	}
 

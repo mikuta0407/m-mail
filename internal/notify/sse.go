@@ -28,6 +28,13 @@ const (
 	// account changed on the server (mailboxes added, removed or their
 	// attributes changed) and must be refetched.
 	EventMailboxesChanged EventType = "mailboxes.changed"
+	// EventMailNewBatch replaces the individual mail.new events of one
+	// check when more than a few messages arrived in a mailbox at once, so
+	// clients show a single "N new messages" notification.
+	EventMailNewBatch EventType = "mail.new_batch"
+	// EventFilterRunDone reports the result of an asynchronous filter run
+	// (POST /api/filters/{id}/run).
+	EventFilterRunDone EventType = "filter.run_done"
 )
 
 // Event is a single SSE event.
@@ -44,6 +51,22 @@ type MailNewData struct {
 	Subject   string    `json:"subject"`
 	From      []Address `json:"from"`
 	Date      time.Time `json:"date"`
+}
+
+// MailNewBatchData is the payload for mail.new_batch events.
+type MailNewBatchData struct {
+	AccountID string `json:"account_id"`
+	MailboxID string `json:"mailbox_id"`
+	Count     int    `json:"count"`
+}
+
+// FilterRunDoneData is the payload for filter.run_done events.
+type FilterRunDoneData struct {
+	FilterID string `json:"filter_id"`
+	Scanned  int    `json:"scanned"`
+	Matched  int    `json:"matched"`
+	Moved    int    `json:"moved"`
+	Error    string `json:"error,omitempty"`
 }
 
 // MailMovedData is the payload for mail.moved events.

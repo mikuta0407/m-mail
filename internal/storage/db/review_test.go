@@ -2,7 +2,6 @@ package db_test
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"testing"
 
@@ -80,8 +79,11 @@ func TestDeleteMailboxesExceptHandlesFilters(t *testing.T) {
 	if err != nil || f.Enabled || len(f.Conditions) != 0 {
 		t.Fatalf("loses: %+v, %v", f, err)
 	}
-	if _, err := database.GetFilter(ctx, userID, losesTarget.ID); !errors.Is(err, storagedb.ErrNotFound) {
-		t.Fatalf("filter targeting removed mailbox: err = %v, want ErrNotFound", err)
+	// A filter targeting the removed mailbox is kept, disabled and without
+	// a target, so the user can pick a new one.
+	f, err = database.GetFilter(ctx, userID, losesTarget.ID)
+	if err != nil || f.Enabled || f.TargetMailboxID != "" || len(f.Conditions) != 1 {
+		t.Fatalf("filter targeting removed mailbox: %+v, %v", f, err)
 	}
 }
 

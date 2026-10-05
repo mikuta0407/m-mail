@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -128,17 +129,35 @@ func (db *DB) GetMailboxByID(ctx context.Context, mailboxID string) (Mailbox, er
 	return m, err
 }
 
-// ListNotifyMailboxes returns mailboxes with notify_enabled=true for an account,
-// up to maxCount (for IDLE connection limit). Only prefs of the account's
-// owner count.
+// unselectableSQL is true for a mailbox row m whose attributes say it
+// cannot be selected (\Noselect, \NonExistent).
+const unselectableSQL = `EXISTS (SELECT 1 FROM json_each(m.attributes) WHERE lower(value) IN ('\noselect', '\nonexistent'))`
+
+// Selectable reports whether the mailbox can be selected (opened, watched,
+// moved into): it is neither \Noselect nor \NonExistent.
+func (m Mailbox) Selectable() bool {
+	for _, attr := range m.Attributes {
+		if strings.EqualFold(attr, `\Noselect`) || strings.EqualFold(attr, `\NonExistent`) {
+			return false
+		}
+	}
+	return true
+}
+
+// ListNotifyMailboxes returns the selectable mailboxes with
+// notify_enabled=true for an account, by name, up to maxCount (<= 0: all).
+// Only prefs of the account's owner count.
 func (db *DB) ListNotifyMailboxes(ctx context.Context, accountID string, maxCount int) ([]Mailbox, error) {
+	if maxCount <= 0 {
+		maxCount = -1 // SQLite: no limit
+	}
 	rows, err := db.QueryContext(ctx, `
 		SELECT m.id, m.account_id, m.name, m.delimiter, m.attributes,
 		       m.uid_validity, m.last_uid, m.last_uid_set, m.last_sync_at, m.unread_count
 		FROM mailboxes m
 		JOIN accounts a ON a.id = m.account_id
 		JOIN mailbox_notification_prefs p ON p.mailbox_id = m.id AND p.user_id = a.user_id
-		WHERE m.account_id = ? AND p.notify_enabled = 1
+		WHERE m.account_id = ? AND p.notify_enabled = 1 AND NOT `+unselectableSQL+`
 		ORDER BY m.name ASC
 		LIMIT ?`,
 		accountID, maxCount,
@@ -157,6 +176,38 @@ func (db *DB) ListNotifyMailboxes(ctx context.Context, accountID string, maxCoun
 		result = append(result, m)
 	}
 	return result, rows.Err()
+}
+
+// CountNotifyMailboxes counts the account's selectable mailboxes with
+// notify_enabled=true (owner's prefs only), not counting excludeMailboxID.
+func (db *DB) CountNotifyMailboxes(ctx context.Context, accountID, excludeMailboxID string) (int, error) {
+	var n int
+	err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM mailboxes m
+		JOIN accounts a ON a.id = m.account_id
+		JOIN mailbox_notification_prefs p ON p.mailbox_id = m.id AND p.user_id = a.user_id
+		WHERE m.account_id = ? AND p.notify_enabled = 1 AND m.id != ? AND NOT `+unselectableSQL,
+		accountID, excludeMailboxID,
+	).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("count notify mailboxes: %w", err)
+	}
+	return n, nil
+}
+
+// RenameMailbox gives a mailbox row a new name in place (the folder was
+// renamed on the server), keeping its ID and with it the filters,
+// notification settings and positions that refer to it.
+func (db *DB) RenameMailbox(ctx context.Context, accountID, mailboxID, newName string) error {
+	_, err := db.ExecContext(ctx,
+		`UPDATE mailboxes SET name = ? WHERE id = ? AND account_id = ?`,
+		newName, mailboxID, accountID,
+	)
+	if err != nil {
+		return fmt.Errorf("rename mailbox: %w", err)
+	}
+	return nil
 }
 
 // GetMailboxByAttribute finds the mailbox of an account whose attributes
@@ -242,10 +293,12 @@ func (db *DB) UpdateUnreadCount(ctx context.Context, mailboxID string, count int
 
 // DeleteMailboxesExcept removes the account's mailboxes whose name is not in
 // keep (they no longer exist on the server) and returns the removed rows.
-// Notification prefs and filters targeting a removed mailbox go with it (FK
-// cascade). Filters using a removed mailbox as a source lose that condition;
-// one left without any source mailbox is disabled rather than deleted, so
-// the user can pick a new source instead of recreating it.
+// Notification prefs of a removed mailbox go with it (FK cascade). Filters
+// targeting it are disabled and lose their target (ON DELETE SET NULL), so
+// the user can pick a new one instead of recreating them. Filters using a
+// removed mailbox as a source lose that condition; one left without any
+// source mailbox is disabled too, while one with other sources left keeps
+// running on those.
 func (db *DB) DeleteMailboxesExcept(ctx context.Context, accountID string, keep []string) ([]Mailbox, error) {
 	keepSet := make(map[string]bool, len(keep))
 	for _, name := range keep {
@@ -271,6 +324,14 @@ func (db *DB) DeleteMailboxesExcept(ctx context.Context, accountID string, keep 
 	}
 	defer tx.Rollback()
 	for _, mb := range removed {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE mail_filters
+			SET enabled = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+			WHERE account_id = ? AND target_mailbox_id = ?`,
+			accountID, mb.ID,
+		); err != nil {
+			return nil, fmt.Errorf("disable filters targeting mailbox: %w", err)
+		}
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM mail_filter_conditions
 			WHERE field = 'mailbox' AND value = ?

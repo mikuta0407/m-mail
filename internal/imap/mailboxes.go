@@ -2,6 +2,7 @@ package imap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -44,6 +45,29 @@ func ListMailboxes(ctx context.Context, c *Client) ([]MailboxInfo, error) {
 		return nil
 	})
 	return infos, err
+}
+
+// statusUIDValidities returns the UIDVALIDITY of each named mailbox, read
+// with STATUS. Mailboxes whose STATUS fails (e.g. deleted meanwhile) are
+// left out; an error means the connection failed.
+func statusUIDValidities(ctx context.Context, c *Client, names []string) (map[string]uint32, error) {
+	var result map[string]uint32
+	err := c.Do(ctx, func(conn *imapclient.Client) error {
+		result = make(map[string]uint32, len(names))
+		for _, name := range names {
+			data, err := conn.Status(name, &imap.StatusOptions{UIDValidity: true}).Wait()
+			if err != nil {
+				var imapErr *imap.Error
+				if errors.As(err, &imapErr) {
+					continue
+				}
+				return fmt.Errorf("STATUS %s: %w", name, err)
+			}
+			result[name] = data.UIDValidity
+		}
+		return nil
+	})
+	return result, err
 }
 
 // SelectMailbox issues a SELECT command and returns mailbox status.

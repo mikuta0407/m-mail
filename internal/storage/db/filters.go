@@ -13,12 +13,14 @@ import (
 const MaxFilterConditions = 64
 
 type MailFilter struct {
-	ID              string            `json:"id"`
-	UserID          string            `json:"user_id,omitempty"`
-	AccountID       string            `json:"account_id"`
-	Name            string            `json:"name"`
-	Enabled         bool              `json:"enabled"`
-	MatchMode       string            `json:"match_mode"`
+	ID        string `json:"id"`
+	UserID    string `json:"user_id,omitempty"`
+	AccountID string `json:"account_id"`
+	Name      string `json:"name"`
+	Enabled   bool   `json:"enabled"`
+	MatchMode string `json:"match_mode"`
+	// TargetMailboxID is "" when the target mailbox was removed on the
+	// server (the filter is then disabled until a new target is set).
 	TargetMailboxID string            `json:"target_mailbox_id"`
 	SortOrder       int               `json:"sort_order"`
 	Conditions      []FilterCondition `json:"conditions"`
@@ -229,6 +231,67 @@ func (db *DB) UpdateLastUID(ctx context.Context, mailboxID string, lastUID int64
 	return err
 }
 
+// AdvanceLastUID moves the filter pass position of a mailbox forward to
+// lastUID. It never moves a position backwards, does nothing for a mailbox
+// without a position (see ClearLastUID) and nothing if the stored
+// UIDVALIDITY is not uidValidity (0 = unknown matches any): a filter pass
+// that read the mailbox before a re-baseline or a UIDVALIDITY change must
+// not undo it.
+func (db *DB) AdvanceLastUID(ctx context.Context, mailboxID string, uidValidity, lastUID int64) error {
+	_, err := db.ExecContext(ctx, `
+		UPDATE mailboxes
+		SET last_uid = MAX(last_uid, ?),
+		    uid_validity = CASE WHEN uid_validity = 0 THEN ? ELSE uid_validity END,
+		    last_sync_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+		WHERE id = ? AND last_uid_set = 1 AND (uid_validity = 0 OR uid_validity = ? OR ? = 0)`,
+		lastUID, uidValidity, mailboxID, uidValidity, uidValidity)
+	return err
+}
+
+// ClearLastUID forgets the filter pass position of a mailbox, so that the
+// next filter pass (or InitializeLastUID) baselines it at the mailbox's
+// current end: mail that arrived while no enabled filter covered the
+// mailbox is then not filtered retroactively. AdvanceLastUID leaves a
+// cleared position alone, so a pass already in flight cannot restore it.
+func (db *DB) ClearLastUID(ctx context.Context, mailboxID string) error {
+	_, err := db.ExecContext(ctx, `UPDATE mailboxes SET last_uid_set = 0 WHERE id = ?`, mailboxID)
+	return err
+}
+
+// DisableFilter turns a filter off (e.g. its target can no longer receive
+// mail). It reports whether the filter was enabled before.
+func (db *DB) DisableFilter(ctx context.Context, filterID string) (bool, error) {
+	res, err := db.ExecContext(ctx, `
+		UPDATE mail_filters
+		SET enabled = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+		WHERE id = ? AND enabled = 1`, filterID)
+	if err != nil {
+		return false, fmt.Errorf("disable filter: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// DisableFiltersWithUnselectableTarget disables the account's enabled
+// filters whose target mailbox is gone or is \Noselect / \NonExistent:
+// every move to it would fail, retried forever. It returns how many were
+// disabled.
+func (db *DB) DisableFiltersWithUnselectableTarget(ctx context.Context, accountID string) (int64, error) {
+	res, err := db.ExecContext(ctx, `
+		UPDATE mail_filters
+		SET enabled = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+		WHERE account_id = ? AND enabled = 1
+		  AND (target_mailbox_id IS NULL OR EXISTS (
+		      SELECT 1 FROM mailboxes m, json_each(m.attributes) a
+		      WHERE m.id = mail_filters.target_mailbox_id
+		        AND lower(a.value) IN ('\noselect', '\nonexistent')
+		  ))`, accountID)
+	if err != nil {
+		return 0, fmt.Errorf("disable filters with unselectable target: %w", err)
+	}
+	return res.RowsAffected()
+}
+
 // InitializeLastUID sets the filter pass position of a mailbox that has
 // none yet (a set position, even 0, is never moved). uidValidity is stored
 // too if the mailbox's is still unknown.
@@ -263,10 +326,12 @@ func (db *DB) listFilters(ctx context.Context, where string, args ...any) ([]Mai
 	for rows.Next() {
 		var f MailFilter
 		var enabled int
-		if err := rows.Scan(&f.ID, &f.UserID, &f.AccountID, &f.Name, &enabled, &f.MatchMode, &f.TargetMailboxID, &f.SortOrder, &f.CreatedAt, &f.UpdatedAt); err != nil {
+		var target sql.NullString
+		if err := rows.Scan(&f.ID, &f.UserID, &f.AccountID, &f.Name, &enabled, &f.MatchMode, &target, &f.SortOrder, &f.CreatedAt, &f.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan filter: %w", err)
 		}
 		f.Enabled = enabled == 1
+		f.TargetMailboxID = target.String
 		filters = append(filters, f)
 	}
 	if err := rows.Err(); err != nil {
