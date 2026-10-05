@@ -67,7 +67,8 @@ func buildPolicy() *bluemonday.Policy {
 // type (the ones InlineGet serves too; no SVG).
 var dataImageRe = regexp.MustCompile(`(?i)^image/(png|gif|jpe?g|webp|bmp);base64,`)
 
-// allowDataImage accepts data: URLs of base64 raster images.
+// allowDataImage accepts data: URLs of base64 raster images. As in
+// browsers, whitespace in the data and missing padding are tolerated.
 func allowDataImage(u *url.URL) bool {
 	if u.RawQuery != "" || u.Fragment != "" {
 		return false
@@ -76,25 +77,109 @@ func allowDataImage(u *url.URL) bool {
 	if m == "" {
 		return false
 	}
-	_, err := base64.StdEncoding.DecodeString(u.Opaque[len(m):])
+	data := strings.TrimRight(stripSpace(u.Opaque[len(m):]), "=")
+	if len(data)%4 == 1 {
+		return false
+	}
+	_, err := base64.RawStdEncoding.DecodeString(data)
 	return err == nil
 }
+
+func stripSpace(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\f' {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// dataImageSrcRe matches the base64 data of a data: image in a src
+// attribute, which mailers often wrap over several lines. bluemonday
+// rejects such a URL if it contains tabs, so the whitespace is removed
+// beforehand.
+var dataImageSrcRe = regexp.MustCompile(`(?i)(\bsrc\s*=\s*["']\s*data:image/[a-z]+;base64,)([a-z0-9+/=\s]*)`)
 
 // SanitizeHTML removes dangerous HTML, keeping safe formatting tags.
 //
 // The mail's <style> sheets are kept too (as one sheet in front of the
 // sanitized body; bluemonday itself drops them): they are filtered by
-// sanitizeCSS, which removes @import and remote url()s so that a style
-// sheet cannot load remote content. Remote images in <img> and style
-// attributes are left to the client, which strips them unless the user
-// allows remote images, backed by the iframe CSP.
+// sanitizeCSS, which removes @import, relative url()s and other active
+// constructs. Remote images, in <img>, style attributes and style sheets
+// alike, are left to the client, which strips them unless the user allows
+// remote images, backed by the iframe CSP. The background of <body>, which
+// bluemonday drops, is kept on a wrapping <div>.
 func SanitizeHTML(html string) string {
+	html = dataImageSrcRe.ReplaceAllStringFunc(html, func(m string) string {
+		sub := dataImageSrcRe.FindStringSubmatch(m)
+		return sub[1] + stripSpace(sub[2])
+	})
 	body := htmlPolicy.Sanitize(html)
+	if open := bodyWrapper(html); open != "" {
+		body = open + body + "</div>"
+	}
 	css := extractStyleSheets(html)
 	if css == "" {
 		return body
 	}
 	return "<style>" + css + "</style>" + body
+}
+
+// htmlColorRe matches a legacy color attribute value (#rgb or a name).
+var htmlColorRe = regexp.MustCompile(`^#?[0-9A-Za-z]{1,20}$`)
+
+// bodyWrapper returns the start tag of a sanitized <div> carrying the
+// presentation attributes of the document's <body> (bgcolor, text, style),
+// or "" if it has none.
+func bodyWrapper(doc string) string {
+	if !strings.Contains(strings.ToLower(doc), "<body") {
+		return ""
+	}
+	z := xhtml.NewTokenizer(strings.NewReader(doc))
+	for {
+		tt := z.Next()
+		if tt == xhtml.ErrorToken {
+			return ""
+		}
+		if tt != xhtml.StartTagToken && tt != xhtml.SelfClosingTagToken {
+			continue
+		}
+		name, hasAttr := z.TagName()
+		if string(name) != "body" {
+			continue
+		}
+		var decls []string
+		for hasAttr {
+			var key, val []byte
+			key, val, hasAttr = z.TagAttr()
+			v := strings.TrimSpace(string(val))
+			switch string(key) {
+			case "bgcolor":
+				if htmlColorRe.MatchString(v) {
+					decls = append(decls, "background-color:"+v)
+				}
+			case "text":
+				if htmlColorRe.MatchString(v) {
+					decls = append(decls, "color:"+v)
+				}
+			case "style":
+				if v = strings.TrimSuffix(v, ";"); v != "" {
+					decls = append(decls, v)
+				}
+			}
+		}
+		if len(decls) == 0 {
+			return ""
+		}
+		// Through the policy, so the style gets the same treatment as
+		// any other style attribute.
+		div := htmlPolicy.Sanitize(`<div style="` + xhtml.EscapeString(strings.Join(decls, ";")) + `"></div>`)
+		open := strings.TrimSuffix(div, "</div>")
+		if !strings.HasPrefix(open, "<div style=") {
+			return ""
+		}
+		return open
+	}
 }
 
 // extractStyleSheets returns the sanitized contents of the <style>
@@ -131,6 +216,9 @@ var (
 	// url(...) not pointing at cid: or data: (remote, protocol-relative
 	// or relative, which would resolve against the app).
 	cssURLRe = regexp.MustCompile(`(?i)url\(\s*(['"]?)\s*([^)'"]*)['"]?\s*\)`)
+	// A remote url() target, in the form the client recognises (and strips
+	// while remote images are blocked).
+	cssRemoteURLRe = regexp.MustCompile(`^(?:https?:)?//[^\s()]+$`)
 	// Remote URLs left outside url(), e.g. in image-set("https://...").
 	cssRemoteRe = regexp.MustCompile(`(?i)(?:https?:)?//[^\s'"(),;]*`)
 	// Legacy constructs that could run code in old engines.
@@ -138,20 +226,24 @@ var (
 )
 
 // sanitizeCSS neutralizes a style sheet: comments (which can hide
-// keywords), @import rules and every url() except cid: and data: ones are
-// removed, legacy active constructs are disabled, CSS escapes (which could
-// smuggle any of these past the filters) are dropped, and '<' is removed so
-// the sheet cannot close its <style> element.
+// keywords), @import rules and every url() except cid:, data: and remote
+// http(s) ones are removed (relative ones would resolve against the app;
+// remote ones are left to the client, like remote images elsewhere),
+// remote URLs outside url() are removed, legacy active constructs are
+// disabled, CSS escapes (which could smuggle any of these past the
+// filters) are dropped, and '<' is removed so the sheet cannot close its
+// <style> element.
 func sanitizeCSS(css string) string {
 	css = strings.NewReplacer("\\", "", "<", "", "\x00", "").Replace(css)
 	css = cssCommentRe.ReplaceAllString(css, "")
 	css = cssImportRe.ReplaceAllString(css, "")
 	// Kept url()s are parked behind placeholders so that the remote URL
-	// filter below can't touch them (base64 may contain "//").
+	// filter below can't touch them (base64 may contain "//", and remote
+	// url()s are kept on purpose).
 	var kept []string
 	css = cssURLRe.ReplaceAllStringFunc(css, func(m string) string {
 		target := strings.ToLower(strings.TrimSpace(cssURLRe.FindStringSubmatch(m)[2]))
-		if strings.HasPrefix(target, "cid:") || strings.HasPrefix(target, "data:image/") {
+		if strings.HasPrefix(target, "cid:") || strings.HasPrefix(target, "data:image/") || cssRemoteURLRe.MatchString(target) {
 			kept = append(kept, m)
 			return "\x00" + strconv.Itoa(len(kept)-1) + "\x00"
 		}

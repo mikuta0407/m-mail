@@ -73,12 +73,15 @@ func TestSanitizeHTML_StyleSheets(t *testing.T) {
 .h { content: "</style><img src=x onerror=alert(1)>"; }
 </style></head><body><p class="a">x</p></body></html>`
 	got := SanitizeHTML(in)
-	for _, forbidden := range []string{"tracker.example", "@import", "expression(", "<script", "onerror", "</style><"} {
+	// Remote url()s are kept for the client (see
+	// TestSanitizeHTML_RemoteImagesLeftForClient); @import, remote URLs
+	// outside url() and escaped url()s are not.
+	for _, forbidden := range []string{"a.css", "b.css", "r.png", "s.gif", "@import", "expression(", "<script", "onerror", "</style><"} {
 		if strings.Contains(got, forbidden) {
 			t.Errorf("sanitized style sheet contains %q:\n%s", forbidden, got)
 		}
 	}
-	for _, want := range []string{"<style>", ".a { color: red;", "url(cid:bg@example.com)", "url(data:image/png;base64,iVBORw0KGgo//8=)", `<p class="a">x</p>`} {
+	for _, want := range []string{"<style>", ".a { color: red; background: url(https://tracker.example/p.gif) no-repeat;", "url('//tracker.example/q.gif')", "url(cid:bg@example.com)", "url(data:image/png;base64,iVBORw0KGgo//8=)", `<p class="a">x</p>`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("sanitized output lacks %q:\n%s", want, got)
 		}
