@@ -23,6 +23,11 @@ export interface FilterRunDone {
   scanned: number
   matched: number
   moved: number
+  /**
+   * Matching messages left in place (e.g. the target folder is gone or the
+   * move was refused). Missing from older servers: treat as 0.
+   */
+  skipped?: number
   /** Set when the run stopped early; the counts are what was done so far. */
   error?: string
 }

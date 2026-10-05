@@ -47,6 +47,8 @@ export interface Toast {
   id: string
   title: string
   body: string
+  /** Toasts with the same key shown at once merge into one. */
+  key: string
 }
 
 export interface AppContextValue {
@@ -83,7 +85,11 @@ export interface AppContextValue {
    * resolves false when it must not be replaced. Returns an unregister fn.
    */
   registerComposeGuard: (guard: () => Promise<boolean>) => () => void
-  addToast: (title: string, body: string) => void
+  /**
+   * Show a toast. Toasts with the same title and body shown at once merge
+   * into one; pass key to merge by it instead (e.g. one per new message).
+   */
+  addToast: (title: string, body: string, key?: string) => void
   removeToast: (id: string) => void
   layoutMode: LayoutMode
   setLayoutMode: (mode: LayoutMode) => void
@@ -91,9 +97,18 @@ export interface AppContextValue {
   setColorScheme: (scheme: ColorScheme) => void
   // Multi-select: mailboxId → Set of checked UIDs
   checkedUids: Map<string, Set<number>>
-  toggleCheck: (mailboxId: string, uid: number) => void
-  rangeCheck: (mailboxId: string, uids: number[]) => void
+  /**
+   * Check / uncheck uids. uidValidity is the UIDVALIDITY of the list the
+   * uids were picked from; it is recorded when the mailbox's set starts
+   * (see checkedUidValidity).
+   */
+  toggleCheck: (mailboxId: string, uid: number, uidValidity?: number) => void
+  rangeCheck: (mailboxId: string, uids: number[], uidValidity?: number) => void
+  /** Uncheck uids (e.g. the ones a bulk action removed). */
+  uncheck: (mailboxId: string, uids: number[]) => void
   clearChecked: (mailboxId: string) => void
+  /** UIDVALIDITY the checked uids of mailboxId belong to. */
+  checkedUidValidity: (mailboxId: string) => number | undefined
   // Privacy
   blockRemoteImages: boolean
   setBlockRemoteImages: (v: boolean) => void

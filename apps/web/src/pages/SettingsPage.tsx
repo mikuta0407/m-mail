@@ -160,6 +160,22 @@ function conditionSummary(condition: FilterCondition, mailboxNameByID: Map<strin
   return `${label} contains ${condition.value}`
 }
 
+/**
+ * One-line summary of a filter's conditions, as the server evaluates them:
+ * the source folders are alternatives (any of them), the other conditions
+ * are combined by the match mode: "In INBOX, Work: From contains x AND ...".
+ */
+function filterSummary(filter: MailFilter, mailboxNameByID: Map<string, string>): string {
+  const sources = filter.conditions
+    .filter((c) => c.field === 'mailbox')
+    .map((c) => mailboxName(c.value, mailboxNameByID))
+  const others = filter.conditions
+    .filter((c) => c.field !== 'mailbox')
+    .map((c) => conditionSummary(c, mailboxNameByID))
+  const rest = others.length > 0 ? others.join(filter.match_mode === 'all' ? ' AND ' : ' OR ') : 'every message'
+  return sources.length > 0 ? `In ${sources.join(', ')}: ${rest}` : rest
+}
+
 function FilterDialog({
   filter,
   accounts,
@@ -738,7 +754,6 @@ export default function SettingsPage() {
         <Flex direction="column" gap="2" mb="4">
           {filters.map((filter) => {
             const account = accounts.find((item) => item.id === filter.account_id)
-            const summaries = filter.conditions.map((condition) => conditionSummary(condition, mailboxNameByID))
             return (
               <Box
                 key={filter.id}
@@ -759,7 +774,7 @@ export default function SettingsPage() {
                       {(account?.display_name || account?.username || filter.account_id)} to {filter.target_mailbox_id ? mailboxName(filter.target_mailbox_id, mailboxNameByID) : '(target folder removed — edit to choose one)'}
                     </Text>
                     <Text size="1" color="gray" as="p" mt="1">
-                      {summaries.join(filter.match_mode === 'all' ? ' AND ' : ' OR ')}
+                      {filterSummary(filter, mailboxNameByID)}
                     </Text>
                   </Box>
                   <Flex gap="2" align="center" style={{ flexShrink: 0 }}>

@@ -67,7 +67,9 @@ export function useRunningFilters(): ReadonlySet<string> {
 
 /** Toast title and body describing the result of a filter run. */
 export function filterRunMessage(name: string, res: Omit<FilterRunDone, 'filter_id'>): [string, string] {
+  const skipped = res.skipped ?? 0
   const counts = `Moved ${res.moved} of ${res.matched} matching messages (scanned ${res.scanned}).`
+    + (skipped > 0 ? ` Skipped ${skipped}.` : '')
   if (res.error) return [`Filter "${name}" failed`, `${res.error} ${counts}`]
   return [`Filter "${name}"`, counts]
 }

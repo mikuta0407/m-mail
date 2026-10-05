@@ -35,6 +35,13 @@ function formatDate(dateStr: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
+/** An address as it would be typed: `Name <a@x>`, quoting the name if needed. */
+function typedAddress(a: { name?: string; address: string }): string {
+  if (!a.name) return a.address
+  const name = /[()<>[\]:;@\\,."]/.test(a.name) ? `"${a.name.replace(/(["\\])/g, '\\$1')}"` : a.name
+  return `${name} <${a.address}>`
+}
+
 function loadPref<T>(key: string, defaultVal: T, valid: T[]): T {
   const saved = readStorage(key) as T
   return valid.includes(saved) ? saved : defaultVal
@@ -99,8 +106,10 @@ function DraggableMessageRow({
           inReplyTo: '',
           references: '',
           subject: detail.subject || '',
-          to: detail.to?.map((a) => a.address) ?? [],
-          cc: detail.cc?.map((a) => a.address),
+          // Display names kept; Bcc is known for the sender's own copy.
+          to: detail.to?.map(typedAddress) ?? [],
+          cc: detail.cc?.map(typedAddress),
+          bcc: detail.bcc?.map(typedAddress),
           quoteText: messageText(detail),
         },
       })
@@ -324,8 +333,8 @@ function SortButton({
 
 export default function MessageList({ accountId, mailboxId, selectedUid, onSelect, page, onPageChange }: Props) {
   const queryClient = useQueryClient()
-  const { checkedUids, toggleCheck, rangeCheck, clearChecked, addToast } = useApp()
-  const { reportError, handleStale } = useMailboxErrorHandler()
+  const { checkedUids, toggleCheck, rangeCheck, clearChecked, checkedUidValidity, addToast } = useApp()
+  const { reportError } = useMailboxErrorHandler()
   const moveMessages = useMoveMessages()
   const openDraftMessage = useOpenDraft()
   const { deleteMessages, pendingPermanent, confirmPermanent, cancelPermanent } = useDeleteMessages()
@@ -404,14 +413,27 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     onError: (err) => addToast('Refresh failed', err instanceof Error ? err.message : String(err)),
   })
 
-  // The folder vanished from the server: go to the INBOX.
+  // The folder vanished from the server: go to the INBOX unless the
+  // refreshed folder list still has it (renamed on the server).
   const leaveGoneMailbox = useLeaveGoneMailbox()
   useEffect(() => {
-    if (isAPIError(error, MAILBOX_NOT_FOUND)) {
-      handleStale(error, mailboxId)
-      leaveGoneMailbox(accountId, mailboxId)
-    }
-  }, [error, handleStale, leaveGoneMailbox, accountId, mailboxId])
+    if (isAPIError(error, MAILBOX_NOT_FOUND)) void leaveGoneMailbox(accountId, mailboxId)
+  }, [error, leaveGoneMailbox, accountId, mailboxId])
+
+  // The checked uids belong to the UIDVALIDITY they were picked under. A
+  // list showing another one (the folder was recreated, e.g. by another
+  // client, without a mailbox.reset event) makes them point at other
+  // messages: drop them and the cached messages of the old UIDVALIDITY.
+  const listUidValidity = isPlaceholderData ? undefined : data?.uid_validity
+  const hasChecked = (checkedUids.get(mailboxId)?.size ?? 0) > 0
+  useEffect(() => {
+    if (!hasChecked || listUidValidity === undefined) return
+    const picked = checkedUidValidity(mailboxId)
+    if (picked === undefined || picked === listUidValidity) return
+    clearChecked(mailboxId)
+    queryClient.removeQueries({ queryKey: ['message', mailboxId] })
+    addToast('Selection cleared', 'This folder changed on the server; the selected messages may no longer be the same.')
+  }, [hasChecked, listUidValidity, mailboxId, checkedUidValidity, clearChecked, queryClient, addToast])
 
   // The list shrank (e.g. the last item of the last page was deleted):
   // move back to the last existing page.
@@ -447,12 +469,16 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
    * The messages an action on uid applies to: the whole checked set (also
    * the checked messages of other pages, as counted in "N selected") when
    * uid is in it, else just uid. Used by every context-menu action and drag.
+   * The checked set goes with the UIDVALIDITY it was picked under, so the
+   * server refuses it if the folder was reset meanwhile.
    */
-  function actionUids(uid: number): number[] {
-    return checkedSet.has(uid) ? Array.from(checkedSet) : [uid]
+  function actionTarget(uid: number): { uids: number[]; uidValidity?: number } {
+    return checkedSet.has(uid)
+      ? { uids: Array.from(checkedSet), uidValidity: checkedUidValidity(mailboxId) ?? uidValidity }
+      : { uids: [uid], uidValidity }
   }
 
-  async function setFlags(uids: number[], change: FlagChange) {
+  async function setFlags({ uids, uidValidity }: { uids: number[]; uidValidity?: number }, change: FlagChange) {
     const results = await Promise.allSettled(
       uids.map((uid) => updateFlags(mailboxId, uid, change, uidValidity)),
     )
@@ -476,16 +502,17 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
   }
 
   function handleCheck(uid: number, e: React.MouseEvent) {
-    if (e.shiftKey && lastCheckedUid.current !== null) {
-      const msgs = messages
-      const idx1 = msgs.findIndex((m) => m.uid === lastCheckedUid.current)
-      const idx2 = msgs.findIndex((m) => m.uid === uid)
-      if (idx1 !== -1 && idx2 !== -1) {
-        const [lo, hi] = idx1 < idx2 ? [idx1, idx2] : [idx2, idx1]
-        rangeCheck(mailboxId, msgs.slice(lo, hi + 1).map((m) => m.uid))
-      }
+    const anchorIdx = e.shiftKey && lastCheckedUid.current !== null
+      ? messages.findIndex((m) => m.uid === lastCheckedUid.current)
+      : -1
+    const idx = messages.findIndex((m) => m.uid === uid)
+    if (anchorIdx !== -1 && idx !== -1) {
+      const [lo, hi] = anchorIdx < idx ? [anchorIdx, idx] : [idx, anchorIdx]
+      rangeCheck(mailboxId, messages.slice(lo, hi + 1).map((m) => m.uid), uidValidity)
     } else {
-      toggleCheck(mailboxId, uid)
+      // No anchor on this page (or none at all): a plain toggle, which
+      // becomes the new anchor.
+      toggleCheck(mailboxId, uid, uidValidity)
     }
     lastCheckedUid.current = uid
   }
@@ -613,9 +640,9 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
               }}
               onOpen={() => openMessage(msg.uid)}
               onCheck={(e) => handleCheck(msg.uid, e)}
-              onFlags={(change) => void setFlags(actionUids(msg.uid), change)}
-              onDelete={() => void deleteMessages({ accountId, mailboxId, uids: actionUids(msg.uid), uidValidity })}
-              onMove={(target) => void moveMessages({ accountId, mailboxId, uids: actionUids(msg.uid), uidValidity, targetMailboxId: target })}
+              onFlags={(change) => void setFlags(actionTarget(msg.uid), change)}
+              onDelete={() => void deleteMessages({ accountId, mailboxId, ...actionTarget(msg.uid) })}
+              onMove={(target) => void moveMessages({ accountId, mailboxId, ...actionTarget(msg.uid), targetMailboxId: target })}
             />
           ))
         )}

@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useApp } from '../store/AppContext'
 import { APIError, isAPIError } from '../api/client'
 import { deleteMessage, getMessage, moveMessage } from '../api/messages'
+import { listMailboxes } from '../api/mailboxes'
 import type { Mailbox, MessageListResponse } from '../api/types'
 import { draftComposeOptions } from '../utils/drafts'
 import { findInbox, isDraftsMailbox } from '../utils/mailbox'
@@ -110,11 +111,11 @@ function neighbourAfterRemoval(
   return next?.uid ?? null
 }
 
-/** After uids left mailboxId: refresh, unselect and leave a now-gone open message. */
+/** After uids left mailboxId: refresh, uncheck them and leave a now-gone open message. */
 function useAfterRemoval() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
-  const { clearChecked } = useApp()
+  const { uncheck } = useApp()
   // The open message when the (async) operation completes, not when it
   // started: the user may have opened another message meanwhile.
   const open = useOpenMessage()
@@ -141,14 +142,15 @@ function useAfterRemoval() {
       queryClient.removeQueries({ queryKey: ['message', t.mailboxId, uid] })
     }
     queryClient.invalidateQueries({ queryKey: ['search'] })
-    clearChecked(t.mailboxId)
+    // Only the removed ones: those that failed stay checked for a retry.
+    uncheck(t.mailboxId, removed)
     if (leavingOpen) {
       // Replace: Back must not return to the removed message. The search
       // params (list page) are kept.
       const base = `/mailbox/${t.accountId}/${t.mailboxId}`
       navigate(`${base}${nextUid != null ? `/${nextUid}` : ''}${qs}`, { replace: true })
     }
-  }, [queryClient, navigate, clearChecked])
+  }, [queryClient, navigate, uncheck])
 }
 
 function countLabel(n: number): string {
@@ -280,18 +282,51 @@ export function useOpenDraft() {
 }
 
 /**
- * Leave mailboxId (shown in the route) for its account's INBOX after a
- * MAILBOX_NOT_FOUND on loading it, without waiting for mailboxes.changed.
+ * Handle a MAILBOX_NOT_FOUND on loading mailboxId (shown in the route). The
+ * server resyncs the account's folder list on such an error; a folder that
+ * was only renamed keeps its id. So refresh the folder list first and leave
+ * for the account's INBOX only when the folder is really gone from it. A
+ * folder still listed is left alone: the mailboxes.changed event that follows
+ * the server's resync retries the failed queries (see useSSE).
  */
 export function useLeaveGoneMailbox() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
+  const { addToast, clearChecked } = useApp()
+  const { pathname } = useLocation()
+  const pathRef = useRef(pathname)
+  useEffect(() => {
+    pathRef.current = pathname
+  })
+  // The list and the message view may report the same folder at once.
+  const inFlight = useRef(new Set<string>())
 
-  return useCallback((accountId: string, mailboxId: string) => {
-    const mailboxes = queryClient.getQueryData<Mailbox[]>(['mailboxes', accountId]) ?? []
-    const inbox = findInbox(mailboxes.filter((m) => m.id !== mailboxId))
+  return useCallback(async (accountId: string, mailboxId: string) => {
+    if (inFlight.current.has(mailboxId)) return
+    inFlight.current.add(mailboxId)
+    clearChecked(mailboxId)
+    queryClient.invalidateQueries({ queryKey: ['search'] })
+    let mailboxes: Mailbox[]
+    try {
+      mailboxes = await queryClient.fetchQuery({
+        queryKey: ['mailboxes', accountId],
+        queryFn: () => listMailboxes(accountId),
+        staleTime: 0,
+      })
+    } catch {
+      return
+    } finally {
+      inFlight.current.delete(mailboxId)
+    }
+    if (mailboxes.some((m) => m.id === mailboxId)) return
     queryClient.removeQueries({ queryKey: ['messages', mailboxId] })
     queryClient.removeQueries({ queryKey: ['message', mailboxId] })
+    // mailboxes.changed may have left the folder meanwhile.
+    const m = matchPath('/mailbox/:accountId/:mailboxId/*', pathRef.current)
+    if (m?.params.mailboxId !== mailboxId) return
+    const inbox = findInbox(mailboxes)
     navigate(inbox ? `/mailbox/${accountId}/${inbox.id}` : '/accounts', { replace: true })
-  }, [queryClient, navigate])
+    // Same wording as useSSE's mailboxes.changed handler: shown once.
+    addToast('Folder removed', 'The open folder no longer exists on the server.')
+  }, [queryClient, navigate, addToast, clearChecked])
 }
