@@ -3,6 +3,7 @@ package middleware
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -12,7 +13,8 @@ type bucket struct {
 	windowEnd time.Time
 }
 
-// RateLimiter is a fixed-window per-IP rate limiter.
+// RateLimiter is a fixed-window rate limiter per key (client IP or another
+// identifier such as a login email).
 type RateLimiter struct {
 	mu      sync.Mutex
 	clients map[string]*bucket
@@ -57,6 +59,16 @@ func (rl *RateLimiter) Stop() {
 	close(rl.done)
 }
 
+// Blocked reports whether key has used up its budget for the current window,
+// without counting an attempt.
+func (rl *RateLimiter) Blocked(key string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	b, ok := rl.clients[key]
+	return ok && time.Now().Before(b.windowEnd) && b.count >= rl.limit
+}
+
+// Allow counts an attempt for key and reports whether it is within budget.
 func (rl *RateLimiter) Allow(ip string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -84,7 +96,7 @@ func (rl *RateLimiter) Limit(next http.Handler) http.Handler {
 			// Fallback: use RemoteAddr as-is (should not happen in normal operation)
 			ip = r.RemoteAddr
 		}
-		if !rl.Allow(ip) {
+		if !rl.Allow(clientKey(ip)) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusTooManyRequests)
 			w.Write([]byte(`{"error":"too many requests","code":"RATE_LIMITED"}`))
@@ -92,4 +104,19 @@ func (rl *RateLimiter) Limit(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// clientKey returns the rate-limit key for a client IP. IPv6 clients are
+// grouped by /64: a single host typically controls a whole /64 and could
+// otherwise switch addresses to get a fresh budget for every request.
+func clientKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	return netip.PrefixFrom(addr, 64).Masked().String()
 }
