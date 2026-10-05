@@ -28,7 +28,7 @@ interface ActiveDragData {
 }
 
 export default function AppShell() {
-  const { user, compose, composeKey, checkedUids, clearChecked } = useApp()
+  const { user, compose, composeKey, checkedUids, clearChecked, checkedUidValidity } = useApp()
   const location = useLocation()
 
   // Leaving a folder drops its multi-selection. Done here rather than in
@@ -97,14 +97,16 @@ export default function AppShell() {
         targetMailboxId !== sourceMailboxId
       if (validTarget) {
         const checked = checkedUids.get(sourceMailboxId)
-        const uids = checked && checked.has(uid) && checked.size > 1
-          ? Array.from(checked)
-          : [uid]
+        const useChecked = !!checked && checked.has(uid) && checked.size > 1
         void moveMessages({
           accountId: data.accountId as string,
           mailboxId: sourceMailboxId,
-          uids,
-          uidValidity: data.uidValidity as number | undefined,
+          uids: useChecked ? Array.from(checked) : [uid],
+          // The checked uids are only valid under the UIDVALIDITY they were
+          // picked from, not necessarily the one the list shows now.
+          uidValidity: useChecked
+            ? checkedUidValidity(sourceMailboxId)
+            : data.uidValidity as number | undefined,
           targetMailboxId,
         })
       }

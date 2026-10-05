@@ -5,6 +5,11 @@ import { AppContext, ToastListContext, type ColorScheme, type ComposeDraftRef, t
 
 let toastCounter = 0
 
+function recordValidity(map: Map<string, number>, mailboxId: string, uidValidity?: number) {
+  if (uidValidity === undefined) map.delete(mailboxId)
+  else map.set(mailboxId, uidValidity)
+}
+
 function loadLayoutMode(): LayoutMode {
   const saved = readStorage('layoutMode')
   if (saved === 'three-pane' || saved === 'two-pane-switch' || saved === 'two-pane-split') {
@@ -93,15 +98,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return !!d && d.mailboxId === mailboxId && d.uid === 0
   }, [])
 
-  const addToast = useCallback((title: string, body: string) => {
+  const addToast = useCallback((title: string, body: string, key?: string) => {
     const id = String(++toastCounter)
+    const dedupeKey = key ?? `${title}\n${body}`
     setToasts((prev) => {
       // The same error reported by two views at once (e.g. list and
       // message pane) shows once.
-      if (prev.some((t) => t.title === title && t.body === body)) return prev
+      if (prev.some((t) => t.key === dedupeKey)) return prev
       // Cap at 5 toasts to prevent unbounded stacking
       const trimmed = prev.length >= 5 ? prev.slice(prev.length - 4) : prev
-      return [...trimmed, { id, title, body }]
+      return [...trimmed, { id, title, body, key: dedupeKey }]
     })
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id))
@@ -122,10 +128,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     writeStorage('colorScheme', scheme)
   }, [])
 
-  const toggleCheck = useCallback((mailboxId: string, uid: number) => {
+  // UIDVALIDITY of each mailbox's checked set (read at action time only).
+  const checkedValidityRef = useRef(new Map<string, number>())
+
+  const toggleCheck = useCallback((mailboxId: string, uid: number, uidValidity?: number) => {
     setCheckedUids((prev) => {
       const next = new Map(prev)
       const set = new Set(next.get(mailboxId) ?? [])
+      if (set.size === 0) recordValidity(checkedValidityRef.current, mailboxId, uidValidity)
       if (set.has(uid)) {
         set.delete(uid)
       } else {
@@ -136,15 +146,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
-  const rangeCheck = useCallback((mailboxId: string, uids: number[]) => {
+  const rangeCheck = useCallback((mailboxId: string, uids: number[], uidValidity?: number) => {
     setCheckedUids((prev) => {
       const next = new Map(prev)
       const set = new Set(next.get(mailboxId) ?? [])
+      if (set.size === 0) recordValidity(checkedValidityRef.current, mailboxId, uidValidity)
       for (const uid of uids) set.add(uid)
       next.set(mailboxId, set)
       return next
     })
   }, [])
+
+  const uncheck = useCallback((mailboxId: string, uids: number[]) => {
+    setCheckedUids((prev) => {
+      const cur = prev.get(mailboxId)
+      if (!cur || !uids.some((uid) => cur.has(uid))) return prev
+      const next = new Map(prev)
+      const set = new Set(cur)
+      for (const uid of uids) set.delete(uid)
+      next.set(mailboxId, set)
+      return next
+    })
+  }, [])
+
+  const checkedUidValidity = useCallback((mailboxId: string) => checkedValidityRef.current.get(mailboxId), [])
 
   const setBlockRemoteImages = useCallback((v: boolean) => {
     setBlockRemoteImagesState(v)
@@ -157,6 +182,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       next.delete(mailboxId)
       return next
     })
+    checkedValidityRef.current.delete(mailboxId)
   }, [])
 
   const value = useMemo(() => ({
@@ -166,13 +192,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     addToast, removeToast,
     layoutMode, setLayoutMode,
     colorScheme, setColorScheme,
-    checkedUids, toggleCheck, rangeCheck, clearChecked,
+    checkedUids, toggleCheck, rangeCheck, uncheck, clearChecked, checkedUidValidity,
     blockRemoteImages, setBlockRemoteImages,
   }), [
     user, compose, composeKey, openCompose, closeCompose, registerComposeGuard,
     setComposeDraft, isDraftInCompose, composeDraftUidUnknown, addToast, removeToast,
     layoutMode, setLayoutMode, colorScheme, setColorScheme,
-    checkedUids, toggleCheck, rangeCheck, clearChecked,
+    checkedUids, toggleCheck, rangeCheck, uncheck, clearChecked, checkedUidValidity,
     blockRemoteImages, setBlockRemoteImages,
   ])
 
