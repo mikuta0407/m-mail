@@ -49,8 +49,12 @@ type sendRequest struct {
 	DraftUID       uint32   `json:"draft_uid"`
 	// DraftUIDValidity is the UIDVALIDITY DraftUID belongs to (0 = unknown).
 	DraftUIDValidity uint32 `json:"draft_uid_validity"`
+	// DraftMessageID identifies the draft when its UID is unknown
+	// (DraftUID 0; see DraftCreate).
+	DraftMessageID string `json:"draft_message_id"`
 	// The message this one replies to or forwards (optional): it is flagged
-	// \Answered ("reply") or $Forwarded ("forward") once delivered.
+	// \Answered ("reply") or $Forwarded ("forward") once delivered. Without
+	// it, the one recorded in the draft (OriginalHeader) is used.
 	OriginalMailboxID   string `json:"original_mailbox_id"`
 	OriginalUID         uint32 `json:"original_uid"`
 	OriginalUIDValidity uint32 `json:"original_uid_validity"`
@@ -67,6 +71,13 @@ type draftRequest struct {
 	BodyHTML   string   `json:"body_html"`
 	InReplyTo  string   `json:"in_reply_to"`
 	References string   `json:"references"`
+	// The message the draft replies to or forwards (optional), recorded in
+	// the draft (OriginalHeader) so sending it later flags that message.
+	// Without it, an updated draft keeps the one of its previous version.
+	OriginalMailboxID   string `json:"original_mailbox_id"`
+	OriginalUID         uint32 `json:"original_uid"`
+	OriginalUIDValidity uint32 `json:"original_uid_validity"`
+	OriginalAction      string `json:"original_action"`
 }
 
 // POST /api/send
@@ -116,24 +127,37 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The draft is deleted by the outbox worker only after the message has
-	// actually been delivered, so a failed send never loses it.
+	// actually been delivered (and its Sent copy stored), so a failed send
+	// never loses it. A draft reference outside the Drafts mailbox is
+	// refused: the client then sends without it.
 	var draftMailboxID string
-	if req.DraftMailboxID != "" && req.DraftUID > 0 && h.isDraftsMailbox(r.Context(), account.ID, req.DraftMailboxID) {
+	draftUID, draftUIDValidity := req.DraftUID, req.DraftUIDValidity
+	if req.DraftMailboxID != "" && (req.DraftUID > 0 || req.DraftMessageID != "") {
+		if !h.isDraftsMailbox(r.Context(), account.ID, req.DraftMailboxID) {
+			writeError(w, http.StatusBadRequest, "the draft is not in the Drafts mailbox", "NOT_DRAFTS_MAILBOX")
+			return
+		}
 		draftMailboxID = req.DraftMailboxID
+		if draftUID == 0 {
+			draftUID, draftUIDValidity = h.findDraftByMessageID(r.Context(), account.ID, draftMailboxID, req.DraftMessageID)
+			if draftUID == 0 {
+				// It stays in Drafts after sending; nothing else is lost.
+				slog.Warn("send: draft with unknown UID not found; it will not be deleted", "account", account.ID)
+				draftMailboxID = ""
+			}
+		}
 	}
 
 	// Flagging the original is best effort: one that is not the user's is
 	// ignored rather than failing the send.
-	var original db.OutboxOriginal
-	if action != "" && req.OriginalMailboxID != "" && req.OriginalUID > 0 &&
-		h.isUserMailbox(r.Context(), userID, req.OriginalMailboxID) {
-		original = db.OutboxOriginal{
-			MailboxID:   req.OriginalMailboxID,
-			UID:         req.OriginalUID,
-			UIDValidity: req.OriginalUIDValidity,
-			Action:      action,
-		}
+	reqOriginal := db.OutboxOriginal{
+		MailboxID: req.OriginalMailboxID, UID: req.OriginalUID, UIDValidity: req.OriginalUIDValidity, Action: action,
 	}
+	if action == "" && req.OriginalMailboxID == "" && draftMailboxID != "" {
+		// A reply / forward resumed from a draft: the draft recorded it.
+		reqOriginal = h.draftOriginal(r.Context(), account.ID, draftMailboxID, draftUID, draftUIDValidity)
+	}
+	original := h.checkOriginal(r.Context(), userID, reqOriginal)
 
 	// Deliver the copy without the Bcc header (otherwise every recipient
 	// would see the Bcc list); keep the full copy for the Sent folder.
@@ -144,8 +168,8 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		ToAddrs:          rcpt.envelope(),
 		Subject:          req.Subject,
 		DraftMailboxID:   draftMailboxID,
-		DraftUID:         req.DraftUID,
-		DraftUIDValidity: req.DraftUIDValidity,
+		DraftUID:         draftUID,
+		DraftUIDValidity: draftUIDValidity,
 		Original:         original,
 	})
 	if err != nil {
@@ -171,6 +195,88 @@ func normalizeOriginalAction(s string) (string, bool) {
 		return db.OriginalActionForward, true
 	}
 	return "", false
+}
+
+// checkOriginal returns o if it names a message in one of the user's
+// mailboxes with a valid action, else the zero value (nothing to flag).
+func (h *SendHandler) checkOriginal(ctx context.Context, userID string, o db.OutboxOriginal) db.OutboxOriginal {
+	if o.Action == "" || o.MailboxID == "" || o.UID == 0 || !h.isUserMailbox(ctx, userID, o.MailboxID) {
+		return db.OutboxOriginal{}
+	}
+	return o
+}
+
+// opClient returns the account's IMAP connection, nil if not connected.
+func (h *SendHandler) opClient(accountID string) *imappkg.Client {
+	if h.manager == nil {
+		return nil
+	}
+	return h.manager.GetOpClient(accountID)
+}
+
+// findDraftByMessageID looks up the UID of a draft by its Message-ID (for a
+// draft saved while the server did not report its UID). 0 if not found.
+func (h *SendHandler) findDraftByMessageID(ctx context.Context, accountID, mailboxID, messageID string) (uid, uidValidity uint32) {
+	client := h.opClient(accountID)
+	mailbox, err := h.db.GetMailboxByID(ctx, mailboxID)
+	if client == nil || err != nil {
+		return 0, 0
+	}
+	uids, v, err := imappkg.FindByMessageID(ctx, client, mailbox.Name, messageID)
+	if err != nil {
+		slog.Warn("send: look up draft by Message-ID failed", "error", err)
+		return 0, 0
+	}
+	for _, u := range uids {
+		uid = max(uid, u)
+	}
+	return uid, v
+}
+
+// draftOriginal reads the original recorded in a draft (OriginalHeader);
+// the zero value if there is none or it cannot be read. The caller must
+// still check it with checkOriginal.
+func (h *SendHandler) draftOriginal(ctx context.Context, accountID, mailboxID string, uid, uidValidity uint32) db.OutboxOriginal {
+	client := h.opClient(accountID)
+	mailbox, err := h.db.GetMailboxByID(ctx, mailboxID)
+	if client == nil || err != nil || uid == 0 {
+		return db.OutboxOriginal{}
+	}
+	v, err := imappkg.FetchHeader(ctx, client, mailbox.Name, uid, uidValidity, db.OriginalHeader)
+	if err != nil {
+		slog.Warn("send: read original of draft failed", "error", err)
+		return db.OutboxOriginal{}
+	}
+	if v == "" {
+		return db.OutboxOriginal{}
+	}
+	o, ok := db.ParseOutboxOriginal(v)
+	if !ok {
+		slog.Warn("send: ignoring malformed original header in draft")
+		return db.OutboxOriginal{}
+	}
+	return o
+}
+
+// requestOriginal returns the original given in a draft request (validated
+// with checkOriginal), the zero value if none.
+func (h *SendHandler) requestOriginal(ctx context.Context, userID string, req draftRequest) db.OutboxOriginal {
+	action, ok := normalizeOriginalAction(req.OriginalAction)
+	if !ok {
+		return db.OutboxOriginal{}
+	}
+	return h.checkOriginal(ctx, userID, db.OutboxOriginal{
+		MailboxID: req.OriginalMailboxID, UID: req.OriginalUID, UIDValidity: req.OriginalUIDValidity, Action: action,
+	})
+}
+
+// originalHeaders returns the extra header recording o in a draft (none if
+// o is zero).
+func originalHeaders(o db.OutboxOriginal) []headerField {
+	if o.MailboxID == "" {
+		return nil
+	}
+	return []headerField{{Key: db.OriginalHeader, Value: o.HeaderValue()}}
 }
 
 // isUserMailbox reports whether mailboxID belongs to one of the user's
@@ -238,6 +344,12 @@ func (h *SendHandler) OutboxGet(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/drafts
+//
+// Response: mailbox_id, uid, uid_validity and message_id of the stored
+// draft. uid is 0 if the server stored the draft but neither reported its
+// UID nor let it be found by Message-ID yet; the client then refers to the
+// draft by message_id (uid 0 with ?message_id= on update / delete,
+// draft_message_id when sending).
 func (h *SendHandler) DraftCreate(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 
@@ -254,7 +366,8 @@ func (h *SendHandler) DraftCreate(w http.ResponseWriter, r *http.Request) {
 
 	// Drafts may be incomplete: unparsable addresses are kept as typed.
 	rcpt, _ := parseRecipients(req.To, req.CC, req.BCC, false)
-	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
+	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References,
+		originalHeaders(h.requestOriginal(r.Context(), userID, req))...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "build message failed", "INTERNAL_ERROR")
 		return
@@ -275,34 +388,25 @@ func (h *SendHandler) DraftCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.manager.SuppressNewMailNotifications(mailbox.ID, msg.MessageID)
 	uid, uidValidity, err := imappkg.AppendMessage(r.Context(), client, draftsName,
 		[]imap.Flag{imap.FlagDraft}, time.Now(), msg.Full)
 	if err != nil {
 		writeIMAPError(w, "append draft", err)
 		return
 	}
-	if uid == 0 {
-		writeDraftUIDUnknown(w)
-		return
-	}
-
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"mailbox_id":   mailbox.ID,
-		"uid":          uid,
-		"uid_validity": uidValidity,
-	})
+	writeDraftResponse(w, http.StatusCreated, mailbox.ID, uid, uidValidity, msg.MessageID)
 }
 
 // PATCH /api/drafts/:mailboxID/:uid
+//
+// Replaces a draft (uid 0 with ?message_id=: the draft with that
+// Message-ID). Response as for POST /api/drafts.
 func (h *SendHandler) DraftUpdate(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	mailboxID := chi.URLParam(r, "mailboxID")
 
-	oldUID, ok := parseUID(w, r)
-	if !ok {
-		return
-	}
-	oldUIDValidity, ok := parseUIDValidity(w, r)
+	ref, ok := parseDraftRef(w, r)
 	if !ok {
 		return
 	}
@@ -320,9 +424,20 @@ func (h *SendHandler) DraftUpdate(w http.ResponseWriter, r *http.Request) {
 
 	account, _ := h.db.GetAccount(r.Context(), userID, mailbox.AccountID)
 
+	oldUIDs, oldUIDValidity := h.draftUIDs(r.Context(), client, mailbox, ref)
+
+	// A draft resumed from Drafts doesn't know what it replies to: keep the
+	// original recorded in its previous version.
+	original := h.requestOriginal(r.Context(), userID, req)
+	if original.MailboxID == "" && req.OriginalAction == "" && len(oldUIDs) > 0 {
+		original = h.checkOriginal(r.Context(), userID,
+			h.draftOriginal(r.Context(), mailbox.AccountID, mailbox.ID, oldUIDs[0], oldUIDValidity))
+	}
+
 	// Drafts may be incomplete: unparsable addresses are kept as typed.
 	rcpt, _ := parseRecipients(req.To, req.CC, req.BCC, false)
-	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
+	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References,
+		originalHeaders(original)...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "build message failed", "INTERNAL_ERROR")
 		return
@@ -330,42 +445,37 @@ func (h *SendHandler) DraftUpdate(w http.ResponseWriter, r *http.Request) {
 
 	// Append the new version before deleting the old one, so a failure
 	// never leaves the user without any copy of the draft.
+	h.manager.SuppressNewMailNotifications(mailbox.ID, msg.MessageID)
 	newUID, uidValidity, err := imappkg.AppendMessage(r.Context(), client, mailbox.Name,
 		[]imap.Flag{imap.FlagDraft}, time.Now(), msg.Full)
 	if err != nil {
 		writeIMAPError(w, "append draft", err)
 		return
 	}
-	if newUID == 0 {
-		// Keep the old version: the client still refers to it.
-		writeDraftUIDUnknown(w)
-		return
-	}
 
 	// With a changed UIDVALIDITY the old UID may name another message; the
 	// delete is then refused and the stale copy is left behind.
-	if err := imappkg.DeleteMessage(r.Context(), client, mailbox.Name, oldUID, oldUIDValidity); err != nil {
-		// The new draft is saved; a leftover old copy is only cosmetic.
-		slog.Warn("draft: delete old version failed", "mailbox", mailboxID, "uid", oldUID, "error", err)
+	for _, oldUID := range oldUIDs {
+		if oldUID == newUID {
+			continue
+		}
+		if err := imappkg.DeleteMessage(r.Context(), client, mailbox.Name, oldUID, oldUIDValidity); err != nil {
+			// The new draft is saved; a leftover old copy is only cosmetic.
+			slog.Warn("draft: delete old version failed", "mailbox", mailboxID, "uid", oldUID, "error", err)
+		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"mailbox_id":   mailboxID,
-		"uid":          newUID,
-		"uid_validity": uidValidity,
-	})
+	writeDraftResponse(w, http.StatusOK, mailboxID, newUID, uidValidity, msg.MessageID)
 }
 
 // DELETE /api/drafts/:mailboxID/:uid
+//
+// uid 0 with ?message_id=: deletes the drafts with that Message-ID.
 func (h *SendHandler) DraftDelete(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 	mailboxID := chi.URLParam(r, "mailboxID")
 
-	uid, ok := parseUID(w, r)
-	if !ok {
-		return
-	}
-	uidValidity, ok := parseUIDValidity(w, r)
+	ref, ok := parseDraftRef(w, r)
 	if !ok {
 		return
 	}
@@ -375,11 +485,66 @@ func (h *SendHandler) DraftDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := imappkg.DeleteMessage(r.Context(), client, mailbox.Name, uid, uidValidity); err != nil {
+	if ref.uid == 0 {
+		uids, uidValidity := h.draftUIDs(r.Context(), client, mailbox, ref)
+		for _, uid := range uids {
+			if err := imappkg.DeleteMessage(r.Context(), client, mailbox.Name, uid, uidValidity); err != nil {
+				writeIMAPError(w, "delete draft", err)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err := imappkg.DeleteMessage(r.Context(), client, mailbox.Name, ref.uid, ref.uidValidity); err != nil {
 		writeIMAPError(w, "delete draft", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// draftRef names a draft in a request path: by UID, or by Message-ID when
+// the UID is unknown (path uid 0, ?message_id=).
+type draftRef struct {
+	uid, uidValidity uint32
+	messageID        string
+}
+
+func parseDraftRef(w http.ResponseWriter, r *http.Request) (draftRef, bool) {
+	if chi.URLParam(r, "uid") == "0" {
+		id := strings.TrimSpace(r.URL.Query().Get("message_id"))
+		if id == "" {
+			writeError(w, http.StatusBadRequest, "uid 0 requires message_id", "BAD_REQUEST")
+			return draftRef{}, false
+		}
+		return draftRef{messageID: id}, true
+	}
+	uid, ok := parseUID(w, r)
+	if !ok {
+		return draftRef{}, false
+	}
+	uidValidity, ok := parseUIDValidity(w, r)
+	if !ok {
+		return draftRef{}, false
+	}
+	return draftRef{uid: uid, uidValidity: uidValidity}, true
+}
+
+// draftUIDs resolves ref to UIDs in mailbox: its UID, or the UIDs of the
+// messages with its Message-ID (none if they cannot be found).
+func (h *SendHandler) draftUIDs(ctx context.Context, client *imappkg.Client, mailbox db.Mailbox, ref draftRef) ([]uint32, uint32) {
+	if ref.uid != 0 {
+		return []uint32{ref.uid}, ref.uidValidity
+	}
+	uids, uidValidity, err := imappkg.FindByMessageID(ctx, client, mailbox.Name, ref.messageID)
+	if err != nil {
+		slog.Warn("draft: look up by Message-ID failed", "mailbox", mailbox.ID, "error", err)
+		return nil, 0
+	}
+	if len(uids) == 0 {
+		slog.Warn("draft: no draft with the given Message-ID; a copy may be left behind", "mailbox", mailbox.ID)
+	}
+	return uids, uidValidity
 }
 
 func (h *SendHandler) resolveAccount(w http.ResponseWriter, r *http.Request, userID, accountID string) (db.Account, *imappkg.Client, bool) {
@@ -425,27 +590,41 @@ func (h *SendHandler) resolveMailboxForDraft(w http.ResponseWriter, r *http.Requ
 	return mailbox, client, true
 }
 
-// writeDraftUIDUnknown reports a draft that was stored but whose UID the
-// server didn't return and couldn't be found by Message-ID: the client
-// could not update or delete it later.
-func writeDraftUIDUnknown(w http.ResponseWriter) {
-	writeError(w, http.StatusBadGateway,
-		"the draft was saved, but the mail server did not report where; it cannot be updated", "DRAFT_UID_UNKNOWN")
+// writeDraftResponse reports a stored draft. uid 0 means the server did not
+// report where it was stored; the client refers to it by messageID.
+func writeDraftResponse(w http.ResponseWriter, status int, mailboxID string, uid, uidValidity uint32, messageID string) {
+	writeJSON(w, status, map[string]any{
+		"mailbox_id":   mailboxID,
+		"uid":          uid,
+		"uid_validity": uidValidity,
+		"message_id":   "<" + messageID + ">",
+	})
 }
 
 // composedMessage holds two renderings of the same message (identical
 // Message-ID and Date).
 type composedMessage struct {
-	Deliver []byte // for SMTP delivery: Bcc header removed
-	Full    []byte // for Sent/Drafts: Bcc header kept
+	Deliver   []byte // for SMTP delivery: Bcc header removed
+	Full      []byte // for Sent/Drafts: Bcc header kept
+	MessageID string // without angle brackets
 }
 
-// composeMIME builds a raw RFC822 message.
-func composeMIME(account db.Account, rcpt recipients, subject, bodyText, bodyHTML, inReplyTo, references string) (composedMessage, error) {
+// headerField is an extra header of a composed message.
+type headerField struct {
+	Key, Value string
+}
+
+// composeMIME builds a raw RFC822 message. extra headers are only meant for
+// drafts (e.g. OriginalHeader); a message to send must not carry them.
+func composeMIME(account db.Account, rcpt recipients, subject, bodyText, bodyHTML, inReplyTo, references string, extra ...headerField) (composedMessage, error) {
 	var h mail.Header
 	h.SetDate(time.Now())
 	h.SetSubject(subject)
-	h.SetMessageID(newMessageID(account.FromAddress()))
+	messageID := newMessageID(account.FromAddress())
+	h.SetMessageID(messageID)
+	for _, f := range extra {
+		h.Set(f.Key, f.Value)
+	}
 
 	// display_name is only a UI label for the account (e.g. "Work"): without
 	// a sender_name the From has no display name.
@@ -477,14 +656,14 @@ func composeMIME(account db.Account, rcpt recipients, subject, bodyText, bodyHTM
 		return composedMessage{}, err
 	}
 	if len(rcpt.BCC) == 0 {
-		return composedMessage{Deliver: deliver, Full: deliver}, nil
+		return composedMessage{Deliver: deliver, Full: deliver, MessageID: messageID}, nil
 	}
 	h.SetAddressList("Bcc", rcpt.BCC)
 	full, err := renderMessage(h, bodyText, bodyHTML)
 	if err != nil {
 		return composedMessage{}, err
 	}
-	return composedMessage{Deliver: deliver, Full: full}, nil
+	return composedMessage{Deliver: deliver, Full: full, MessageID: messageID}, nil
 }
 
 // newMessageID returns a unique Message-ID (without angle brackets) in the
@@ -577,9 +756,17 @@ func (r recipients) envelope() []string {
 	return out
 }
 
+// incompleteAddress is the address of a recipient a draft keeps as typed
+// because it could not be parsed (e.g. "yamada@"): the typed text becomes
+// the display name. The .invalid TLD (RFC 2606) can never be delivered to;
+// the web client turns such entries back into the typed text when the
+// draft is reopened (utils/drafts.ts), and sending refuses them.
+const incompleteAddress = "incomplete@m-mail.invalid"
+
 // parseRecipients parses each entry ("a@x", "Name <a@x>", or several
 // comma-separated) with RFC 5322 rules. In strict mode an invalid entry is
-// an error; otherwise it is kept verbatim as a bare address (drafts).
+// an error; otherwise (drafts) it is kept verbatim as the display name of
+// incompleteAddress, so reopening the draft shows exactly what was typed.
 func parseRecipients(to, cc, bcc []string, strict bool) (recipients, error) {
 	var r recipients
 	var err error
@@ -603,14 +790,61 @@ func parseAddressField(field string, entries []string, strict bool) ([]*mail.Add
 			continue
 		}
 		list, err := mail.ParseAddressList(e)
+		if err == nil && strict && slices.ContainsFunc(list, func(a *mail.Address) bool {
+			return strings.EqualFold(a.Address, incompleteAddress)
+		}) {
+			err = errors.New("incomplete address")
+		}
 		if err != nil {
 			if strict {
 				return nil, fmt.Errorf("invalid %s address: %q", field, e)
 			}
-			out = append(out, &mail.Address{Address: e})
+			out = append(out, &mail.Address{Name: stripControl(e), Address: incompleteAddress})
+			continue
+		}
+		// A draft keeps an entry as typed unless every address in it is a
+		// plain one: e.g. `"Doe, John <j"@x.com` parses (quoted local
+		// part), but would not read back as what was typed.
+		if !strict && !slices.ContainsFunc(list, func(a *mail.Address) bool { return !plainAddrSpec(a.Address) }) {
+			out = append(out, list...)
+			continue
+		}
+		if !strict {
+			out = append(out, &mail.Address{Name: stripControl(e), Address: incompleteAddress})
 			continue
 		}
 		out = append(out, list...)
 	}
 	return out, nil
+}
+
+// plainAddrSpec reports whether addr is an ASCII local@domain whose local
+// part needs no quoting (dot-atom text).
+func plainAddrSpec(addr string) bool {
+	local, domain, ok := strings.Cut(addr, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") {
+		return false
+	}
+	for _, r := range local {
+		if r > unicode.MaxASCII || unicode.IsControl(r) || strings.ContainsRune(" \"(),:;<>@[\\]", r) {
+			return false
+		}
+	}
+	for _, r := range domain {
+		if r > unicode.MaxASCII || !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '[' || r == ']' || r == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+// stripControl removes control characters (e.g. CR/LF), which cannot be
+// part of a header.
+func stripControl(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 }

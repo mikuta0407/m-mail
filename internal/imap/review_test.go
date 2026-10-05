@@ -384,19 +384,20 @@ func TestFetchHeadersHidesDeletedAndSortsByDate(t *testing.T) {
 	}
 }
 
-func TestDeleteMessageWithoutUIDPlusDoesNotFlag(t *testing.T) {
+// Without UIDPLUS, a message that is the only \Deleted one is expunged
+// (no draft copies pile up on autosave).
+func TestDeleteMessageWithoutUIDPlusExpungesWhenAlone(t *testing.T) {
 	s := startServerWithCaps(t, imap.CapSet{imap.CapIMAP4rev1: {}})
 	a := s.admin(t)
 	appendMsg(t, a, "draft")
 	a.Unselect().Wait()
 	c := NewClient(s.host, s.port, "none", testUser, testPass)
 	defer c.Close()
-	if err := DeleteMessage(context.Background(), c, "INBOX", 1, 0); !errors.Is(err, ErrNoSafeExpunge) {
-		t.Fatalf("err = %v, want ErrNoSafeExpunge", err)
+	if err := DeleteMessage(context.Background(), c, "INBOX", 1, 0); err != nil {
+		t.Fatalf("err = %v", err)
 	}
-	headers, total, _, err := FetchHeaders(context.Background(), c, "INBOX", 1, 50, "date", "desc")
-	if err != nil || total != 1 || len(headers) != 1 {
-		t.Fatalf("message hidden or gone: total %d, err %v", total, err)
+	if n := inboxCount(t, a); n != 0 {
+		t.Fatalf("INBOX has %d messages, want 0", n)
 	}
 }
 

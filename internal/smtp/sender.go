@@ -27,17 +27,33 @@ const (
 	minUploadRate = 32 * 1024 // bytes/s
 )
 
+// Result reports what happened to individual recipients of a delivery.
+type Result struct {
+	// Rejected were refused permanently (5xx on RCPT TO); the message was
+	// delivered to the others.
+	Rejected []string
+	// Deferred were refused temporarily (4xx on RCPT TO, e.g. greylisting);
+	// the message was delivered to the others and must be retried for these.
+	Deferred []string
+}
+
 // Send sends mimeRaw via SMTP using the account's settings.
 // The account password is decrypted using crypto.
 //
-// Recipients the server rejects permanently (5xx on RCPT TO) are skipped and
-// returned; the message is still delivered to the others. If every
-// recipient is rejected, the returned error wraps the last rejection (so it
-// counts as permanent). A temporary rejection (4xx) fails the whole send.
-func Send(account db.AccountWithSecret, crypto *auth.Crypto, toAddrs []string, mimeRaw []byte) (rejected []string, err error) {
+// Recipients the server refuses (RCPT TO) are skipped and reported in the
+// result, permanently (5xx) or temporarily (4xx) refused ones separately;
+// the message is still delivered to the others. If no recipient is
+// accepted, the returned error wraps the last refusal: permanent if all were
+// refused permanently, else temporary.
+//
+// Errors that retrying cannot fix (a configuration problem such as an
+// unknown smtp_tls mode, a password that cannot be decrypted, a server that
+// offers no authentication or would get the password in plain text) are
+// marked permanent (see isPermanent).
+func Send(account db.AccountWithSecret, crypto *auth.Crypto, toAddrs []string, mimeRaw []byte) (Result, error) {
 	password, err := crypto.Decrypt(account.EncryptedSecret)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt: %w", err)
+		return Result{}, permanent(fmt.Errorf("decrypt: %w", err))
 	}
 
 	host := account.SMTPHost
@@ -56,10 +72,19 @@ func Send(account db.AccountWithSecret, crypto *auth.Crypto, toAddrs []string, m
 
 	implicitTLS, startTLS, err := tlsFlags(account.SMTPTLS)
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	return s.send(implicitTLS, startTLS, toAddrs, mimeRaw)
 }
+
+// permanentError marks a failure that retrying cannot fix, typically a
+// configuration problem; see isPermanent.
+type permanentError struct{ err error }
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+func permanent(err error) error { return &permanentError{err: err} }
 
 type session struct {
 	host     string
@@ -139,7 +164,7 @@ func tlsFlags(mode string) (implicitTLS, startTLS bool, err error) {
 	case "none":
 		return false, false, nil
 	default:
-		return false, false, fmt.Errorf("unknown smtp_tls mode: %q", mode)
+		return false, false, permanent(fmt.Errorf("unknown smtp_tls mode: %q", mode))
 	}
 }
 
@@ -186,8 +211,18 @@ func (s session) connect(implicitTLS, startTLS bool) (*netsmtp.Client, error) {
 		}
 	}
 	// Both mechanisms refuse to send credentials over an unencrypted
-	// connection unless the server is localhost.
+	// connection unless the server is localhost. Those refusals (and a
+	// server offering no AUTH at all) are checked here so they are reported
+	// as permanent: they only change when the account settings do.
 	if s.username != "" {
+		if ok, _ := c.Extension("AUTH"); !ok {
+			c.Close()
+			return nil, permanent(errors.New("auth: the server offers no authentication on this connection (check the TLS setting)"))
+		}
+		if _, isTLS := c.TLSConnectionState(); !isTLS && !isLocalhost(s.host) {
+			c.Close()
+			return nil, permanent(errors.New("auth: refusing to send the password over an unencrypted connection (use TLS or STARTTLS)"))
+		}
 		if err := c.Auth(s.authFor(c)); err != nil {
 			c.Close()
 			return nil, fmt.Errorf("auth: %w", err)
@@ -261,21 +296,21 @@ func isLocalhost(name string) bool {
 }
 
 // send runs one SMTP session that delivers msg to the given recipients.
-func (s session) send(implicitTLS, startTLS bool, to []string, msg []byte) ([]string, error) {
+func (s session) send(implicitTLS, startTLS bool, to []string, msg []byte) (Result, error) {
 	c, err := s.connect(implicitTLS, startTLS)
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	defer c.Close()
 
-	rejected, err := deliver(c, s.from, to, msg)
+	res, err := deliver(c, s.from, to, msg)
 	if err != nil {
-		return rejected, err
+		return res, err
 	}
 	// The message was accepted at the end of DATA; a failed QUIT must not
 	// be reported as a send failure (that would trigger a duplicate retry).
 	_ = c.Quit()
-	return rejected, nil
+	return res, nil
 }
 
 // smtpClient is the part of *netsmtp.Client deliver uses (an interface so
@@ -286,16 +321,17 @@ type smtpClient interface {
 	Data() (io.WriteCloser, error)
 }
 
-// deliver runs MAIL FROM / RCPT TO / DATA. A permanently rejected
-// recipient (5xx) is skipped and reported; any other RCPT failure, or the
-// rejection of every recipient, aborts the transaction.
-func deliver(c smtpClient, from string, to []string, msg []byte) ([]string, error) {
+// deliver runs MAIL FROM / RCPT TO / DATA. A recipient refused permanently
+// (5xx) or temporarily (4xx) is skipped and reported; the message goes to
+// the accepted ones. Any other RCPT failure (e.g. a dropped connection), or
+// no recipient being accepted, aborts the transaction.
+func deliver(c smtpClient, from string, to []string, msg []byte) (Result, error) {
 	if err := c.Mail(from); err != nil {
-		return nil, fmt.Errorf("MAIL FROM: %w", err)
+		return Result{}, fmt.Errorf("MAIL FROM: %w", err)
 	}
 	var (
-		rejected []string
-		lastErr  error
+		res                    Result
+		lastPerm, lastDeferred error
 	)
 	for _, addr := range to {
 		err := c.Rcpt(addr)
@@ -304,22 +340,31 @@ func deliver(c smtpClient, from string, to []string, msg []byte) ([]string, erro
 		}
 		var tpErr *textproto.Error
 		if errors.As(err, &tpErr) && tpErr.Code >= 500 && tpErr.Code < 600 {
-			rejected = append(rejected, addr)
-			lastErr = fmt.Errorf("RCPT TO %s: %w", addr, err)
+			res.Rejected = append(res.Rejected, addr)
+			lastPerm = fmt.Errorf("RCPT TO %s: %w", addr, err)
 			continue
 		}
-		return rejected, fmt.Errorf("RCPT TO %s: %w", addr, err)
+		if errors.As(err, &tpErr) && tpErr.Code >= 400 && tpErr.Code < 500 {
+			res.Deferred = append(res.Deferred, addr)
+			lastDeferred = fmt.Errorf("RCPT TO %s: %w", addr, err)
+			continue
+		}
+		return res, fmt.Errorf("RCPT TO %s: %w", addr, err)
 	}
-	if len(to) > 0 && len(rejected) == len(to) {
-		return rejected, fmt.Errorf("all recipients rejected: %w", lastErr)
+	if len(to) > 0 && len(res.Rejected)+len(res.Deferred) == len(to) {
+		if lastDeferred != nil {
+			// Retried later (for every recipient not rejected permanently).
+			return res, fmt.Errorf("no recipient accepted: %w", lastDeferred)
+		}
+		return res, fmt.Errorf("all recipients rejected: %w", lastPerm)
 	}
 	wc, err := c.Data()
 	if err != nil {
-		return rejected, fmt.Errorf("DATA: %w", err)
+		return res, fmt.Errorf("DATA: %w", err)
 	}
 	if _, err := bytes.NewReader(msg).WriteTo(wc); err != nil {
 		wc.Close()
-		return rejected, fmt.Errorf("write: %w", err)
+		return res, fmt.Errorf("write: %w", err)
 	}
-	return rejected, wc.Close()
+	return res, wc.Close()
 }

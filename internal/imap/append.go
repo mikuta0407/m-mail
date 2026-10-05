@@ -10,6 +10,7 @@ import (
 	"net/textproto"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	imap "github.com/emersion/go-imap/v2"
@@ -20,7 +21,9 @@ import (
 
 // AppendMessage appends a raw RFC822 message to the named mailbox and
 // returns the UID and UIDVALIDITY the server assigned. Without UIDPLUS the
-// UID is looked up by the message's Message-ID; if that fails too, uid is 0.
+// UID is looked up by the message's Message-ID (see FindByMessageID),
+// retried briefly in case the server indexes new messages with a delay; if
+// it still cannot be found, uid is 0 (the message was stored all the same).
 func AppendMessage(ctx context.Context, client *Client, mailboxName string, flags []imap.Flag, date time.Time, raw []byte) (uid, uidValidity uint32, err error) {
 	// DoOnce: retrying an APPEND after a dropped connection could store the
 	// message twice.
@@ -52,29 +55,98 @@ func AppendMessage(ctx context.Context, client *Client, mailboxName string, flag
 	if messageID == "" {
 		return 0, 0, nil
 	}
-	lookupErr := client.Do(ctx, func(c *imapclient.Client) error {
+	for i, wait := range appendLookupBackoff {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return 0, 0, nil
+			case <-time.After(wait):
+			}
+		}
+		uids, v, lookupErr := FindByMessageID(ctx, client, mailboxName, messageID)
+		if lookupErr != nil {
+			slog.Warn("imap: could not look up UID of appended message", "mailbox", mailboxName, "error", lookupErr)
+			continue
+		}
+		// The newest match is the copy just appended.
+		for _, u := range uids {
+			uid = max(uid, u)
+		}
+		if uid != 0 {
+			return uid, v, nil
+		}
+	}
+	slog.Warn("imap: appended message not found by Message-ID", "mailbox", mailboxName)
+	return 0, 0, nil
+}
+
+// appendLookupBackoff are the waits before each lookup of an appended
+// message's UID (the first one is immediate). A variable so tests can
+// shorten it.
+var appendLookupBackoff = []time.Duration{0, 300 * time.Millisecond, time.Second}
+
+// findRecentWindow is how many of the newest messages FindByMessageID reads
+// the Message-ID of when SEARCH finds nothing.
+const findRecentWindow = 20
+
+// FindByMessageID returns the UIDs (and the mailbox's UIDVALIDITY) of the
+// messages in mailboxName whose Message-ID is messageID (with or without
+// angle brackets), skipping messages flagged \Deleted. It uses UID SEARCH
+// HEADER and, if that finds nothing (some servers index new messages late),
+// reads the Message-ID of the newest messages.
+func FindByMessageID(ctx context.Context, client *Client, mailboxName, messageID string) (uids []uint32, uidValidity uint32, err error) {
+	want := normalizeMsgID(messageID)
+	if want == "" {
+		return nil, 0, nil
+	}
+	err = client.Do(ctx, func(c *imapclient.Client) error {
+		uids = nil
 		selectData, err := selectMailbox(c, mailboxName, true, 0)
 		if err != nil {
 			return err
 		}
+		uidValidity = selectData.UIDValidity
 		data, err := c.UIDSearch(&imap.SearchCriteria{
-			Header: []imap.SearchCriteriaHeaderField{{Key: "Message-Id", Value: messageID}},
+			Header:  []imap.SearchCriteriaHeaderField{{Key: "Message-Id", Value: want}},
+			NotFlag: []imap.Flag{imap.FlagDeleted},
 		}, nil).Wait()
 		if err != nil {
-			return fmt.Errorf("search appended message: %w", err)
+			return fmt.Errorf("search message-id: %w", err)
 		}
-		// The newest match is the copy just appended.
 		for _, u := range data.AllUIDs() {
-			uid = max(uid, uint32(u))
+			uids = append(uids, uint32(u))
 		}
-		uidValidity = selectData.UIDValidity
+		if len(uids) > 0 || selectData.NumMessages == 0 {
+			return nil
+		}
+
+		var seqs imap.SeqSet
+		seqs.AddRange(uint32(max(1, int64(selectData.NumMessages)-findRecentWindow+1)), selectData.NumMessages)
+		section := &imap.FetchItemBodySection{
+			Specifier: imap.PartSpecifierHeader, HeaderFields: []string{"Message-Id"}, Peek: true,
+		}
+		msgs, err := c.Fetch(seqs, &imap.FetchOptions{
+			UID: true, Flags: true, BodySection: []*imap.FetchItemBodySection{section},
+		}).Collect()
+		if err != nil {
+			return fmt.Errorf("fetch recent message-ids: %w", err)
+		}
+		for _, m := range msgs {
+			if len(m.BodySection) == 0 || slices.Contains(m.Flags, imap.FlagDeleted) {
+				continue
+			}
+			if normalizeMsgID(headerValue(m.BodySection[0].Bytes, "Message-Id")) == want {
+				uids = append(uids, uint32(m.UID))
+			}
+		}
 		return nil
 	})
-	if lookupErr != nil {
-		slog.Warn("imap: could not find UID of appended message", "mailbox", mailboxName, "error", lookupErr)
-		return 0, 0, nil
-	}
-	return uid, uidValidity, nil
+	return uids, uidValidity, err
+}
+
+// normalizeMsgID strips white space and angle brackets from a Message-ID.
+func normalizeMsgID(id string) string {
+	return strings.Trim(strings.TrimSpace(id), "<>")
 }
 
 // headerValue returns the value of a top-level header of raw ("" if absent).
@@ -83,17 +155,58 @@ func headerValue(raw []byte, key string) string {
 	return strings.TrimSpace(header.Get(key))
 }
 
+// FetchHeader returns the value of a top-level header of one message ("" if
+// absent), read without fetching the whole message. uidValidity, if
+// non-zero, must match the mailbox's.
+func FetchHeader(ctx context.Context, client *Client, mailboxName string, uid, uidValidity uint32, key string) (string, error) {
+	uidSet, err := singleUID(uid)
+	if err != nil {
+		return "", err
+	}
+	var value string
+	err = client.Do(ctx, func(c *imapclient.Client) error {
+		if _, err := selectMailbox(c, mailboxName, true, uidValidity); err != nil {
+			return err
+		}
+		section := &imap.FetchItemBodySection{
+			Specifier: imap.PartSpecifierHeader, HeaderFields: []string{key}, Peek: true,
+		}
+		msgs, err := c.Fetch(uidSet, &imap.FetchOptions{
+			UID: true, BodySection: []*imap.FetchItemBodySection{section},
+		}).Collect()
+		if err != nil {
+			return fmt.Errorf("fetch header: %w", err)
+		}
+		if len(msgs) == 0 {
+			return ErrMessageNotFound
+		}
+		if len(msgs[0].BodySection) > 0 {
+			value = headerValue(msgs[0].BodySection[0].Bytes, key)
+		}
+		return nil
+	})
+	return value, err
+}
+
 // ErrNoSafeExpunge is returned when the server supports neither UIDPLUS nor
-// MOVE, so a single message cannot be expunged without a plain EXPUNGE that
-// would also remove every other \Deleted message in the mailbox.
+// MOVE, so messages cannot be moved (COPY + expunge of exactly those
+// messages) without a plain EXPUNGE that would also remove every other
+// \Deleted message in the mailbox. See MoveMessages; DeleteMessage has a
+// fallback of its own instead.
 var ErrNoSafeExpunge = errors.New("imap: server lacks UIDPLUS; refusing plain EXPUNGE")
 
-// DeleteMessage marks a message as \Deleted and expunges only that message
-// with UID EXPUNGE. Without UIDPLUS nothing is changed and ErrNoSafeExpunge
-// is returned: a plain EXPUNGE would also expunge messages other clients
-// flagged \Deleted without meaning to remove them yet, and flagging alone
-// would leave a hidden \Deleted copy behind on every call (e.g. each draft
-// autosave).
+// DeleteMessage marks a message as \Deleted and expunges it.
+//
+// With UIDPLUS only that message is expunged (UID EXPUNGE). Without it, a
+// plain EXPUNGE would also remove messages other clients flagged \Deleted
+// without meaning to remove them yet, so it is only issued when every
+// \Deleted message in the mailbox was flagged by DeleteMessage through this
+// client; otherwise the message is left flagged \Deleted (message
+// lists leave such messages out) and expunged by a later DeleteMessage, or
+// by whichever client expunges the mailbox next. Between the check and the
+// EXPUNGE another client could still flag a message; that window is a
+// single round trip.
+//
 // uidValidity, if non-zero, must match the mailbox's.
 func DeleteMessage(ctx context.Context, client *Client, mailboxName string, uid, uidValidity uint32) error {
 	uidSet, err := singleUID(uid)
@@ -101,10 +214,8 @@ func DeleteMessage(ctx context.Context, client *Client, mailboxName string, uid,
 		return err
 	}
 	return client.Do(ctx, func(c *imapclient.Client) error {
-		if !c.Caps().Has(imap.CapUIDPlus) {
-			return ErrNoSafeExpunge
-		}
-		if _, err := selectMailbox(c, mailboxName, false, uidValidity); err != nil {
+		selectData, err := selectMailbox(c, mailboxName, false, uidValidity)
+		if err != nil {
 			return err
 		}
 
@@ -115,11 +226,73 @@ func DeleteMessage(ctx context.Context, client *Client, mailboxName string, uid,
 		}, nil).Close(); err != nil {
 			return fmt.Errorf("store deleted: %w", err)
 		}
-		if err := c.UIDExpunge(uidSet).Close(); err != nil {
-			return fmt.Errorf("uid expunge: %w", err)
+		if c.Caps().Has(imap.CapUIDPlus) {
+			if err := c.UIDExpunge(uidSet).Close(); err != nil {
+				return fmt.Errorf("uid expunge: %w", err)
+			}
+			return nil
 		}
-		return nil
+		return expungeOwnDeleted(c, client, mailboxName, selectData.UIDValidity, uid)
 	})
+}
+
+// ownDeleted remembers, per connection and mailbox, the UIDs DeleteMessage
+// flagged \Deleted but could not expunge yet (server without UIDPLUS).
+var ownDeleted = struct {
+	sync.Mutex
+	m map[string]map[uint32]bool
+}{m: make(map[string]map[uint32]bool)}
+
+// maxOwnDeleted bounds the UIDs remembered per mailbox.
+const maxOwnDeleted = 1000
+
+// expungeOwnDeleted is the fallback of DeleteMessage without UIDPLUS: uid
+// has been flagged \Deleted; the mailbox is expunged if no other message is
+// flagged \Deleted than those DeleteMessage flagged itself.
+func expungeOwnDeleted(c *imapclient.Client, client *Client, mailboxName string, uidValidity, uid uint32) error {
+	key := fmt.Sprintf("%p\x00%s\x00%d", client, mailboxName, uidValidity)
+	ownDeleted.Lock()
+	own := ownDeleted.m[key]
+	if own == nil || len(own) >= maxOwnDeleted {
+		own = make(map[uint32]bool)
+		ownDeleted.m[key] = own
+	}
+	own[uid] = true
+	ownDeleted.Unlock()
+
+	data, err := c.UIDSearch(&imap.SearchCriteria{Flag: []imap.Flag{imap.FlagDeleted}}, nil).Wait()
+	if err != nil {
+		return fmt.Errorf("search deleted: %w", err)
+	}
+	flagged := data.AllUIDs()
+
+	ownDeleted.Lock()
+	onlyOwn := true
+	still := make(map[uint32]bool)
+	for _, u := range flagged {
+		if own[uint32(u)] {
+			still[uint32(u)] = true
+		} else {
+			onlyOwn = false
+		}
+	}
+	if onlyOwn {
+		delete(ownDeleted.m, key)
+	} else {
+		// Forget UIDs that are gone (expunged by someone else).
+		ownDeleted.m[key] = still
+	}
+	ownDeleted.Unlock()
+
+	if !onlyOwn {
+		slog.Info("imap: message flagged \\Deleted but not expunged (no UIDPLUS; other messages are flagged too)",
+			"mailbox", mailboxName, "uid", uid)
+		return nil
+	}
+	if err := c.Expunge().Close(); err != nil {
+		return fmt.Errorf("expunge: %w", err)
+	}
+	return nil
 }
 
 // ErrSpecialMailboxNotFound means the account has no mailbox for a

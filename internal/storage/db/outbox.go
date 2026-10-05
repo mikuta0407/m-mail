@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -45,6 +46,11 @@ type OutboxItem struct {
 	// be stored after delivery.
 	Original            OutboxOriginal `json:"-"`
 	OriginalFlagPending bool           `json:"-"`
+
+	// DeliveredTo lists recipients that already accepted the message while
+	// others were refused temporarily; ToAddrs then holds only those still
+	// to be retried (see migration 00014). Never nil.
+	DeliveredTo []string `json:"-"`
 }
 
 // Original actions recorded with an outbox item.
@@ -62,11 +68,58 @@ type OutboxOriginal struct {
 	Action      string // OriginalActionReply | OriginalActionForward
 }
 
+// OriginalHeader is the header a draft (or a failed message saved to
+// Drafts) records its original in, so sending it later still flags that
+// message. Its value is OutboxOriginal.HeaderValue. It is never part of a
+// message that is sent.
+const OriginalHeader = "X-MMail-Original"
+
+// HeaderValue renders o for OriginalHeader.
+func (o OutboxOriginal) HeaderValue() string {
+	return fmt.Sprintf("mailbox=%s; uid=%d; uidvalidity=%d; action=%s", o.MailboxID, o.UID, o.UIDValidity, o.Action)
+}
+
+// ParseOutboxOriginal parses an OriginalHeader value; ok is false if it is
+// malformed. The caller must still check that the mailbox is the user's.
+func ParseOutboxOriginal(v string) (o OutboxOriginal, ok bool) {
+	for _, field := range strings.Split(v, ";") {
+		key, val, found := strings.Cut(strings.TrimSpace(field), "=")
+		if !found {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "mailbox":
+			o.MailboxID = val
+		case "uid":
+			n, err := strconv.ParseUint(val, 10, 32)
+			if err != nil {
+				return OutboxOriginal{}, false
+			}
+			o.UID = uint32(n)
+		case "uidvalidity":
+			n, err := strconv.ParseUint(val, 10, 32)
+			if err != nil {
+				return OutboxOriginal{}, false
+			}
+			o.UIDValidity = uint32(n)
+		case "action":
+			o.Action = val
+		}
+	}
+	if o.MailboxID == "" || o.UID == 0 || strings.ContainsAny(o.MailboxID, " \t\r\n") ||
+		(o.Action != OriginalActionReply && o.Action != OriginalActionForward) {
+		return OutboxOriginal{}, false
+	}
+	return o, true
+}
+
 // outboxColumns is the column list read by scanOutbox.
 const outboxColumns = `id, account_id, status, mime_raw, sent_mime_raw, to_addrs, subject, error, retries, next_retry_at, created_at,
 		sent_copy_pending, draft_mailbox_id, draft_uid, draft_uid_validity, post_attempts,
 		rejected_recipients, draft_saved, draft_save_pending,
-		original_mailbox_id, original_uid, original_uid_validity, original_action, original_flag_pending`
+		original_mailbox_id, original_uid, original_uid_validity, original_action, original_flag_pending,
+		delivered_to`
 
 // CreateOutboxItem queues a message. sentMimeRaw is the copy appended to the
 // Sent folder after delivery; pass nil to reuse mimeRaw.
@@ -245,16 +298,48 @@ func (db *DB) ScheduleOutboxRetry(ctx context.Context, id string, retries int, n
 	return err
 }
 
+// RequeueOutboxParams describes another delivery attempt of an item.
+type RequeueOutboxParams struct {
+	Retries   int
+	NextRetry time.Time
+	Error     string // latest failure, shown to clients
+	// ToAddrs are the recipients still to deliver to.
+	ToAddrs []string
+	// Rejected are the recipients refused permanently so far.
+	Rejected []string
+	// DeliveredTo are the recipients that already got the message.
+	DeliveredTo []string
+}
+
+// RequeueOutbox puts an item back to 'pending' for another delivery attempt
+// at p.NextRetry, also replacing its recipient lists: used when part of the
+// recipients were delivered to or refused, so the retry only goes to the
+// rest.
+func (db *DB) RequeueOutbox(ctx context.Context, id string, p RequeueOutboxParams) error {
+	toJSON, err := json.Marshal(p.ToAddrs)
+	if err != nil {
+		return fmt.Errorf("marshal to_addrs: %w", err)
+	}
+	_, err = db.ExecContext(ctx,
+		`UPDATE outbox SET status='pending', retries=?, next_retry_at=?, error=?, to_addrs=?,
+		        rejected_recipients=?, delivered_to=?,
+		        updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
+		p.Retries, formatOutboxTime(p.NextRetry), p.Error, string(toJSON),
+		encodeRecipients(p.Rejected), encodeRecipients(p.DeliveredTo), id,
+	)
+	return err
+}
+
 // GetPostDeliveryOutboxItems returns up to 10 items with follow-up work that
 // is due and below maxAttempts: for delivered items the Sent copy, draft
 // deletion or flagging of the original; for failed items saving the
-// message to Drafts.
+// message to Drafts and then deleting the draft it was composed from.
 func (db *DB) GetPostDeliveryOutboxItems(ctx context.Context, maxAttempts int) ([]OutboxItem, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT `+outboxColumns+`
 		FROM outbox
 		WHERE ((status = 'sent' AND (sent_copy_pending = 1 OR draft_uid IS NOT NULL OR original_flag_pending = 1))
-		    OR (status = 'failed' AND draft_save_pending = 1))
+		    OR (status = 'failed' AND (draft_save_pending = 1 OR (draft_saved = 1 AND draft_uid IS NOT NULL))))
 		  AND post_attempts < ?
 		  AND next_retry_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
 		ORDER BY created_at ASC
@@ -330,6 +415,28 @@ func (db *DB) ScheduleOutboxPostRetry(ctx context.Context, id string, attempts i
 	return err
 }
 
+// DeleteFinishedOutboxItems deletes items whose work is over and that were
+// last updated before cutoff, so message contents are not kept forever:
+// delivered items without pending follow-up work, failed items whose
+// content was saved to Drafts (or could not be), and items whose follow-up
+// work was given up (post_attempts >= maxAttempts). Pending and sending
+// items are never deleted. Returns the number of deleted items.
+func (db *DB) DeleteFinishedOutboxItems(ctx context.Context, cutoff time.Time, maxAttempts int) (int64, error) {
+	res, err := db.ExecContext(ctx, `
+		DELETE FROM outbox
+		WHERE updated_at < ?
+		  AND ((status = 'sent' AND ((sent_copy_pending = 0 AND draft_uid IS NULL AND original_flag_pending = 0)
+		                             OR post_attempts >= ?))
+		    OR (status = 'failed' AND ((draft_save_pending = 0 AND (draft_uid IS NULL OR draft_saved = 0))
+		                             OR post_attempts >= ?)))`,
+		formatOutboxTime(cutoff), maxAttempts, maxAttempts,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("delete finished outbox items: %w", err)
+	}
+	return res.RowsAffected()
+}
+
 // prefixedOutboxColumns returns outboxColumns qualified with prefix (e.g. "o.").
 func prefixedOutboxColumns(prefix string) string {
 	cols := strings.Split(outboxColumns, ",")
@@ -386,13 +493,14 @@ func scanOutbox(sc outboxScanner) (OutboxItem, error) {
 	var errMsg, draftMB, origMB sql.NullString
 	var draftUID sql.NullInt64
 	var draftUIDValidity, origUID, origUIDValidity int64
-	var toJSON, rejectedJSON string
+	var toJSON, rejectedJSON, deliveredJSON string
 	err := sc.Scan(
 		&item.ID, &item.AccountID, &item.Status, &item.MimeRaw, &item.SentMimeRaw, &toJSON,
 		&item.Subject, &errMsg, &item.Retries, &item.NextRetryAt, &item.CreatedAt,
 		&item.SentCopyPending, &draftMB, &draftUID, &draftUIDValidity, &item.PostAttempts,
 		&rejectedJSON, &item.DraftSaved, &item.DraftSavePending,
 		&origMB, &origUID, &origUIDValidity, &item.Original.Action, &item.OriginalFlagPending,
+		&deliveredJSON,
 	)
 	if err != nil {
 		return OutboxItem{}, fmt.Errorf("scan outbox: %w", err)
@@ -415,11 +523,21 @@ func scanOutbox(sc outboxScanner) (OutboxItem, error) {
 	if err := json.Unmarshal([]byte(toJSON), &item.ToAddrs); err != nil {
 		item.ToAddrs = []string{}
 	}
-	item.RejectedRecipients = []string{}
-	if rejectedJSON != "" {
-		if err := json.Unmarshal([]byte(rejectedJSON), &item.RejectedRecipients); err != nil || item.RejectedRecipients == nil {
-			item.RejectedRecipients = []string{}
+	item.RejectedRecipients = decodeRecipients(rejectedJSON)
+	item.DeliveredTo = decodeRecipients(deliveredJSON)
+	return item, nil
+}
+
+// decodeRecipients reads a list stored by encodeRecipients (never nil).
+func decodeRecipients(s string) []string {
+	var out []string
+	if s != "" {
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			out = nil
 		}
 	}
-	return item, nil
+	if out == nil {
+		out = []string{}
+	}
+	return out
 }

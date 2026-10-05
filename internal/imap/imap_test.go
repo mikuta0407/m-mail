@@ -414,8 +414,10 @@ func TestDeleteMessageWithoutUIDPlusRefusesExpunge(t *testing.T) {
 
 	c := NewClient(s.host, s.port, "none", testUser, testPass)
 	defer c.Close()
-	if err := DeleteMessage(context.Background(), c, "INBOX", 2, 0); !errors.Is(err, ErrNoSafeExpunge) {
-		t.Fatalf("err = %v, want ErrNoSafeExpunge", err)
+	// The target is only flagged \Deleted: a plain EXPUNGE would also
+	// remove the other client's \Deleted message.
+	if err := DeleteMessage(context.Background(), c, "INBOX", 2, 0); err != nil {
+		t.Fatalf("err = %v", err)
 	}
 	if n := inboxCount(t, a); n != 2 {
 		t.Fatalf("INBOX has %d messages, want 2 (nothing expunged)", n)

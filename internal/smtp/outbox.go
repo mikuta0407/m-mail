@@ -1,10 +1,12 @@
 package smtp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/mail"
 	"net/textproto"
 	"strings"
 	"sync"
@@ -21,15 +23,32 @@ import (
 
 const (
 	pollInterval = 10 * time.Second
-	maxRetries   = 5
+
+	// Temporary delivery failures are retried with exponential backoff
+	// (retryBaseDelay, doubling, capped at retryMaxDelay) for maxRetryAge
+	// after the message was queued, like an MTA's queue lifetime.
+	maxRetryAge    = 48 * time.Hour
+	retryBaseDelay = 30 * time.Second
+	retryMaxDelay  = time.Hour
+	// maxRetries is only a safety net (e.g. for a wrong clock): well above
+	// the ~54 attempts maxRetryAge allows.
+	maxRetries = 100
 
 	// maxPostAttempts bounds retries of the post-delivery work (Sent copy,
-	// draft deletion); it is given up after that, the mail itself is sent.
-	maxPostAttempts = 8
+	// draft deletion, flags, Drafts copy); with the 1m..1h backoff of
+	// schedulePostRetry they span about a day. It is given up after that;
+	// the mail itself is sent.
+	maxPostAttempts = 30
 	// postClaimWindow keeps other attempts away from an item whose
 	// post-delivery work is in progress; longer than postTimeout.
 	postClaimWindow = 5 * time.Minute
 	postTimeout     = 60 * time.Second
+
+	// Finished outbox items (and the message contents they hold) are
+	// deleted outboxRetention after their last update, checked every
+	// cleanupInterval. Clients poll an item only right after queueing it.
+	outboxRetention = 7 * 24 * time.Hour
+	cleanupInterval = time.Hour
 )
 
 // markDeliveredBackoff is the wait between attempts to record a delivery.
@@ -45,7 +64,7 @@ type Worker struct {
 	manager  *imappkg.AccountManager
 	// send delivers a message and returns the recipients the server
 	// rejected; Send unless replaced in tests.
-	send func(account db.AccountWithSecret, crypto *auth.Crypto, toAddrs []string, mimeRaw []byte) ([]string, error)
+	send func(account db.AccountWithSecret, crypto *auth.Crypto, toAddrs []string, mimeRaw []byte) (Result, error)
 	// bg tracks post-delivery work so shutdown can wait for it.
 	bg sync.WaitGroup
 }
@@ -71,11 +90,16 @@ func (w *Worker) Start(ctx context.Context) {
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
+	var lastCleanup time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if time.Since(lastCleanup) >= cleanupInterval {
+				lastCleanup = time.Now()
+				w.cleanup(ctx)
+			}
 			if err := w.processPending(ctx); err != nil {
 				slog.Error("outbox: processPending failed", "error", err)
 			}
@@ -83,6 +107,16 @@ func (w *Worker) Start(ctx context.Context) {
 				slog.Error("outbox: processPostDelivery failed", "error", err)
 			}
 		}
+	}
+}
+
+// cleanup deletes finished outbox items older than outboxRetention.
+func (w *Worker) cleanup(ctx context.Context) {
+	n, err := w.database.DeleteFinishedOutboxItems(ctx, time.Now().Add(-outboxRetention), maxPostAttempts)
+	if err != nil {
+		slog.Error("outbox: cleanup failed", "error", err)
+	} else if n > 0 {
+		slog.Info("outbox: deleted finished items", "count", n)
 	}
 }
 
@@ -113,19 +147,46 @@ func (w *Worker) processOne(ctx context.Context, item db.OutboxItem) error {
 
 	account, err := w.database.GetAccountWithSecret(ctx, item.AccountID)
 	if err != nil {
-		return w.handleSendError(ctx, nil, item, err, nil)
+		if errors.Is(err, db.ErrNotFound) {
+			err = permanent(err)
+		}
+		return w.handleSendError(ctx, nil, item, err, Result{})
 	}
 
-	rejected, err := w.send(account, w.crypto, item.ToAddrs, item.MimeRaw)
+	res, err := w.send(account, w.crypto, item.ToAddrs, item.MimeRaw)
 	if err != nil {
 		slog.Warn("outbox: smtp send failed", "id", item.ID, "error", err)
-		return w.handleSendError(ctx, &account, item, err, rejected)
+		return w.handleSendError(ctx, &account, item, err, res)
 	}
-	if len(rejected) > 0 {
-		slog.Warn("outbox: some recipients were rejected", "id", item.ID, "rejected_count", len(rejected))
+	rejected := mergeAddrs(item.RejectedRecipients, res.Rejected)
+	if len(res.Rejected) > 0 {
+		slog.Warn("outbox: some recipients were rejected", "id", item.ID, "rejected_count", len(res.Rejected))
+	}
+	delivered := mergeAddrs(item.DeliveredTo, without(item.ToAddrs, mergeAddrs(res.Rejected, res.Deferred)))
+	if len(res.Deferred) > 0 {
+		if !retryExhausted(item) {
+			// Delivered to the others; retry only the deferred recipients.
+			slog.Warn("outbox: some recipients were deferred, retrying them", "id", item.ID, "deferred_count", len(res.Deferred))
+			return w.database.RequeueOutbox(context.WithoutCancel(ctx), item.ID, db.RequeueOutboxParams{
+				Retries:     item.Retries + 1,
+				NextRetry:   time.Now().Add(retryDelay(item.Retries)),
+				Error:       "temporarily refused, will retry: " + strings.Join(res.Deferred, ", "),
+				ToAddrs:     res.Deferred,
+				Rejected:    rejected,
+				DeliveredTo: delivered,
+			})
+		}
+		slog.Warn("outbox: giving up on deferred recipients", "id", item.ID, "deferred_count", len(res.Deferred))
+		rejected = mergeAddrs(rejected, res.Deferred)
 	}
 
-	slog.Info("outbox: sent", "id", item.ID, "recipient_count", len(item.ToAddrs)-len(rejected))
+	slog.Info("outbox: sent", "id", item.ID, "recipient_count", len(delivered))
+	return w.recordDelivered(ctx, account, item, rejected)
+}
+
+// recordDelivered records that the message has been delivered (to some
+// recipients at least) and starts the post-delivery work.
+func (w *Worker) recordDelivered(ctx context.Context, account db.AccountWithSecret, item db.OutboxItem, rejected []string) error {
 	// The message has been delivered: it must not stay 'sending' and be
 	// re-sent on restart, so recording that is retried (surviving shutdown
 	// cancellation) before anything else. The Sent copy and draft deletion
@@ -143,6 +204,56 @@ func (w *Worker) processOne(ctx context.Context, item db.OutboxItem) error {
 
 	w.runPostDeliver(account, item)
 	return nil
+}
+
+// retryDelay is the wait before delivery attempt retries+2: exponential
+// backoff from retryBaseDelay, capped at retryMaxDelay.
+func retryDelay(retries int) time.Duration {
+	if retries >= 20 {
+		return retryMaxDelay
+	}
+	return min(time.Duration(1<<uint(retries))*retryBaseDelay, retryMaxDelay)
+}
+
+// retryExhausted reports whether item must not be retried again: it was
+// queued maxRetryAge ago (or has been tried maxRetries times).
+func retryExhausted(item db.OutboxItem) bool {
+	if item.Retries >= maxRetries-1 {
+		return true
+	}
+	return !item.CreatedAt.IsZero() && time.Since(item.CreatedAt) >= maxRetryAge
+}
+
+// mergeAddrs returns a followed by the addresses of b not in a
+// (case-insensitively).
+func mergeAddrs(a, b []string) []string {
+	out := append([]string(nil), a...)
+	for _, addr := range b {
+		if !containsFold(out, addr) {
+			out = append(out, addr)
+		}
+	}
+	return out
+}
+
+// without returns the addresses of a not in b (case-insensitively).
+func without(a, b []string) []string {
+	var out []string
+	for _, addr := range a {
+		if !containsFold(b, addr) {
+			out = append(out, addr)
+		}
+	}
+	return out
+}
+
+func containsFold(list []string, v string) bool {
+	for _, s := range list {
+		if strings.EqualFold(s, v) {
+			return true
+		}
+	}
+	return false
 }
 
 // runPostDeliver runs postDeliver in the background, tracked for shutdown.
@@ -170,18 +281,24 @@ func (w *Worker) markDelivered(ctx context.Context, id string, postAt time.Time,
 }
 
 // handleSendError records a failed delivery attempt: a retry with backoff,
-// or, for a permanent error or after maxRetries, a failure. A failed
-// message is then saved to the Drafts mailbox (unless its draft is still
-// there) so its content is not lost. account is nil if it could not be
+// or, for a permanent error or once retrying is exhausted, a failure. A
+// failed message is then saved to the Drafts mailbox so its content is
+// not lost. If some recipients already got the message (others were
+// deferred before), it is recorded as delivered instead, with the
+// remaining recipients as rejected. account is nil if it could not be
 // loaded.
-func (w *Worker) handleSendError(ctx context.Context, account *db.AccountWithSecret, item db.OutboxItem, sendErr error, rejected []string) error {
+func (w *Worker) handleSendError(ctx context.Context, account *db.AccountWithSecret, item db.OutboxItem, sendErr error, res Result) error {
 	dbCtx := context.WithoutCancel(ctx)
+	rejected := mergeAddrs(item.RejectedRecipients, res.Rejected)
 	permanent := isPermanent(sendErr)
-	if permanent || item.Retries >= maxRetries-1 {
+	if permanent || retryExhausted(item) {
 		if permanent {
 			slog.Warn("outbox: permanent failure, not retrying", "id", item.ID, "error", sendErr)
 		} else {
-			slog.Warn("outbox: max retries reached, marking failed", "id", item.ID)
+			slog.Warn("outbox: retry period over, marking failed", "id", item.ID)
+		}
+		if len(item.DeliveredTo) > 0 && account != nil {
+			return w.recordDelivered(ctx, *account, item, mergeAddrs(rejected, item.ToAddrs))
 		}
 		if err := w.database.MarkOutboxFailedSavingDraft(dbCtx, item.ID, sendErr.Error(), rejected,
 			true, time.Now().Add(postClaimWindow)); err != nil {
@@ -195,17 +312,25 @@ func (w *Worker) handleSendError(ctx context.Context, account *db.AccountWithSec
 		// Without the account, processPostDelivery retries the draft save.
 		return nil
 	}
-	// Exponential backoff: 30s, 60s, 120s, 240s, ... capped at 1 hour
-	delay := time.Duration(1<<uint(item.Retries)) * 30 * time.Second
-	if delay > time.Hour {
-		delay = time.Hour
-	}
-	return w.database.ScheduleOutboxRetry(dbCtx, item.ID, item.Retries+1, time.Now().Add(delay), sendErr.Error())
+	// Recipients refused permanently are not retried.
+	return w.database.RequeueOutbox(dbCtx, item.ID, db.RequeueOutboxParams{
+		Retries:     item.Retries + 1,
+		NextRetry:   time.Now().Add(retryDelay(item.Retries)),
+		Error:       sendErr.Error(),
+		ToAddrs:     without(item.ToAddrs, res.Rejected),
+		Rejected:    rejected,
+		DeliveredTo: item.DeliveredTo,
+	})
 }
 
 // isPermanent reports whether retrying cannot succeed: an SMTP 5xx reply
-// (RFC 5321 permanent negative completion) or a blocked destination.
+// (RFC 5321 permanent negative completion), a blocked destination, or an
+// error marked permanent (a configuration problem, see Send).
 func isPermanent(err error) bool {
+	var permErr *permanentError
+	if errors.As(err, &permErr) {
+		return true
+	}
 	var tpErr *textproto.Error
 	if errors.As(err, &tpErr) {
 		return tpErr.Code >= 500 && tpErr.Code < 600
@@ -247,20 +372,36 @@ func (w *Worker) processPostDelivery(ctx context.Context) error {
 
 // postDeliver runs the follow-up work of an item, recording each step that
 // succeeded; if any step failed, the remaining ones are retried later with
-// backoff. For a delivered item: store the Sent copy, delete the draft and
-// flag the original. For a failed item: save the message to Drafts.
+// backoff. For a delivered item: store the Sent copy, then delete the draft
+// (only once the Sent copy exists, so the content is always in one of the
+// two) and flag the original. For a failed item: save the message as sent
+// to Drafts, then delete the (older) draft it was composed from.
 func (w *Worker) postDeliver(ctx context.Context, account db.AccountWithSecret, item db.OutboxItem) {
 	dbCtx := context.WithoutCancel(ctx)
 	failed := false
 
 	if item.Status == "failed" {
+		saved := item.DraftSaved
 		if item.DraftSavePending {
-			saved, err := w.saveFailedToDrafts(ctx, account, item)
+			ok, err := w.saveFailedToDrafts(ctx, account, item)
 			if err != nil {
 				slog.Warn("outbox: save failed message to Drafts failed", "id", item.ID, "attempt", item.PostAttempts+1, "error", err)
 				failed = true
-			} else if err := w.database.CompleteOutboxDraftSave(dbCtx, item.ID, saved); err != nil {
+			} else if err := w.database.CompleteOutboxDraftSave(dbCtx, item.ID, ok); err != nil {
 				slog.Warn("outbox: record Drafts copy failed", "id", item.ID, "error", err)
+				failed = true
+			} else {
+				saved = ok
+			}
+		}
+		// The copy just saved supersedes the draft (which may be older:
+		// autosaves lag behind the compose window).
+		if !failed && saved && item.DraftMailboxID != "" {
+			if err := w.deleteDraft(ctx, account, item); err != nil {
+				slog.Warn("outbox: delete superseded draft failed", "id", item.ID, "attempt", item.PostAttempts+1, "error", err)
+				failed = true
+			} else if err := w.database.CompleteOutboxDraftDeletion(dbCtx, item.ID); err != nil {
+				slog.Warn("outbox: record draft deletion failed", "id", item.ID, "error", err)
 				failed = true
 			}
 		}
@@ -270,6 +411,7 @@ func (w *Worker) postDeliver(ctx context.Context, account db.AccountWithSecret, 
 		return
 	}
 
+	sentDone := !item.SentCopyPending
 	if item.SentCopyPending {
 		sentCopy := item.SentMimeRaw
 		if sentCopy == nil {
@@ -284,10 +426,14 @@ func (w *Worker) postDeliver(ctx context.Context, account db.AccountWithSecret, 
 		} else if err := w.database.CompleteOutboxSentCopy(dbCtx, item.ID); err != nil {
 			slog.Warn("outbox: record Sent copy failed", "id", item.ID, "error", err)
 			failed = true
+		} else {
+			sentDone = true
 		}
 	}
 
-	if item.DraftMailboxID != "" {
+	// The draft is kept until the Sent copy exists. If storing the Sent copy
+	// is given up (maxPostAttempts), the draft stays in Drafts.
+	if item.DraftMailboxID != "" && sentDone {
 		if err := w.deleteDraft(ctx, account, item); err != nil {
 			slog.Warn("outbox: delete draft failed", "id", item.ID, "attempt", item.PostAttempts+1, "error", err)
 			failed = true
@@ -315,6 +461,7 @@ func (w *Worker) postDeliver(ctx context.Context, account db.AccountWithSecret, 
 func (w *Worker) schedulePostRetry(ctx context.Context, item db.OutboxItem) {
 	attempts := item.PostAttempts + 1
 	if attempts >= maxPostAttempts {
+		// A Sent copy that is given up leaves the draft (if any) in Drafts.
 		slog.Error("outbox: giving up on follow-up work (Sent copy / draft deletion / flags / Drafts copy)", "id", item.ID)
 	}
 	// 1m, 2m, 4m, ... capped at 1 hour.
@@ -361,33 +508,21 @@ func (w *Worker) deleteDraft(ctx context.Context, account db.AccountWithSecret, 
 		slog.Warn("outbox: draft is gone or the mailbox was renumbered, not deleting", "id", item.ID)
 		return nil
 	}
-	if errors.Is(err, imappkg.ErrNoSafeExpunge) {
-		// Without UIDPLUS the draft is left untouched (it can't be expunged
-		// alone). Retrying will not change that.
-		slog.Warn("outbox: draft left in place (server lacks UIDPLUS)", "id", item.ID)
-		return nil
-	}
 	return err
 }
 
-// saveFailedToDrafts makes sure a message that could not be sent is in the
-// account's Drafts mailbox: the draft it was composed from if that still
-// exists, else a new copy (with Bcc) flagged \Draft. It reports whether the
-// message is in Drafts; false with a nil error means it cannot be (no
-// Drafts mailbox), which retrying will not change.
+// saveFailedToDrafts stores a message that could not be sent in the
+// account's Drafts mailbox: the copy that was to be sent (with Bcc), flagged
+// \Draft and carrying the original it replies to / forwards (so sending it
+// later still flags that). It is always appended, even if the draft the
+// message was composed from still exists: that draft may be older than what
+// was sent. It reports whether the message is in Drafts; false with a nil
+// error means it cannot be (no Drafts mailbox), which retrying will not
+// change.
 func (w *Worker) saveFailedToDrafts(ctx context.Context, account db.AccountWithSecret, item db.OutboxItem) (bool, error) {
 	client := w.manager.GetOpClient(account.ID)
 	if client == nil {
 		return false, fmt.Errorf("account %s not connected", account.ID)
-	}
-	if item.DraftMailboxID != "" {
-		exists, err := w.draftExists(ctx, client, account, item)
-		if err != nil {
-			return false, err
-		}
-		if exists {
-			return true, nil
-		}
 	}
 	draftsName, err := imappkg.FindSpecialMailbox(ctx, w.database, account.ID, `\Drafts`)
 	if errors.Is(err, imappkg.ErrSpecialMailboxNotFound) {
@@ -397,42 +532,39 @@ func (w *Worker) saveFailedToDrafts(ctx context.Context, account db.AccountWithS
 	if err != nil {
 		return false, fmt.Errorf("find Drafts mailbox: %w", err)
 	}
-	full := item.SentMimeRaw
-	if full == nil {
-		full = item.MimeRaw
+	copyRaw := failedDraftCopy(item)
+	// Our own copy: not new mail for a notification-enabled Drafts folder.
+	if drafts, err := w.database.GetMailboxByName(ctx, account.ID, draftsName); err == nil {
+		w.manager.SuppressNewMailNotifications(drafts.ID, messageIDOf(copyRaw))
 	}
-	if _, _, err := imappkg.AppendMessage(ctx, client, draftsName, []imap.Flag{imap.FlagDraft}, time.Now(), full); err != nil {
+	if _, _, err := imappkg.AppendMessage(ctx, client, draftsName, []imap.Flag{imap.FlagDraft}, time.Now(), copyRaw); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// draftExists reports whether the draft recorded for item is still in its
-// mailbox (and not flagged \Deleted).
-func (w *Worker) draftExists(ctx context.Context, client *imappkg.Client, account db.AccountWithSecret, item db.OutboxItem) (bool, error) {
-	mailbox, err := w.database.GetMailboxByID(ctx, item.DraftMailboxID)
-	if errors.Is(err, db.ErrNotFound) {
-		return false, nil
-	}
+// messageIDOf returns the Message-ID header of raw ("" if unreadable).
+func messageIDOf(raw []byte) string {
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
-		return false, err
+		return ""
 	}
-	if mailbox.AccountID != account.ID {
-		return false, nil
+	return msg.Header.Get("Message-Id")
+}
+
+// failedDraftCopy is the message of item as saved to Drafts after a failure:
+// the full copy (with Bcc), plus the X-MMail-Original header if it replies
+// to or forwards a message.
+func failedDraftCopy(item db.OutboxItem) []byte {
+	full := item.SentMimeRaw
+	if full == nil {
+		full = item.MimeRaw
 	}
-	flags, err := imappkg.StoreAndFetchFlags(ctx, client, mailbox.Name, item.DraftUID, item.DraftUIDValidity, nil, nil)
-	if errors.Is(err, imappkg.ErrUIDValidityChanged) || errors.Is(err, imappkg.ErrMessageNotFound) {
-		return false, nil
+	if item.Original.MailboxID == "" {
+		return full
 	}
-	if err != nil {
-		return false, err
-	}
-	for _, f := range flags {
-		if strings.EqualFold(f, string(imap.FlagDeleted)) {
-			return false, nil
-		}
-	}
-	return true, nil
+	line := db.OriginalHeader + ": " + item.Original.HeaderValue() + "\r\n"
+	return append([]byte(line), full...)
 }
 
 // flagOriginal flags the message replied to (\Answered) or forwarded
