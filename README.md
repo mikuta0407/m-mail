@@ -66,7 +66,7 @@ openssl rand -hex 32   # SESSION_ENC_KEY, optional
 docker compose up -d
 ```
 
-Open `http://localhost:8080`.
+Open `http://localhost:8080`. The compose file publishes the port on `127.0.0.1` only; put an HTTPS reverse proxy in front for access from other machines (or change the mapping to `8080:8080` to expose plain HTTP on all interfaces).
 
 ### 3. Create a user
 
@@ -132,14 +132,13 @@ The current Vite build may warn that the main JavaScript chunk is larger than 50
 ### Test
 
 ```sh
-make test   # go test on ./cmd/... ./internal/... ./db/... ./static/...
-make vet    # go vet on the same packages
+make test   # go test ./...
+make vet    # go vet ./...
 cd apps/web && npm run build
 ```
 
-Use these targets (or the same explicit package patterns) rather than
-`go test ./...`: after `npm install`, `apps/web/node_modules` contains stray
-`.go` files from npm packages that `./...` would pick up.
+`apps/web` contains an empty `go.mod`, so `./...` skips the stray `.go`
+files some npm packages ship in `apps/web/node_modules`.
 
 ## Configuration
 
@@ -147,12 +146,14 @@ All runtime configuration comes from environment variables or `.env`.
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `APP_SECRET_KEY` | yes | 32-byte hex key for AES-256-GCM encryption of account passwords |
-| `SESSION_AUTH_KEY` | yes | 64-byte hex key for session cookie signing and CSRF key derivation |
+| `APP_SECRET_KEY` | yes | 32-byte hex key for AES-256-GCM encryption of account passwords. Placeholder keys (a single repeated byte, such as the zeros in `.env.example`) are rejected at startup |
+| `SESSION_AUTH_KEY` | yes | 64-byte hex key for session cookie signing and CSRF key derivation (placeholders rejected likewise) |
 | `SESSION_ENC_KEY` | no | 32-byte hex key for optional session cookie encryption |
 | `DB_PATH` | no | SQLite database path, default `./m-mail.db` |
 | `LISTEN_ADDR` | no | HTTP listen address, default `:8080` |
-| `LOG_LEVEL` | no | Log level value reserved for runtime configuration |
+| `LOG_LEVEL` | no | `debug`, `info` (default), `warn` or `error` |
+| `MAX_ACCOUNTS_PER_USER` | no | Mail accounts each user can add, default `3`; `0` = unlimited. Every account keeps IMAP connections open on the server |
+| `MAX_MESSAGE_SIZE_MB` | no | Largest message the server loads to display it, download it or its attachments, default `50`. Larger messages are refused with `413` |
 | `SECURE` | no | Set to `true` whenever the app is reached over HTTPS — including behind a TLS-terminating reverse proxy — so session/CSRF cookies get the `Secure` flag. Leave unset only for local plain-HTTP development; the server logs a warning at startup while it is not `true` |
 | `APP_NAME` | no | UI app name, default `m-mail` |
 | `ACCENT_COLOR` | no | Radix UI accent color token, default `blue` |
@@ -192,10 +193,11 @@ The MVP intentionally does not cache message bodies or attachments in the databa
 
 - HTML bodies render in a sandboxed iframe with a Content-Security-Policy; with "Block remote images" on, no remote resource (including CSS `url()`) is loaded.
 - Bcc recipients are removed from the delivered message (kept only in the Sent copy).
-- Rate limiting on login and registration (10 req/min per IP; forwarding headers only honoured from `TRUSTED_PROXIES`), and on connection tests / account create & update (10 req/min per IP); connection errors are logged server-side and returned to the client only as a generic message.
+- Rate limiting on login and registration (10 req/min per IP, IPv6 clients grouped per /64; forwarding headers only honoured from `TRUSTED_PROXIES`), 20 failed logins per email address per 15 minutes, and on connection tests / account create & update (10 req/min per IP); IMAP/SMTP errors are logged server-side and returned to the client only as a generic message.
 - IMAP/SMTP connections to loopback, private and link-local addresses are refused unless `ALLOW_PRIVATE_MAIL_HOSTS=true`.
 - Changing an account's server, port, TLS mode or username requires re-entering its password, so stored credentials can't be redirected to another host.
-- Logging out revokes all of the user's sessions (on every device); sessions also expire server-side after 7 days.
+- Logging out revokes all of the user's sessions (on every device), including open notification (SSE) streams; sessions also expire server-side after 7 days.
+- Operations on a message carry the mailbox's UIDVALIDITY, so a mailbox renumbered on the server can't make them hit a different message. Draft update/delete only work on the account's Drafts mailbox.
 - Login emails are case-insensitive; login takes the same time whether or not the email exists.
 - Request bodies are limited to 25 MiB.
 
@@ -215,6 +217,11 @@ These settings are intentionally stored in `localStorage` and are local to each 
 - Message list sort and density mode
 
 For the current MVP these remain local preferences rather than server-side settings. Revisit this only if cross-browser preference sync becomes a product requirement.
+
+## Deleting Messages
+
+- Delete moves a message to the account's Trash (the `\Trash` special-use mailbox, or a folder named Trash / Deleted Items / ...).
+- In Trash, or for accounts without one, Delete removes the message permanently after a confirmation.
 
 ## Compose Behavior
 

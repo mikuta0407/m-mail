@@ -1,6 +1,6 @@
 # m-mail Remaining Work
 
-Last reviewed: 2026-05-29
+Last reviewed: 2026-10-01
 
 This is the canonical task list for finishing m-mail. Old phase and round planning files were consolidated here, and completed items were removed from the list.
 
@@ -18,6 +18,8 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
 
 - [ ] Improve search and sorting scalability.
   - `from`/`subject` sorting uses UID SORT when the server supports it; otherwise sort keys are cached per mailbox/UIDVALIDITY, but the first sort of a large mailbox on such servers still fetches every envelope.
+- [ ] Fetch attachments and inline parts by IMAP section (BODYSTRUCTURE + `BODY.PEEK[n]`) instead of the whole message, so messages above `MAX_MESSAGE_SIZE_MB` can still be downloaded part by part.
+- [ ] Forward attachments when forwarding a message (the forward body currently lists the attachment names only).
 
 ## P1: Security And Operations
 
@@ -78,3 +80,5 @@ The following areas are implemented enough that they are no longer tracked as op
 - Bcc stripped from delivered messages, per-account sender address, and outbox crash recovery / post-delivery retries.
 - `TRUSTED_PROXIES`-aware client IP, SSRF guard for IMAP/SMTP hosts (`ALLOW_PRIVATE_MAIL_HOSTS`), request body limit, server-side session revocation and case-insensitive emails.
 - Iframe CSP and stripping of remote CSS/srcset content when remote images are blocked.
+- Review fixes (2026-10): UID 0 and stale-UIDVALIDITY rejection on every UID-addressed API, Drafts-only draft update/delete, Delete via Trash (permanent delete after confirmation), per-user account limit (`MAX_ACCOUNTS_PER_USER`), message size limit (`MAX_MESSAGE_SIZE_MB`), multipart depth/part limits, search offset cap, SSE revocation on logout plus per-user stream limit and `resync` on dropped events, IDLE reconnect backoff, per-email login failure limit and IPv6 /64 rate-limit keys, per-connection SQLite PRAGMAs, NAT64/6to4 SSRF checks, bidi-safe attachment names with RFC 2231 `filename*`, sender-domain Message-IDs, `.dockerignore`, loopback-only compose port, placeholder key rejection and `LOG_LEVEL`.
+- Frontend review fixes (2026-10): double-send guard, draft follows a From-account change, re-editing drafts from the Drafts folder, HTML-only reply/forward quoting, bulk move/delete error reporting, stored-password connection test, keyboard/ARIA access for list, compose and sidebar, URL-driven search state, shared CSRF token fetch, remote images blocked by default, and dependency updates (`npm audit` clean).

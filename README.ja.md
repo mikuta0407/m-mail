@@ -64,7 +64,7 @@ openssl rand -hex 32   # SESSION_ENC_KEY (任意)
 docker compose up -d
 ```
 
-`http://localhost:8080` を開いてください。
+`http://localhost:8080` を開いてください。compose ファイルはポートを `127.0.0.1` にのみ公開します。他の端末から使う場合は HTTPS のリバースプロキシを前段に置いてください(全インターフェースに平文 HTTP で公開するなら、マッピングを `8080:8080` に変更します)。
 
 ### 3. ユーザーを作成
 
@@ -132,12 +132,14 @@ cd apps/web && npm run build
 
 | 変数 | 必須 | 説明 |
 |------|------|------|
-| `APP_SECRET_KEY` | yes | アカウントパスワード暗号化(AES-256-GCM)用32バイトhex鍵 |
-| `SESSION_AUTH_KEY` | yes | セッションCookie署名およびCSRF鍵導出用64バイトhex鍵 |
+| `APP_SECRET_KEY` | yes | アカウントパスワード暗号化(AES-256-GCM)用32バイトhex鍵。`.env.example` の全ゼロのような、同じバイトの繰り返しだけのプレースホルダ鍵は起動時に拒否 |
+| `SESSION_AUTH_KEY` | yes | セッションCookie署名およびCSRF鍵導出用64バイトhex鍵(プレースホルダは同様に拒否) |
 | `SESSION_ENC_KEY` | no | セッションCookie暗号化(任意)用32バイトhex鍵 |
 | `DB_PATH` | no | SQLite DBパス (デフォルト `./m-mail.db`) |
 | `LISTEN_ADDR` | no | HTTP待受アドレス (デフォルト `:8080`) |
-| `LOG_LEVEL` | no | ランタイム設定用ログレベル値 |
+| `LOG_LEVEL` | no | `debug`、`info`(デフォルト)、`warn`、`error` |
+| `MAX_ACCOUNTS_PER_USER` | no | 1ユーザーが追加できるメールアカウント数(デフォルト `3`、`0` で無制限)。アカウントごとにサーバーでIMAP接続を維持する |
+| `MAX_MESSAGE_SIZE_MB` | no | 表示・ダウンロード・添付取得のためにサーバーが読み込むメッセージの最大サイズ(デフォルト `50`)。超えるものは `413` で拒否 |
 | `SECURE` | no | HTTPS配下で `true` にするとSecure Cookieを有効化 |
 | `APP_NAME` | no | UI表示用アプリ名 (デフォルト `m-mail`) |
 | `ACCENT_COLOR` | no | Radix UIアクセント色トークン (デフォルト `blue`) |
@@ -187,6 +189,11 @@ MVPではメッセージ本文や添付をDBにキャッシュしません。メ
 - メッセージ一覧のソート/表示密度モード
 
 現MVPではサーバー側同期設定ではなくローカル設定のままにしています。クロスブラウザ同期が要件になった時点で見直してください。
+
+## メッセージ削除
+
+- 削除はメッセージをアカウントのゴミ箱(`\Trash` 特殊用途メールボックス、または Trash / Deleted Items などの名前のフォルダ)へ移動します。
+- ゴミ箱内のメッセージ、またはゴミ箱のないアカウントでは、確認のうえ完全に削除します。
 
 ## Compose挙動
 
