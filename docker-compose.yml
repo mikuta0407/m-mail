@@ -2,9 +2,9 @@ services:
   app:
     build: .
     ports:
-      # Loopback only: put an HTTPS reverse proxy in front (see README).
-      # Use "8080:8080" to expose plain HTTP on all interfaces instead.
-      - "127.0.0.1:8080:8080"
+      # All interfaces, so an HTTPS reverse proxy on another host can reach
+      # it. Use "127.0.0.1:8080:8080" when the proxy runs on this host.
+      - "8080:8080"
     env_file:
       - .env
     volumes:

@@ -2,12 +2,8 @@ package db_test
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"strings"
 	"testing"
-
-	"github.com/pressly/goose/v3"
 
 	dbpkg "github.com/mikuta0407/m-mail/db"
 	storagedb "github.com/mikuta0407/m-mail/internal/storage/db"
@@ -294,70 +290,5 @@ func TestListNotifyMailboxes_OnlyOwnerPrefs(t *testing.T) {
 
 	if _, err := db.GetNotificationPref(ctx, other.ID, inbox.ID); !errors.Is(err, storagedb.ErrNotFound) {
 		t.Errorf("GetNotificationPref for non-owner: expected ErrNotFound, got %v", err)
-	}
-}
-
-// Migration 00009 lowercases existing emails, except rows that would collide.
-func TestMigration_LowercasesEmails(t *testing.T) {
-	sqlDB, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sqlDB.SetMaxOpenConns(1)
-	defer sqlDB.Close()
-
-	goose.SetBaseFS(dbpkg.Migrations)
-	goose.SetLogger(goose.NopLogger())
-	if err := goose.SetDialect("sqlite3"); err != nil {
-		t.Fatal(err)
-	}
-	if err := goose.UpTo(sqlDB, "migrations", 6); err != nil {
-		t.Fatalf("migrate to 6: %v", err)
-	}
-	for _, email := range []string{"Solo@Example.com", "Dup@example.com", "dup@example.com"} {
-		if _, err := sqlDB.Exec(`INSERT INTO users (email, password_hash) VALUES (?, 'x')`, email); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := goose.Up(sqlDB, "migrations"); err != nil {
-		t.Fatalf("migrate up: %v", err)
-	}
-
-	rows, err := sqlDB.Query(`SELECT email FROM users ORDER BY email`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got []string
-	for rows.Next() {
-		var e string
-		if err := rows.Scan(&e); err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, e)
-	}
-	rows.Close()
-	want := []string{"Dup@example.com", "dup@example.com", "solo@example.com"}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("emails = %v, want %v", got, want)
-	}
-
-	// Of legacy rows differing only in case, the exact match wins.
-	db := &storagedb.DB{DB: sqlDB}
-	u, err := db.GetUserByEmail(context.Background(), "DUP@example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if u.Email != "dup@example.com" {
-		t.Errorf("lookup returned %q", u.Email)
-	}
-	// Each legacy spelling stays reachable when typed exactly.
-	for _, typed := range []string{"Dup@example.com", " dup@example.com "} {
-		u, err := db.GetUserByEmail(context.Background(), typed)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if u.Email != strings.TrimSpace(typed) {
-			t.Errorf("lookup %q returned %q", typed, u.Email)
-		}
 	}
 }

@@ -66,7 +66,7 @@ openssl rand -hex 32   # SESSION_ENC_KEY, optional
 docker compose up -d
 ```
 
-Open `http://localhost:8080`. The compose file publishes the port on `127.0.0.1` only; put an HTTPS reverse proxy in front for access from other machines (or change the mapping to `8080:8080` to expose plain HTTP on all interfaces).
+Open `http://localhost:8080`. The compose file publishes plain HTTP on all interfaces, so a reverse proxy on another host can reach it. Put an HTTPS reverse proxy in front and firewall port 8080 so it is not reachable directly; if the proxy runs on the same host, change the mapping to `127.0.0.1:8080:8080`. Behind a reverse proxy, set `TRUSTED_PROXIES` to the proxy's IP.
 
 ### 3. Create a user
 

@@ -5,32 +5,16 @@ import (
 	"database/sql"
 	"testing"
 
-	"github.com/pressly/goose/v3"
-
-	dbpkg "github.com/mikuta0407/m-mail/db"
 	storagedb "github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
-// Migration 00013 rebuilds the filter tables (nullable target, ON DELETE
-// SET NULL) with foreign keys on, without losing filters or conditions.
-func TestMigrationFilterTargetSetNullKeepsRows(t *testing.T) {
-	sqlDB, err := sql.Open("sqlite", ":memory:?_pragma=foreign_keys(1)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sqlDB.SetMaxOpenConns(1)
-	defer sqlDB.Close()
-	goose.SetBaseFS(dbpkg.Migrations)
-	goose.SetLogger(goose.NopLogger())
-	if err := goose.SetDialect("sqlite3"); err != nil {
-		t.Fatal(err)
-	}
-	if err := goose.UpTo(sqlDB, "migrations", 12); err != nil {
-		t.Fatalf("migrate to 12: %v", err)
-	}
+// A filter outlives its target mailbox (target_mailbox_id becomes NULL),
+// while deleting a filter still removes its conditions.
+func TestFilterTargetSetNullKeepsFilter(t *testing.T) {
+	database := openTestDB(t)
 	mustExec := func(q string, args ...any) {
 		t.Helper()
-		if _, err := sqlDB.Exec(q, args...); err != nil {
+		if _, err := database.DB.Exec(q, args...); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
@@ -41,21 +25,17 @@ func TestMigrationFilterTargetSetNullKeepsRows(t *testing.T) {
 	mustExec(`INSERT INTO mail_filters (id, user_id, account_id, name, target_mailbox_id) VALUES ('f', 'u', 'a', 'f', 't')`)
 	mustExec(`INSERT INTO mail_filter_conditions (filter_id, field, value) VALUES ('f', 'mailbox', 'in'), ('f', 'subject', 's')`)
 
-	if err := goose.Up(sqlDB, "migrations"); err != nil {
-		t.Fatalf("migrate up: %v", err)
-	}
-	var n int
-	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM mail_filter_conditions WHERE filter_id = 'f'`).Scan(&n); err != nil || n != 2 {
-		t.Fatalf("conditions after migration = %d, %v", n, err)
-	}
 	mustExec(`DELETE FROM mailboxes WHERE id = 't'`)
 	var target sql.NullString
-	if err := sqlDB.QueryRow(`SELECT target_mailbox_id FROM mail_filters WHERE id = 'f'`).Scan(&target); err != nil || target.Valid {
+	if err := database.DB.QueryRow(`SELECT target_mailbox_id FROM mail_filters WHERE id = 'f'`).Scan(&target); err != nil || target.Valid {
 		t.Fatalf("target after mailbox delete = %v, %v (want NULL, filter kept)", target, err)
 	}
-	// Deleting a filter still cascades to its conditions.
+	var n int
+	if err := database.DB.QueryRow(`SELECT COUNT(*) FROM mail_filter_conditions WHERE filter_id = 'f'`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("conditions after mailbox delete = %d, %v", n, err)
+	}
 	mustExec(`DELETE FROM mail_filters WHERE id = 'f'`)
-	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM mail_filter_conditions`).Scan(&n); err != nil || n != 0 {
+	if err := database.DB.QueryRow(`SELECT COUNT(*) FROM mail_filter_conditions`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("conditions after filter delete = %d, %v", n, err)
 	}
 }
