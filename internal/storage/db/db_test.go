@@ -350,4 +350,14 @@ func TestMigration_LowercasesEmails(t *testing.T) {
 	if u.Email != "dup@example.com" {
 		t.Errorf("lookup returned %q", u.Email)
 	}
+	// Each legacy spelling stays reachable when typed exactly.
+	for _, typed := range []string{"Dup@example.com", " dup@example.com "} {
+		u, err := db.GetUserByEmail(context.Background(), typed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.Email != strings.TrimSpace(typed) {
+			t.Errorf("lookup %q returned %q", typed, u.Email)
+		}
+	}
 }

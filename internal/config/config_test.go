@@ -37,3 +37,22 @@ func TestLoadLimits(t *testing.T) {
 		t.Error("invalid LOG_LEVEL accepted")
 	}
 }
+
+func TestLoadSecure(t *testing.T) {
+	t.Setenv("APP_SECRET_KEY", "01"+strings.Repeat("ab", 31))
+	t.Setenv("SESSION_AUTH_KEY", "01"+strings.Repeat("ab", 63))
+	for v, want := range map[string]bool{"": false, "true": true, "1": true, "TRUE": true, "false": false, "0": false} {
+		t.Setenv("SECURE", v)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("SECURE=%q: %v", v, err)
+		}
+		if cfg.Secure != want {
+			t.Errorf("SECURE=%q: got %v, want %v", v, cfg.Secure, want)
+		}
+	}
+	t.Setenv("SECURE", "yes")
+	if _, err := Load(); err == nil {
+		t.Error("invalid SECURE accepted")
+	}
+}

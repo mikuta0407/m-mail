@@ -46,9 +46,18 @@ func Load() (*Config, error) {
 		DBPath:      getEnv("DB_PATH", "./m-mail.db"),
 		ListenAddr:  getEnv("LISTEN_ADDR", ":8080"),
 		LogLevel:    getEnv("LOG_LEVEL", "info"),
-		Secure:      os.Getenv("SECURE") == "true",
 		AppName:     getEnv("APP_NAME", "m-mail"),
 		AccentColor: getEnv("ACCENT_COLOR", "blue"),
+	}
+
+	// Parsed like the other booleans: "1"/"TRUE" must not silently mean
+	// false, or every POST behind an HTTPS proxy fails the CSRF origin check.
+	if v := os.Getenv("SECURE"); v != "" {
+		secure, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("SECURE: must be true or false, got %q", v)
+		}
+		cfg.Secure = secure
 	}
 
 	switch strings.ToLower(cfg.LogLevel) {

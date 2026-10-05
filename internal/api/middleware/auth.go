@@ -26,6 +26,8 @@ func RequireAuth(sessions *auth.SessionStore, currentGeneration SessionGeneratio
 				unauthorized(w)
 				return
 			}
+			// Best effort: the request is valid either way.
+			_ = sessions.Renew(w, r)
 			next.ServeHTTP(w, r)
 		})
 	}

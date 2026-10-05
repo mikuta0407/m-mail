@@ -71,13 +71,14 @@ func (db *DB) HasUsers(ctx context.Context) (bool, error) {
 }
 
 // GetUserByEmail looks up a user case-insensitively. Should legacy rows
-// differ only in case (see migration 00009), the exact match wins.
+// differ only in case (see migration 00009), the one spelled exactly as
+// given wins, so email must be passed as typed (trimmed), not normalized.
 func (db *DB) GetUserByEmail(ctx context.Context, email string) (User, error) {
-	email = NormalizeEmail(email)
+	email = strings.TrimSpace(email)
 	row := db.QueryRowContext(ctx,
 		`SELECT `+userColumns+` FROM users WHERE email = ? COLLATE NOCASE
-		 ORDER BY email = ? DESC LIMIT 1`,
-		email, email,
+		 ORDER BY email = ? DESC, email = ? DESC LIMIT 1`,
+		email, email, NormalizeEmail(email),
 	)
 	u, err := scanUser(row)
 	if errors.Is(err, sql.ErrNoRows) {

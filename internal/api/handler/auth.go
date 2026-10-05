@@ -116,6 +116,9 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body", "BAD_REQUEST")
 		return
 	}
+	// Legacy accounts may differ only in case (migration 00009): look up
+	// the address as typed, rate-limit by its canonical form.
+	typedEmail := strings.TrimSpace(req.Email)
 	req.Email = db.NormalizeEmail(req.Email)
 	if req.Email == "" || req.Password == "" {
 		writeError(w, http.StatusBadRequest, "email and password required", "BAD_REQUEST")
@@ -132,7 +135,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid credentials", "INVALID_CREDENTIALS")
 	}
 
-	user, err := h.db.GetUserByEmail(r.Context(), req.Email)
+	user, err := h.db.GetUserByEmail(r.Context(), typedEmail)
 	if errors.Is(err, db.ErrNotFound) {
 		// Burn the same bcrypt time as a real check (see dummyPasswordHash).
 		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash(), []byte(req.Password))
@@ -253,6 +256,15 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
+	}
+
+	// The admin may have closed registration while we were hashing.
+	if allowAdditional {
+		allowAdditional, err = h.registration.AllowsAdditionalUsers(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
 	}
 
 	// RegisterUser re-checks atomically (another bootstrap request may have

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/gorilla/sessions"
 )
@@ -10,7 +11,11 @@ const (
 	sessionName          = "m-mail-session"
 	sessionUserIDKey     = "user_id"
 	sessionGenerationKey = "gen"
+	sessionRenewedKey    = "renewed"
 	sessionMaxAge        = 86400 * 7 // 7 days
+	// sessionRenewAfter is how old a cookie gets before an authenticated
+	// request re-issues it: the 7 days count from the last use, not login.
+	sessionRenewAfter = 24 * time.Hour
 )
 
 type SessionStore struct {
@@ -62,6 +67,23 @@ func (s *SessionStore) SetUserID(w http.ResponseWriter, r *http.Request, userID 
 	session, _ := s.store.Get(r, sessionName)
 	session.Values[sessionUserIDKey] = userID
 	session.Values[sessionGenerationKey] = generation
+	session.Values[sessionRenewedKey] = time.Now().Unix()
+	return session.Save(r, w)
+}
+
+// Renew re-issues a valid session cookie once it is older than
+// sessionRenewAfter, so active users are not logged out every 7 days.
+// Call it only for requests already authenticated with this session.
+func (s *SessionStore) Renew(w http.ResponseWriter, r *http.Request) error {
+	session, err := s.store.Get(r, sessionName)
+	if err != nil {
+		return err
+	}
+	renewed, _ := session.Values[sessionRenewedKey].(int64)
+	if time.Since(time.Unix(renewed, 0)) < sessionRenewAfter {
+		return nil
+	}
+	session.Values[sessionRenewedKey] = time.Now().Unix()
 	return session.Save(r, w)
 }
 
