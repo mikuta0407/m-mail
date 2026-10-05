@@ -16,13 +16,16 @@ import {
 import { getMessage, updateFlags, attachmentURL, inlineURL, rawURL, sourceURL } from '../../api/messages'
 import { listAccounts } from '../../api/accounts'
 import { listMailboxes } from '../../api/mailboxes'
-import { handleUnauthorized, isAPIError } from '../../api/client'
+import { APIError, handleUnauthorized, isAPIError } from '../../api/client'
 import { useApp } from '../../store/AppContext'
 import { MAILBOX_NOT_FOUND, useLeaveGoneMailbox, useMailboxErrorHandler, useOpenDraft } from '../../hooks/useMessageActions'
 import { messageText } from '../../utils/htmlToText'
 import { isDraftsMailbox } from '../../utils/drafts'
 import { afterFlagsChanged, cachedUidValidity } from '../../utils/messageCache'
 import type { Attachment, EmailAddress, MessageDetail } from '../../api/types'
+
+// 413 for a message over the server's MAX_MESSAGE_SIZE_MB.
+const MESSAGE_TOO_LARGE = 'MESSAGE_TOO_LARGE'
 
 interface Props {
   mailboxId: string
@@ -159,6 +162,34 @@ function prepareMessageHTML(
   return '<!doctype html>' + doc.documentElement.outerHTML
 }
 
+/**
+ * In-page links (href="#sec") of the message: the <base target="_blank">
+ * would open them as the app in a new tab. Scroll within the iframe instead;
+ * other links still open in a new tab. Needs allow-same-origin (set on the
+ * iframe) to reach its document; the listener runs in our realm, so the
+ * sandbox's missing allow-scripts doesn't block it.
+ */
+function handleFragmentLinks(frame: HTMLIFrameElement) {
+  const doc = frame.contentDocument
+  if (!doc) return
+  doc.addEventListener('click', (e) => {
+    const t = e.target as Element | null
+    const link = typeof t?.closest === 'function' ? t.closest('a[href]') : null
+    const href = link?.getAttribute('href') ?? ''
+    if (!href.startsWith('#')) return
+    e.preventDefault()
+    let id = href.slice(1)
+    try {
+      id = decodeURIComponent(id)
+    } catch {
+      // Keep the raw fragment.
+    }
+    const target = id ? doc.getElementById(id) ?? doc.getElementsByName(id)[0] : null
+    if (target) target.scrollIntoView()
+    else if (!id || id.toLowerCase() === 'top') frame.contentWindow?.scrollTo(0, 0)
+  })
+}
+
 function normalizeCID(value: string): string {
   let cid = value.replace(/^cid:/i, '').trim().replace(/^<|>$/g, '')
   try {
@@ -202,15 +233,15 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   })
 
   // The mailbox was reset: the uid in the URL means nothing any more.
-  // The mailbox is gone from the server: go to the INBOX.
+  // The mailbox is gone from the server: go to the INBOX (unless the
+  // refreshed folder list still has it: renamed on the server).
   const leaveGoneMailbox = useLeaveGoneMailbox()
   useEffect(() => {
     if (isAPIError(error, 'UIDVALIDITY_CHANGED')) {
       handleStale(error, mailboxId)
       navigate(`/mailbox/${accountId}/${mailboxId}${search}`, { replace: true })
     } else if (isAPIError(error, MAILBOX_NOT_FOUND)) {
-      handleStale(error, mailboxId)
-      leaveGoneMailbox(accountId, mailboxId)
+      void leaveGoneMailbox(accountId, mailboxId)
     }
   }, [error, handleStale, leaveGoneMailbox, mailboxId, accountId, navigate, search])
 
@@ -261,9 +292,21 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   }
 
   if (isError || !msg) {
+    // Over the server's MAX_MESSAGE_SIZE_MB: say so (the server's message
+    // names the limit). The .eml download / source view are bounded by the
+    // same limit, so there is nothing else to offer here.
+    const tooLarge = isAPIError(error, MESSAGE_TOO_LARGE) || (error instanceof APIError && error.status === 413)
     return (
-      <Flex align="center" justify="center" style={{ height: '100%' }}>
-        <Text color="red">Failed to load message</Text>
+      <Flex direction="column" align="center" justify="center" gap="2" px="4" style={{ height: '100%', textAlign: 'center' }}>
+        <Text color="red">{tooLarge ? 'This message is too large to display' : 'Failed to load message'}</Text>
+        {error instanceof APIError && (
+          <Text size="2" color="gray">{error.message}</Text>
+        )}
+        {tooLarge && (
+          <Text size="2" color="gray">
+            Downloading it as .eml is limited the same way; open it in a desktop mail client instead.
+          </Text>
+        )}
       </Flex>
     )
   }
@@ -485,6 +528,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
             // escape-sandbox so the opened page isn't crippled by our sandbox.
             sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
             title="message body"
+            onLoad={(e) => handleFragmentLinks(e.currentTarget)}
           />
         ) : (
           <Box style={{ whiteSpace: 'pre-wrap', fontFamily: 'monospace', fontSize: 14 }}>

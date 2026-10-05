@@ -43,6 +43,11 @@ interface MailMovedData {
   count?: number
 }
 
+interface UnreadCountData {
+  mailbox_id: string
+  unread_count: number
+}
+
 interface SyncStatusData {
   account_id: string
   status: 'syncing' | 'idle' | 'error'
@@ -107,6 +112,7 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
     // New-mail notification coalescing (see NOTIFY_COALESCE_MS).
     let noticeTimer: ReturnType<typeof setTimeout> | null = null
     let pendingNotices: NewMailNotice[] = []
+    let batchSeq = 0
     // Mailboxes whose lists to refresh after a new-mail burst.
     const refreshMailboxes = new Set<string>()
     let refreshTimer: ReturnType<typeof setTimeout> | null = null
@@ -202,6 +208,21 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
       return { leave }
     }
 
+    /**
+     * Store a mailbox's new unread count in the cached folder lists. Returns
+     * true when a cached count differed (the mailbox's lists are stale).
+     */
+    function patchUnreadCount(mailboxId: string, count: number): boolean {
+      let changed = false
+      for (const [key, list] of queryClient.getQueriesData<Mailbox[]>({ queryKey: ['mailboxes'] })) {
+        const mb = list?.find((m) => m.id === mailboxId)
+        if (!mb || mb.unread_count === count) continue
+        changed = true
+        queryClient.setQueryData<Mailbox[]>(key, list?.map((m) => (m.id === mailboxId ? { ...m, unread_count: count } : m)))
+      }
+      return changed
+    }
+
     function refreshAfterNewMail(mailboxId: string) {
       refreshMailboxes.add(mailboxId)
       if (refreshTimer) return
@@ -260,7 +281,9 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
         body = folders.size === 1 ? 'New mail arrived in one folder.' : `New mail arrived in ${folders.size} folders.`
         tag = `mail-batch-${notices[0].mailboxId}`
       }
-      addToast(title, body)
+      // Two mails with the same sender and subject are two toasts; the same
+      // message reported twice (same uid) is one. Each batch is its own.
+      addToast(title, body, single ? tag : `${tag}-${++batchSeq}`)
 
       // Desktop notification if permission granted and desktop_enabled for one of the mailboxes
       const desktop = notices.some((x) =>
@@ -337,6 +360,14 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           break
         }
         case 'unread.count': {
+          const data = event.data as UnreadCountData
+          // Another client read / deleted messages: the open list's bold
+          // state is stale too. Only on an actual change of the count: the
+          // server also sends this after a list fetch that corrected it, and
+          // refetching the list for an unchanged count would loop.
+          if (patchUnreadCount(data.mailbox_id, data.unread_count)) {
+            queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
+          }
           queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
           break
         }
@@ -420,7 +451,18 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
         queryClient.removeQueries({ queryKey: ['messages', mb.id] })
         queryClient.removeQueries({ queryKey: ['message', mb.id] })
       }
+      // The server disables filters / clears targets / drops sources of
+      // vanished folders, and adjusts notification settings.
       queryClient.invalidateQueries({ queryKey: ['notification-prefs'] })
+      queryClient.invalidateQueries({ queryKey: ['filters'] })
+      // Loads that failed with MAILBOX_NOT_FOUND for a folder that is still
+      // there (renamed on the server, same id) work now: retry them.
+      queryClient.invalidateQueries({
+        predicate: (q) =>
+          (q.queryKey[0] === 'messages' || q.queryKey[0] === 'message') &&
+          present.has(String(q.queryKey[1])) &&
+          q.state.status === 'error',
+      })
       // The open folder is gone: go to the account's INBOX.
       const { pathname: path, navigate: nav } = routeRef.current
       const m = matchPath('/mailbox/:accountId/:mailboxId/*', path)
