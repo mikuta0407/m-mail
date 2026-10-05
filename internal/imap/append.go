@@ -188,11 +188,11 @@ func FetchHeader(ctx context.Context, client *Client, mailboxName string, uid, u
 	return value, err
 }
 
-// ErrNoSafeExpunge is returned when the server supports neither UIDPLUS nor
-// MOVE, so messages cannot be moved (COPY + expunge of exactly those
-// messages) without a plain EXPUNGE that would also remove every other
-// \Deleted message in the mailbox. See MoveMessages; DeleteMessage has a
-// fallback of its own instead.
+// ErrNoSafeExpunge reports that messages could not be removed without a
+// plain EXPUNGE that would also remove every other \Deleted message in the
+// mailbox (server without UIDPLUS). MoveMessages and DeleteMessage no
+// longer return it: they leave such messages flagged \Deleted instead (see
+// expungeOwnDeleted).
 var ErrNoSafeExpunge = errors.New("imap: server lacks UIDPLUS; refusing plain EXPUNGE")
 
 // DeleteMessage marks a message as \Deleted and expunges it.
@@ -246,10 +246,10 @@ var ownDeleted = struct {
 // maxOwnDeleted bounds the UIDs remembered per mailbox.
 const maxOwnDeleted = 1000
 
-// expungeOwnDeleted is the fallback of DeleteMessage without UIDPLUS: uid
-// has been flagged \Deleted; the mailbox is expunged if no other message is
-// flagged \Deleted than those DeleteMessage flagged itself.
-func expungeOwnDeleted(c *imapclient.Client, client *Client, mailboxName string, uidValidity, uid uint32) error {
+// expungeOwnDeleted is the fallback of DeleteMessage and MoveMessages
+// without UIDPLUS: uids have been flagged \Deleted; the mailbox is expunged
+// if no other message is flagged \Deleted than those flagged by them.
+func expungeOwnDeleted(c *imapclient.Client, client *Client, mailboxName string, uidValidity uint32, uids ...uint32) error {
 	key := fmt.Sprintf("%p\x00%s\x00%d", client, mailboxName, uidValidity)
 	ownDeleted.Lock()
 	own := ownDeleted.m[key]
@@ -257,7 +257,9 @@ func expungeOwnDeleted(c *imapclient.Client, client *Client, mailboxName string,
 		own = make(map[uint32]bool)
 		ownDeleted.m[key] = own
 	}
-	own[uid] = true
+	for _, uid := range uids {
+		own[uid] = true
+	}
 	ownDeleted.Unlock()
 
 	data, err := c.UIDSearch(&imap.SearchCriteria{Flag: []imap.Flag{imap.FlagDeleted}}, nil).Wait()
@@ -286,7 +288,7 @@ func expungeOwnDeleted(c *imapclient.Client, client *Client, mailboxName string,
 
 	if !onlyOwn {
 		slog.Info("imap: message flagged \\Deleted but not expunged (no UIDPLUS; other messages are flagged too)",
-			"mailbox", mailboxName, "uid", uid)
+			"mailbox", mailboxName, "uids", uids)
 		return nil
 	}
 	if err := c.Expunge().Close(); err != nil {

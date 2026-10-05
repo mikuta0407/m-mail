@@ -86,12 +86,14 @@ func TestSortUIDsMatchesServerSortSemantics(t *testing.T) {
 		field, dir string
 		want       []imap.UID
 	}{
-		// Ties are in UID order; desc reverses the whole order.
+		// Ties are in UID order in both directions, as with
+		// SORT (REVERSE key).
 		{"subject", "asc", []imap.UID{2, 4, 1, 3}},
-		{"subject", "desc", []imap.UID{3, 1, 4, 2}},
+		{"subject", "desc", []imap.UID{1, 3, 2, 4}},
 		{"date", "asc", []imap.UID{2, 4, 1, 3}},
-		{"date", "desc", []imap.UID{3, 1, 4, 2}},
+		{"date", "desc", []imap.UID{1, 3, 2, 4}},
 		{"from", "asc", []imap.UID{2, 4, 1, 3}},
+		{"from", "desc", []imap.UID{1, 3, 2, 4}},
 	}
 	for _, tc := range cases {
 		uids := []imap.UID{1, 2, 3, 4}

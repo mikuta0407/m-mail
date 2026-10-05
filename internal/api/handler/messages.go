@@ -109,9 +109,11 @@ func (h *MessageHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update cached unread count so the sidebar badge stays current.
-	if unseen, err := imappkg.FetchUnseenCount(r.Context(), client, mailbox.Name); err == nil {
-		_ = h.db.UpdateUnreadCount(r.Context(), mailboxID, unseen)
+	// Update cached unread count so the sidebar badge stays current; the
+	// user's clients are told when it changed (e.g. another mail client
+	// read or deleted messages).
+	if unseen, err := imappkg.FetchUnseenCount(r.Context(), client, mailbox.Name); err == nil && unseen != mailbox.UnreadCount {
+		h.publishUnread(r.Context(), userID, mailboxID, unseen)
 	}
 
 	writeJSON(w, http.StatusOK, messageListResponse{
@@ -158,6 +160,12 @@ func (h *MessageHandler) Get(w http.ResponseWriter, r *http.Request) {
 	if parsed.HTMLBody != "" {
 		parsed.HTMLBody = mimepkg.SanitizeHTML(parsed.HTMLBody)
 	}
+	// Like the list: without a usable Date header, the arrival date.
+	date := parsed.Date
+	if date.IsZero() {
+		date = fetched.InternalDate
+	}
+	inlines, attachments := splitServableInlines(fetched.Raw, parsed.Inlines, parsed.Attachments)
 
 	resp := messageDetailResponse{
 		UID:         uid,
@@ -169,11 +177,11 @@ func (h *MessageHandler) Get(w http.ResponseWriter, r *http.Request) {
 		CC:          toAddressInfos(parsed.CC),
 		BCC:         toAddressInfos(parsed.BCC),
 		ReplyTo:     toAddressInfos(parsed.ReplyTo),
-		Date:        parsed.Date,
+		Date:        date,
 		TextBody:    parsed.TextBody,
 		HTMLBody:    parsed.HTMLBody,
-		Attachments: parsed.Attachments,
-		Inlines:     parsed.Inlines,
+		Attachments: attachments,
+		Inlines:     inlines,
 		MessageID:   parsed.MessageID,
 		InReplyTo:   parsed.InReplyTo,
 		References:  parsed.References,
@@ -266,31 +274,72 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "inline not found", "NOT_FOUND")
 		return
 	}
-
-	// Only serve safe raster image types inline.
-	// image/svg+xml is explicitly excluded: SVG can contain JavaScript and
-	// would execute in the same origin, enabling XSS.
-	safeInlineTypes := map[string]bool{
-		"image/jpeg": true,
-		"image/jpg":  true,
-		"image/png":  true,
-		"image/gif":  true,
-		"image/webp": true,
-		"image/bmp":  true,
-	}
-	// Strip charset/parameter suffix before lookup
-	baseCT := strings.ToLower(strings.SplitN(ct, ";", 2)[0])
-	baseCT = strings.TrimSpace(baseCT)
-	if !safeInlineTypes[baseCT] {
+	servedCT := inlineImageType(ct, data)
+	if servedCT == "" {
 		writeError(w, http.StatusNotFound, "inline not found", "NOT_FOUND")
 		return
 	}
 
-	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Type", servedCT)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	w.Write(data)
+}
+
+// safeInlineTypes maps the raster image types served inline to the type
+// they are served as (legacy aliases to the standard name).
+// image/svg+xml is explicitly excluded: SVG can contain JavaScript and
+// would execute in the same origin, enabling XSS.
+var safeInlineTypes = map[string]string{
+	"image/jpeg":     "image/jpeg",
+	"image/jpg":      "image/jpeg",
+	"image/pjpeg":    "image/jpeg",
+	"image/png":      "image/png",
+	"image/x-png":    "image/png",
+	"image/gif":      "image/gif",
+	"image/webp":     "image/webp",
+	"image/bmp":      "image/bmp",
+	"image/x-ms-bmp": "image/bmp",
+}
+
+// inlineImageType returns the Content-Type to serve an inline part of
+// declared type ct with, or "" if it is not a safe raster image. Parts
+// declared with another type (mailers often send application/octet-stream)
+// are served if their content is one: http.DetectContentType never reports
+// SVG or other scriptable types as images.
+func inlineImageType(ct string, data []byte) string {
+	base := strings.TrimSpace(strings.ToLower(strings.SplitN(ct, ";", 2)[0]))
+	if t, ok := safeInlineTypes[base]; ok {
+		return t
+	}
+	return safeInlineTypes[http.DetectContentType(data)]
+}
+
+// splitServableInlines moves the inline parts InlineGet would not serve
+// (not a safe raster image, by type or content) to the attachments, so
+// they can at least be downloaded.
+func splitServableInlines(raw []byte, inlines []mimepkg.InlineInfo, attachments []mimepkg.PartInfo) ([]mimepkg.InlineInfo, []mimepkg.PartInfo) {
+	kept := make([]mimepkg.InlineInfo, 0, len(inlines))
+	for _, in := range inlines {
+		base := strings.TrimSpace(strings.ToLower(strings.SplitN(in.ContentType, ";", 2)[0]))
+		if _, ok := safeInlineTypes[base]; ok {
+			kept = append(kept, in)
+			continue
+		}
+		part, err := mimepkg.GetPart(raw, in.PartID)
+		if err == nil && inlineImageType(in.ContentType, part.Data) != "" {
+			kept = append(kept, in)
+			continue
+		}
+		info := mimepkg.PartInfo{PartID: in.PartID, ContentType: in.ContentType}
+		if err == nil {
+			info.Filename = mimepkg.StripUnsafeRunes(part.Filename)
+			info.Size = len(part.Data)
+		}
+		attachments = append(attachments, info)
+	}
+	return kept, attachments
 }
 
 // POST /api/mailboxes/:mailboxID/messages/:uid/move
@@ -414,11 +463,14 @@ func (h *MessageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 }
 
 // suppressArrival keeps a user's own move from being announced as new mail
-// in targetID (when that mailbox is watched for notifications). Best
-// effort: without a Message-ID the move is announced like any arrival.
+// in targetID (when that mailbox is watched for notifications). A message
+// without a Message-ID is registered as one anonymous arrival. Best
+// effort: if the header cannot be read (e.g. the message is gone, and the
+// move fails anyway), nothing is registered.
 func (h *MessageHandler) suppressArrival(ctx context.Context, client *imappkg.Client, source db.Mailbox, targetID string, uid, uidValidity uint32) {
 	messageID, err := imappkg.FetchHeader(ctx, client, source.Name, uid, uidValidity, "Message-Id")
-	if err == nil && messageID != "" {
+	if err == nil {
+		// "" registers one arrival without a Message-ID.
 		h.manager.SuppressNewMailNotifications(targetID, messageID)
 	}
 }

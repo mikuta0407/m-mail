@@ -266,9 +266,13 @@ type RawMessage struct {
 	Raw         []byte
 	Flags       []string
 	UIDValidity uint32
+	// InternalDate is the server's arrival date, which lists show (and
+	// sort by) for messages without a usable Date header.
+	InternalDate time.Time
 }
 
-// FetchRaw fetches the full raw RFC822 bytes and flags of a single message.
+// FetchRaw fetches the full raw RFC822 bytes, flags and INTERNALDATE of a
+// single message.
 // uidValidity, if non-zero, must match the mailbox's (ErrUIDValidityChanged
 // otherwise). Messages larger than MaxMessageSize are refused with
 // ErrMessageTooLarge before their body is transferred.
@@ -286,7 +290,7 @@ func FetchRaw(ctx context.Context, client *Client, mailboxName string, uid, uidV
 		}
 		msg.UIDValidity = selectData.UIDValidity
 
-		meta, err := c.Fetch(uidSet, &imap.FetchOptions{UID: true, Flags: true, RFC822Size: true}).Collect()
+		meta, err := c.Fetch(uidSet, &imap.FetchOptions{UID: true, Flags: true, RFC822Size: true, InternalDate: true}).Collect()
 		if err != nil {
 			return fmt.Errorf("uid fetch size: %w", err)
 		}
@@ -296,6 +300,7 @@ func FetchRaw(ctx context.Context, client *Client, mailboxName string, uid, uidV
 		if meta[0].RFC822Size > MaxMessageSize {
 			return ErrMessageTooLarge
 		}
+		msg.InternalDate = meta[0].InternalDate
 		msg.Flags = msg.Flags[:0]
 		for _, f := range meta[0].Flags {
 			msg.Flags = append(msg.Flags, string(f))
@@ -320,11 +325,9 @@ func FetchRaw(ctx context.Context, client *Client, mailboxName string, uid, uidV
 }
 
 // MoveMessage moves a message from srcMailbox to dstMailbox using IMAP MOVE
-// (RFC 6851), or without MOVE, COPY + STORE \Deleted + UID EXPUNGE (see
-// MoveMessages). Servers lacking both MOVE and UIDPLUS are refused
-// (ErrNoSafeExpunge): that fallback would need a plain EXPUNGE, which also
-// permanently removes every other message flagged \Deleted (e.g. by
-// another client).
+// (RFC 6851), or without MOVE, COPY + STORE \Deleted + expunge (see
+// MoveMessages). A UID that is not (any more) in srcMailbox, or is flagged
+// \Deleted, is ErrMessageNotFound.
 //
 // uidValidity, if non-zero, must match the source mailbox's.
 func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox string, uid, uidValidity uint32) error {
@@ -336,12 +339,19 @@ func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox str
 }
 
 // MoveMessages is MoveMessage for a set of UIDs, moved with one command.
+// UIDs that are not in srcMailbox (or are flagged \Deleted, i.e. hidden
+// from lists) are left out; if none is left, the result is
+// ErrMessageNotFound. MOVE and COPY themselves succeed silently for UIDs
+// that don't exist.
 //
 // go-imap's own Move fallback pipelines COPY, STORE and EXPUNGE without
 // waiting for COPY's result, so a failed COPY (e.g. the target was deleted,
 // quota exceeded) would still expunge the messages: they would be lost. The
 // fallback here only flags and expunges after COPY succeeded, and expunges
-// exactly uids.
+// exactly uids: with UID EXPUNGE (UIDPLUS), or without UIDPLUS as
+// DeleteMessage does, with a plain EXPUNGE only if no other message is
+// flagged \Deleted (otherwise the moved messages stay flagged \Deleted in
+// srcMailbox, hidden from lists, until a later expunge).
 func MoveMessages(ctx context.Context, client *Client, srcMailbox, dstMailbox string, uids imap.UIDSet, uidValidity uint32) error {
 	if len(uids) == 0 {
 		return nil
@@ -353,12 +363,22 @@ func MoveMessages(ctx context.Context, client *Client, srcMailbox, dstMailbox st
 	// DoOnce: the COPY fallback is not idempotent.
 	return client.DoOnce(ctx, func(c *imapclient.Client) error {
 		caps := c.Caps()
-		if !caps.Has(imap.CapMove) && !caps.Has(imap.CapUIDPlus) {
-			return ErrNoSafeExpunge
-		}
-		if _, err := selectMailbox(c, srcMailbox, false, uidValidity); err != nil {
+		selectData, err := selectMailbox(c, srcMailbox, false, uidValidity)
+		if err != nil {
 			return err
 		}
+		existing, err := c.UIDSearch(&imap.SearchCriteria{
+			UID:     []imap.UIDSet{uids},
+			NotFlag: []imap.Flag{imap.FlagDeleted},
+		}, nil).Wait()
+		if err != nil {
+			return fmt.Errorf("uid search: %w", err)
+		}
+		found := existing.AllUIDs()
+		if len(found) == 0 {
+			return ErrMessageNotFound
+		}
+		uids = imap.UIDSetNum(found...)
 
 		if caps.Has(imap.CapMove) {
 			if _, err := c.Move(uids, dstMailbox).Wait(); err != nil {
@@ -375,6 +395,13 @@ func MoveMessages(ctx context.Context, client *Client, srcMailbox, dstMailbox st
 			Flags:  []imap.Flag{imap.FlagDeleted},
 		}, nil).Close(); err != nil {
 			return fmt.Errorf("store deleted after copy: %w", err)
+		}
+		if !caps.Has(imap.CapUIDPlus) {
+			own := make([]uint32, len(found))
+			for i, uid := range found {
+				own[i] = uint32(uid)
+			}
+			return expungeOwnDeleted(c, client, srcMailbox, selectData.UIDValidity, own...)
 		}
 		if err := c.UIDExpunge(uids).Close(); err != nil {
 			return fmt.Errorf("uid expunge after copy: %w", err)

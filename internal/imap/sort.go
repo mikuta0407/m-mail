@@ -40,9 +40,9 @@ type sortKeys struct {
 // Client.Do.
 //
 // The local sort mirrors SORT: keys are compared as the server does (base
-// subject, i;ascii-casemap), ties are in mailbox (UID) order, and
-// descending order is the ascending one reversed as a whole, as with
-// SORT (REVERSE key).
+// subject, i;ascii-casemap), and ties are in mailbox (UID) order in both
+// directions: SORT (REVERSE key) only reverses the key, not the tie order
+// (RFC 5256 section 3).
 func (client *Client) sortedUIDsLocked(c *imapclient.Client, mailboxName string, uidValidity uint32, criteria *imap.SearchCriteria, complete bool, sortField, sortDir string) ([]imap.UID, error) {
 	if uids, ok := serverSort(c, criteria, sortField, sortDir); ok {
 		return uids, nil
@@ -57,6 +57,31 @@ func (client *Client) sortedUIDsLocked(c *imapclient.Client, mailboxName string,
 		return allUIDs, nil
 	}
 
+	entry := client.sortCacheLocked(mailboxName, uidValidity)
+	// Forget expunged messages.
+	if complete {
+		present := make(map[imap.UID]struct{}, len(allUIDs))
+		for _, uid := range allUIDs {
+			present[uid] = struct{}{}
+		}
+		for uid := range entry.keys {
+			if _, ok := present[uid]; !ok {
+				delete(entry.keys, uid)
+			}
+		}
+	}
+	if err := entry.fill(c, allUIDs); err != nil {
+		return nil, err
+	}
+
+	uids := slices.Clone(allUIDs)
+	sortUIDs(uids, entry.keys, sortField, sortDir)
+	return uids, nil
+}
+
+// sortCacheLocked returns the sort key cache of mailboxName, emptied if
+// the mailbox's UIDVALIDITY changed. Caller must be inside Client.Do.
+func (client *Client) sortCacheLocked(mailboxName string, uidValidity uint32) *sortCacheEntry {
 	if client.sortCache == nil {
 		client.sortCache = make(map[string]*sortCacheEntry)
 	}
@@ -65,41 +90,33 @@ func (client *Client) sortedUIDsLocked(c *imapclient.Client, mailboxName string,
 		entry = &sortCacheEntry{uidValidity: uidValidity, keys: make(map[imap.UID]sortKeys)}
 		client.sortCache[mailboxName] = entry
 	}
+	return entry
+}
 
-	present := make(map[imap.UID]struct{}, len(allUIDs))
+// fill fetches the keys of those uids (of the selected mailbox) that are
+// not cached yet. Messages expunged meanwhile get no keys.
+func (entry *sortCacheEntry) fill(c *imapclient.Client, uids []imap.UID) error {
 	var missing imap.UIDSet
-	for _, uid := range allUIDs {
-		present[uid] = struct{}{}
+	for _, uid := range uids {
 		if _, ok := entry.keys[uid]; !ok {
 			missing.AddNum(uid)
 		}
 	}
-	// Forget expunged messages.
-	if complete {
-		for uid := range entry.keys {
-			if _, ok := present[uid]; !ok {
-				delete(entry.keys, uid)
-			}
-		}
+	if len(missing) == 0 {
+		return nil
 	}
-
-	if len(missing) > 0 {
-		msgs, err := c.Fetch(missing, &imap.FetchOptions{UID: true, Envelope: true, InternalDate: true}).Collect()
-		if err != nil {
-			return nil, fmt.Errorf("uid fetch envelopes: %w", err)
-		}
-		for _, m := range msgs {
-			k := envelopeSortKeys(m.Envelope)
-			if k.date.IsZero() {
-				k.date = m.InternalDate
-			}
-			entry.keys[m.UID] = k
-		}
+	msgs, err := c.Fetch(missing, &imap.FetchOptions{UID: true, Envelope: true, InternalDate: true}).Collect()
+	if err != nil {
+		return fmt.Errorf("uid fetch envelopes: %w", err)
 	}
-
-	uids := slices.Clone(allUIDs)
-	sortUIDs(uids, entry.keys, sortField, sortDir)
-	return uids, nil
+	for _, m := range msgs {
+		k := envelopeSortKeys(m.Envelope)
+		if k.date.IsZero() {
+			k.date = m.InternalDate
+		}
+		entry.keys[m.UID] = k
+	}
+	return nil
 }
 
 // sortUIDs orders uids by their keys like SORT (see sortedUIDsLocked).
@@ -115,11 +132,11 @@ func sortUIDs(uids []imap.UID, keys map[imap.UID]sortKeys, sortField, sortDir st
 		default:
 			c = ka.date.Compare(kb.date)
 		}
+		if sortDir == "desc" {
+			c = -c
+		}
 		return cmp.Or(c, cmp.Compare(a, b))
 	})
-	if sortDir == "desc" {
-		slices.Reverse(uids)
-	}
 }
 
 // serverSort uses UID SORT when the server supports the needed sort key.
