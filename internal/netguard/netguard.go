@@ -72,7 +72,30 @@ func IsPublic(ip netip.Addr) bool {
 			return false
 		}
 	}
+	// IPv6 addresses that embed an IPv4 destination reach that IPv4 host
+	// through a translator or relay: judge them by the embedded address.
+	if v4, ok := embeddedIPv4(ip); ok {
+		return IsPublic(v4)
+	}
 	return true
+}
+
+var (
+	nat64Prefix = netip.MustParsePrefix("64:ff9b::/96") // RFC 6052 well-known prefix
+	sixToFour   = netip.MustParsePrefix("2002::/16")    // RFC 3056 6to4
+)
+
+// embeddedIPv4 returns the IPv4 address embedded in a NAT64 (64:ff9b::/96)
+// or 6to4 (2002::/16) address.
+func embeddedIPv4(ip netip.Addr) (netip.Addr, bool) {
+	b := ip.As16()
+	switch {
+	case nat64Prefix.Contains(ip):
+		return netip.AddrFrom4([4]byte(b[12:16])), true
+	case sixToFour.Contains(ip):
+		return netip.AddrFrom4([4]byte(b[2:6])), true
+	}
+	return netip.Addr{}, false
 }
 
 // reserved lists further non-public ranges not covered by the netip helpers.
@@ -83,5 +106,6 @@ var reserved = []netip.Prefix{
 	netip.MustParsePrefix("198.18.0.0/15"),  // benchmarking
 	netip.MustParsePrefix("240.0.0.0/4"),    // reserved, incl. broadcast
 	netip.MustParsePrefix("64:ff9b:1::/48"), // local-use NAT64
+	netip.MustParsePrefix("::/96"),          // deprecated IPv4-compatible
 	netip.MustParsePrefix("fec0::/10"),      // deprecated site-local
 }

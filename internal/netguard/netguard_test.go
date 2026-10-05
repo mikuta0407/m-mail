@@ -14,13 +14,14 @@ func TestIsPublic(t *testing.T) {
 		"169.254.169.254", "fe80::1", "fc00::1", "fd12:3456::1",
 		"0.0.0.0", "::", "224.0.0.1", "ff02::1", "100.64.0.1",
 		"::ffff:127.0.0.1", "::ffff:10.0.0.1", "255.255.255.255",
+		"64:ff9b::a00:1", "64:ff9b::7f00:1", "2002:a00:1::1", "2002:c0a8:101::", "::10.0.0.1",
 	}
 	for _, s := range blocked {
 		if IsPublic(netip.MustParseAddr(s)) {
 			t.Errorf("IsPublic(%s) = true, want false", s)
 		}
 	}
-	allowed := []string{"8.8.8.8", "1.1.1.1", "2001:4860:4860::8888", "172.32.0.1"}
+	allowed := []string{"8.8.8.8", "1.1.1.1", "2001:4860:4860::8888", "172.32.0.1", "64:ff9b::808:808", "2002:808:808::1"}
 	for _, s := range allowed {
 		if !IsPublic(netip.MustParseAddr(s)) {
 			t.Errorf("IsPublic(%s) = false, want true", s)
