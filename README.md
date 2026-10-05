@@ -182,6 +182,7 @@ The MVP intentionally does not cache message bodies or attachments in the databa
 ## Deployment Notes
 
 - Put the app behind HTTPS and set `SECURE=true` so session cookies use the Secure flag.
+- Login sessions stay valid for 7 days after the last use (the cookie is renewed once a day while in use). `SECURE` accepts boolean values (`true`/`false`/`1`/`0`); anything else is a startup error.
 - Persist `DB_PATH`; the Docker setup stores SQLite data in the `m-mail-data` volume at `/data/m-mail.db`.
 - Back up the SQLite database and its WAL files together while the app is stopped, or use SQLite's online backup tooling.
 - Register the first (admin) user before exposing the instance to the internet, and decide whether self-registration should stay open.
@@ -223,21 +224,36 @@ For the current MVP these remain local preferences rather than server-side setti
 - Delete moves a message to the account's Trash (the `\Trash` special-use mailbox, or a folder named Trash / Deleted Items / ...).
 - In Trash, or for accounts without one, Delete removes the message permanently after a confirmation.
 
+## Display And Search
+
+- HTML mail is shown after sanitizing. Layout markup such as `<style>` blocks, `class`, `<font>`, `align` and element `style` attributes is kept; scripts and remote `@import`/`url()` are removed. While remote images are blocked, remote URLs inside `<style>` are disabled too.
+- Mail with an unknown or wrong charset label (`cp932`, `ISO-2022-JP-2`, 8-bit bodies declared `us-ascii`, ...) is decoded by guessing the Japanese charset. `format=flowed` text mail is reflowed for display.
+- Search finds mail containing every whitespace-separated term (wrap a phrase in `"..."` to keep it together). The recipient condition matches To and Cc. Date conditions use the message's Date header (the date shown in the list) and include both the start and end day.
+- If some folders could not be searched, the results found are shown with a warning. Servers that cannot search non-ASCII text (no CHARSET UTF-8) return an error.
+
 ## Compose Behavior
 
-- Default signatures are inserted automatically for new messages only.
+- Default signatures are inserted automatically for new messages only, below a `-- ` delimiter line unless the signature already starts with one. An untouched new message containing only the signature closes without a prompt and is not saved as a draft.
 - Replies and forwards preserve the quoted content without auto-inserting the default signature; users can add signatures manually if needed.
-- Once a reply or forward is delivered, the original message is flagged `\Answered` / `$Forwarded`.
-- Opening another compose window saves the current one as a draft first (and asks before discarding it if saving fails).
-- Recipients are separated by commas or semicolons; quoted display names such as `"Doe, John" <j@example.com>` are kept intact.
-- If the SMTP server rejects some recipients, the message is still delivered to the others and the rejected addresses are reported.
-- A message that fails permanently is saved to the Drafts folder unless its original draft still exists.
+- Once a reply or forward is delivered, the original message is flagged `\Answered` / `$Forwarded`. Reply/forward drafts record the original (an `X-MMail-Original` header), so this also works when the draft is resumed and sent later (the header is never part of the sent message).
+- Opening another compose window, or signing out, saves the current one as a draft first (and asks before discarding it if saving fails).
+- Recipients are separated by commas or semicolons; quoted display names such as `"Doe, John" <j@example.com>` are kept intact. Drafts keep recipients that are not valid addresses yet (e.g. `yamada@`) exactly as typed and restore them when reopened (stored as the display name of the undeliverable address `incomplete@m-mail.invalid`; sending such a recipient is refused).
+- On IMAP servers without UIDPLUS, the UID of a saved draft is looked up by Message-ID; if it cannot be found, the draft is replaced/deleted by Message-ID, so autosaves never pile up copies. Deleting a message flags it `\Deleted` and expunges only when no other message is flagged `\Deleted`; otherwise (another client flagged messages) it stays flagged `\Deleted`, hidden from the list.
+- Temporary send failures (SMTP 4xx, connection errors) are retried for up to 48 hours after queueing, with exponential backoff (30 seconds doubling, capped at 1 hour). When only some recipients are refused temporarily (e.g. greylisting), the message is delivered to the accepted ones and only the refused ones are retried later (nobody receives it twice); those still refused when the retry period ends are reported as rejected.
+- If the SMTP server permanently rejects some recipients, the message is still delivered to the others and the rejected addresses are reported.
+- Failures caused by the account configuration (sending the password without TLS, a server not offering AUTH, a password that cannot be decrypted, an unknown TLS mode) are permanent and not retried.
+- A message that fails permanently (or whose retry period ends) is saved to the Drafts folder as it was to be sent (including Bcc), replacing its original draft if any (autosaves may lag behind what was sent).
+- After delivery, the original draft is deleted only once the Sent copy has been stored. Storing the Sent copy is retried for about a day; if that is given up, the draft stays.
+- Finished outbox entries (including the message content) are deleted 7 days after their last update.
 
 ## Mailbox Sync
 
-- The folder list is synced with IMAP LIST when an account starts and every 5 minutes afterwards; folders removed on the server are deleted from the database (an access to a vanished folder triggers an immediate resync).
-- Folders with notifications enabled are watched with IMAP IDLE, at most 5 IDLE connections per account (6 including the operation connection, below Dovecot's default limit of 10). Filters for other folders run on a 1-minute poll.
-- `\Noselect` folders cannot be opened or used as move targets.
+- The folder list is synced with IMAP LIST when an account starts and every 5 minutes afterwards; folders removed on the server are deleted from the database (an access to a vanished folder triggers an immediate resync). When a vanished folder and a newly listed one have the same UIDVALIDITY (a rename on the server), the folder is renamed in place and keeps its filters and notification settings (a folder m-mail never opened has no known UIDVALIDITY and is treated as deleted + created).
+- Folders with notifications enabled are watched with IMAP IDLE, at most 5 IDLE connections per account (6 including the operation connection, below Dovecot's default limit of 10). Enabling notifications for a 6th folder is refused (`IDLE_LIMIT_REACHED`). Filters for other folders run on a 1-minute poll, which also covers a watched folder while its IDLE connection is down.
+- New-mail notifications are not sent for messages that are already `\Seen` or that m-mail itself moved or stored there (filter catch-up after a restart, "Run now", ...). When more than 3 messages arrive at once, one "N new messages" notification is sent instead.
+- `\Noselect` folders cannot be opened, used as move targets or watched for new mail.
+- When the server rejects a login (e.g. wrong password), no connection of that account logs in again for 15 minutes (updating the account's password retries at once).
+- A connection error is reported only while the operation connection fails or an IDLE connection failed 3 times in a row, and cleared on recovery.
 - On servers without SORT (e.g. Gmail), the first date/from/subject sort of a large folder fetches every envelope; later sorts use a cache.
 
 ## Mail Filters
@@ -248,10 +264,12 @@ For the current MVP these remain local preferences rather than server-side setti
 - A filter can require all non-mailbox conditions to match, or any non-mailbox condition to match.
 - The `to` condition matches the To header only (not Cc).
 - Matching messages are moved with the IMAP move path. The UI receives SSE updates for both source and target folders so message lists and unread counts refresh after the move.
-- Filters apply automatically to new mail. Mail that arrived while m-mail was stopped is caught up from the last processed position after a restart (without desktop notifications). A message whose move failed is retried on the next pass.
-- "Run now" on a filter applies it to all existing messages in its source mailboxes (disabled filters can be run too).
-- Enabled filters that would move messages around in a loop (e.g. INBOX → X and X → INBOX) are rejected on save.
-- If a source mailbox disappears from the server, that condition is removed and the filter is disabled; filters whose target disappears are deleted.
+- Filters apply automatically to new mail: mail that was already there when a filter was created or enabled (or a source was added) is left alone. Mail that arrived while m-mail was stopped is caught up from the last processed position after a restart (without desktop notifications).
+- A message whose move failed is retried on the next pass. Failures that retrying cannot fix (quota exceeded, no permission, a server with neither MOVE nor UIDPLUS, ...) at once, and other server refusals after 3 consecutive attempts, leave the message unmoved (announced as new mail if the folder is watched) so the messages after it are still filtered. Connection errors are always retried.
+- "Run now" on a filter applies it to all existing messages in its source mailboxes (disabled filters can be run too). It runs in the background and reports the result (scanned / matched / moved) when done; a run stopped by its 30-minute limit or a failure continues where it stopped the next time.
+- Enabled filters that would move messages around in a loop (e.g. INBOX → X and X → INBOX) are rejected on save. A `\Noselect` folder cannot be a target.
+- If a source mailbox disappears from the server, that condition is removed from its filters. A filter with other sources left keeps running on them; one left without any source is disabled.
+- A filter whose target disappears from the server (or can no longer be opened) is disabled, not deleted, and its target is cleared; pick a new target to enable it again.
 
 ## Non-Goals For The Current MVP
 

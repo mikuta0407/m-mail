@@ -30,11 +30,13 @@ This is the canonical task list for finishing m-mail. Old phase and round planni
   - The first user becomes admin; after that self-registration is open by default and the admin can close it (Settings → Administration) or pin it with `ALLOW_REGISTRATION`.
   - Consider a one-time bootstrap token, CLI command, or invite-only flow before multi-user deployments.
 - [ ] Evaluate a Content-Security-Policy for the SPA itself (the email iframe already gets its own CSP).
-- [ ] Add tests for the sanitizer policy and remote image handling.
 - [ ] Add a detailed production operations guide if this grows beyond a self-hosted single-user deployment.
   - README now contains the baseline reverse-proxy, secret, DB, backup, and health-check notes.
 
 ## P2: Tests And Quality
+
+- [ ] Fix the flaky `TestIDLEFlagChangeWithFiltersDoesNotHang`: the in-memory go-imap test server does not flush updates queued before IDLE starts, so mail appended between a check and the next IDLE is only reported on the next change (real servers send pending EXISTS when IDLE begins).
+- [ ] Smoke-test the 2026-10 functional fixes on real servers: notification suppression for own moves/drafts, IDLE limit errors, rename detection via UIDVALIDITY, auth-failure backoff, outbox partial delivery/48h retry, draft handling without UIDPLUS, lenient MIME decoding, and the wider sanitizer policy.
 
 - [ ] Add handler tests for account update/delete, message flags, raw download, and mark-all-read.
 - [ ] Extend SMTP/outbox tests (crash recovery, permanent vs. temporary failures and post-delivery retries are covered; an end-to-end SMTP session test is not).
@@ -77,6 +79,7 @@ The following areas are implemented enough that they are no longer tracked as op
 - Added regression coverage for `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy` security headers.
 - Added queued-send outbox polling so compose surfaces sent and failed delivery states via toasts.
 - Added account sync status SSE notifications for reconnect/sync progress and failures.
+- Functional review pass (2026-10-05): filter stalls on permanent move failures, own-move/seen-mail notifications, IDLE limit handling, filter re-enable backlog, rename handling, search error reporting, outbox retry window/partial delivery/cleanup, non-UIDPLUS drafts, MIME charset/param/base64 leniency, sanitizer policy tests, and frontend compose/navigation fixes.
 - Added automatic mail filters with AND/OR condition matching, up to 64 conditions per filter, source mailbox scoping, IMAP move actions, and SSE refresh for moved messages.
 - IMAP op-client auto-reconnect with command timeouts, account retry/backoff and health checks; IDLE detects new mail by UID and catches up after reconnects.
 - Graceful shutdown order (HTTP → outbox worker → IMAP manager → DB).
