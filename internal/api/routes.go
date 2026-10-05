@@ -162,6 +162,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 			r.Post("/filters", filterH.Create)
 			r.Put("/filters/{filterID}", filterH.Update)
 			r.Delete("/filters/{filterID}", filterH.Delete)
+			r.Post("/filters/{filterID}/run", filterH.Run)
 
 			// Search
 			r.Get("/search", searchH.Search)

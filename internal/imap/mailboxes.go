@@ -77,3 +77,21 @@ func FindMailboxByAttr(mailboxes []MailboxInfo, attr imap.MailboxAttr) string {
 	}
 	return ""
 }
+
+// MailboxEnd returns the UIDVALIDITY and the highest UID of a mailbox (0 if
+// empty), using UIDNEXT or, for servers that don't send it, a search.
+func MailboxEnd(ctx context.Context, c *Client, name string) (uidValidity uint32, lastUID uint32, err error) {
+	err = c.Do(ctx, func(conn *imapclient.Client) error {
+		data, err := selectMailbox(conn, name, true, 0)
+		if err != nil {
+			return err
+		}
+		end, err := baselineUID(conn, data)
+		if err != nil {
+			return fmt.Errorf("baseline %s: %w", name, err)
+		}
+		uidValidity, lastUID = data.UIDValidity, uint32(end)
+		return nil
+	})
+	return uidValidity, lastUID, err
+}

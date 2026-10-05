@@ -10,13 +10,16 @@ import (
 )
 
 type Mailbox struct {
-	ID          string     `json:"id"`
-	AccountID   string     `json:"account_id"`
-	Name        string     `json:"name"`
-	Delimiter   string     `json:"delimiter"`
-	Attributes  []string   `json:"attributes"`
-	UIDValidity int64      `json:"uid_validity"`
-	LastUID     int64      `json:"last_uid"`
+	ID          string   `json:"id"`
+	AccountID   string   `json:"account_id"`
+	Name        string   `json:"name"`
+	Delimiter   string   `json:"delimiter"`
+	Attributes  []string `json:"attributes"`
+	UIDValidity int64    `json:"uid_validity"`
+	LastUID     int64    `json:"last_uid"`
+	// LastUIDSet reports whether LastUID is a filter pass position at all;
+	// LastUID 0 with LastUIDSet means "baselined on an empty mailbox".
+	LastUIDSet  bool       `json:"-"`
 	LastSyncAt  *time.Time `json:"last_sync_at,omitempty"`
 	UnreadCount int        `json:"unread_count"`
 }
@@ -43,7 +46,7 @@ func (db *DB) UpsertMailbox(ctx context.Context, accountID string, info MailboxU
 		  delimiter  = excluded.delimiter,
 		  attributes = excluded.attributes
 		RETURNING id, account_id, name, delimiter, attributes,
-		          uid_validity, last_uid, last_sync_at, unread_count`,
+		          uid_validity, last_uid, last_uid_set, last_sync_at, unread_count`,
 		accountID, info.Name, info.Delimiter, string(attrsJSON),
 	)
 	return scanMailbox(row)
@@ -62,7 +65,7 @@ func (db *DB) UpdateUIDValidity(ctx context.Context, mailboxID string, uidValidi
 // filter pass has handled: UIDs cached under the old UIDVALIDITY are void.
 func (db *DB) ResetMailboxUIDs(ctx context.Context, mailboxID string, uidValidity, lastUID int64) error {
 	_, err := db.ExecContext(ctx,
-		`UPDATE mailboxes SET uid_validity = ?, last_uid = ? WHERE id = ?`,
+		`UPDATE mailboxes SET uid_validity = ?, last_uid = ?, last_uid_set = 1 WHERE id = ?`,
 		uidValidity, lastUID, mailboxID,
 	)
 	return err
@@ -72,7 +75,7 @@ func (db *DB) ResetMailboxUIDs(ctx context.Context, mailboxID string, uidValidit
 func (db *DB) ListMailboxes(ctx context.Context, accountID string) ([]Mailbox, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT id, account_id, name, delimiter, attributes,
-		       uid_validity, last_uid, last_sync_at, unread_count
+		       uid_validity, last_uid, last_uid_set, last_sync_at, unread_count
 		FROM mailboxes WHERE account_id = ? ORDER BY name ASC`,
 		accountID,
 	)
@@ -99,7 +102,7 @@ func (db *DB) ListMailboxes(ctx context.Context, accountID string) ([]Mailbox, e
 func (db *DB) GetMailboxByName(ctx context.Context, accountID, name string) (Mailbox, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT id, account_id, name, delimiter, attributes,
-		       uid_validity, last_uid, last_sync_at, unread_count
+		       uid_validity, last_uid, last_uid_set, last_sync_at, unread_count
 		FROM mailboxes WHERE account_id = ? AND name = ?`,
 		accountID, name,
 	)
@@ -114,7 +117,7 @@ func (db *DB) GetMailboxByName(ctx context.Context, accountID, name string) (Mai
 func (db *DB) GetMailboxByID(ctx context.Context, mailboxID string) (Mailbox, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT id, account_id, name, delimiter, attributes,
-		       uid_validity, last_uid, last_sync_at, unread_count
+		       uid_validity, last_uid, last_uid_set, last_sync_at, unread_count
 		FROM mailboxes WHERE id = ?`,
 		mailboxID,
 	)
@@ -131,7 +134,7 @@ func (db *DB) GetMailboxByID(ctx context.Context, mailboxID string) (Mailbox, er
 func (db *DB) ListNotifyMailboxes(ctx context.Context, accountID string, maxCount int) ([]Mailbox, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT m.id, m.account_id, m.name, m.delimiter, m.attributes,
-		       m.uid_validity, m.last_uid, m.last_sync_at, m.unread_count
+		       m.uid_validity, m.last_uid, m.last_uid_set, m.last_sync_at, m.unread_count
 		FROM mailboxes m
 		JOIN accounts a ON a.id = m.account_id
 		JOIN mailbox_notification_prefs p ON p.mailbox_id = m.id AND p.user_id = a.user_id
@@ -156,20 +159,22 @@ func (db *DB) ListNotifyMailboxes(ctx context.Context, accountID string, maxCoun
 	return result, rows.Err()
 }
 
-// GetMailboxByAttribute finds the first mailbox for an account whose attributes
-// contain attr (e.g. `\Sent`). Falls back to searching by name if not found.
+// GetMailboxByAttribute finds the mailbox of an account whose attributes
+// contain attr (e.g. `\Sent`), compared case-insensitively. If several do,
+// an exact-case match wins, then the first by name, so the choice is stable.
 func (db *DB) GetMailboxByAttribute(ctx context.Context, accountID, attr string) (Mailbox, error) {
 	// SQLite JSON_EACH to find attribute in JSON array
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, account_id, name, delimiter, attributes, uid_validity, last_uid, last_sync_at, unread_count
+		SELECT id, account_id, name, delimiter, attributes, uid_validity, last_uid, last_uid_set, last_sync_at, unread_count
 		FROM mailboxes
 		WHERE account_id = ?
 		  AND EXISTS (
 		      SELECT 1 FROM json_each(attributes)
 		      WHERE lower(value) = lower(?)
 		  )
+		ORDER BY EXISTS (SELECT 1 FROM json_each(attributes) WHERE value = ?) DESC, name ASC
 		LIMIT 1`,
-		accountID, attr,
+		accountID, attr, attr,
 	)
 	if err != nil {
 		return Mailbox{}, fmt.Errorf("get mailbox by attr: %w", err)
@@ -191,7 +196,7 @@ func scanMailbox(row *sql.Row) (Mailbox, error) {
 	var lastSyncAt sql.NullTime
 	err := row.Scan(
 		&m.ID, &m.AccountID, &m.Name, &m.Delimiter, &attrsJSON,
-		&m.UIDValidity, &m.LastUID, &lastSyncAt, &m.UnreadCount,
+		&m.UIDValidity, &m.LastUID, &m.LastUIDSet, &lastSyncAt, &m.UnreadCount,
 	)
 	if err != nil {
 		return Mailbox{}, fmt.Errorf("scan mailbox: %w", err)
@@ -211,7 +216,7 @@ func scanMailboxRow(rows *sql.Rows) (Mailbox, error) {
 	var lastSyncAt sql.NullTime
 	err := rows.Scan(
 		&m.ID, &m.AccountID, &m.Name, &m.Delimiter, &attrsJSON,
-		&m.UIDValidity, &m.LastUID, &lastSyncAt, &m.UnreadCount,
+		&m.UIDValidity, &m.LastUID, &m.LastUIDSet, &lastSyncAt, &m.UnreadCount,
 	)
 	if err != nil {
 		return Mailbox{}, fmt.Errorf("scan mailbox row: %w", err)
@@ -233,4 +238,67 @@ func (db *DB) UpdateUnreadCount(ctx context.Context, mailboxID string, count int
 		count, mailboxID,
 	)
 	return err
+}
+
+// DeleteMailboxesExcept removes the account's mailboxes whose name is not in
+// keep (they no longer exist on the server) and returns the removed rows.
+// Notification prefs and filters targeting a removed mailbox go with it (FK
+// cascade). Filters using a removed mailbox as a source lose that condition;
+// one left without any source mailbox is disabled rather than deleted, so
+// the user can pick a new source instead of recreating it.
+func (db *DB) DeleteMailboxesExcept(ctx context.Context, accountID string, keep []string) ([]Mailbox, error) {
+	keepSet := make(map[string]bool, len(keep))
+	for _, name := range keep {
+		keepSet[name] = true
+	}
+	current, err := db.ListMailboxes(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	var removed []Mailbox
+	for _, mb := range current {
+		if !keepSet[mb.Name] {
+			removed = append(removed, mb)
+		}
+	}
+	if len(removed) == 0 {
+		return nil, nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin mailbox delete: %w", err)
+	}
+	defer tx.Rollback()
+	for _, mb := range removed {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM mail_filter_conditions
+			WHERE field = 'mailbox' AND value = ?
+			  AND filter_id IN (SELECT id FROM mail_filters WHERE account_id = ?)`,
+			mb.ID, accountID,
+		); err != nil {
+			return nil, fmt.Errorf("delete filter conditions of mailbox: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM mailboxes WHERE id = ? AND account_id = ?`, mb.ID, accountID,
+		); err != nil {
+			return nil, fmt.Errorf("delete mailbox: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE mail_filters
+		SET enabled = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+		WHERE account_id = ? AND enabled = 1
+		  AND NOT EXISTS (
+		      SELECT 1 FROM mail_filter_conditions c
+		      WHERE c.filter_id = mail_filters.id AND c.field = 'mailbox'
+		  )`,
+		accountID,
+	); err != nil {
+		return nil, fmt.Errorf("disable sourceless filters: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit mailbox delete: %w", err)
+	}
+	return removed, nil
 }

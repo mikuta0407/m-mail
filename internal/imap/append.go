@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/textproto"
+	"slices"
 	"strings"
 	"time"
 
@@ -88,9 +89,11 @@ func headerValue(raw []byte, key string) string {
 var ErrNoSafeExpunge = errors.New("imap: server lacks UIDPLUS; refusing plain EXPUNGE")
 
 // DeleteMessage marks a message as \Deleted and expunges only that message
-// with UID EXPUNGE. Without UIDPLUS the message is left flagged \Deleted and
-// ErrNoSafeExpunge is returned: a plain EXPUNGE would also expunge messages
-// other clients flagged \Deleted without meaning to remove them yet.
+// with UID EXPUNGE. Without UIDPLUS nothing is changed and ErrNoSafeExpunge
+// is returned: a plain EXPUNGE would also expunge messages other clients
+// flagged \Deleted without meaning to remove them yet, and flagging alone
+// would leave a hidden \Deleted copy behind on every call (e.g. each draft
+// autosave).
 // uidValidity, if non-zero, must match the mailbox's.
 func DeleteMessage(ctx context.Context, client *Client, mailboxName string, uid, uidValidity uint32) error {
 	uidSet, err := singleUID(uid)
@@ -98,6 +101,9 @@ func DeleteMessage(ctx context.Context, client *Client, mailboxName string, uid,
 		return err
 	}
 	return client.Do(ctx, func(c *imapclient.Client) error {
+		if !c.Caps().Has(imap.CapUIDPlus) {
+			return ErrNoSafeExpunge
+		}
 		if _, err := selectMailbox(c, mailboxName, false, uidValidity); err != nil {
 			return err
 		}
@@ -108,9 +114,6 @@ func DeleteMessage(ctx context.Context, client *Client, mailboxName string, uid,
 			Flags:  []imap.Flag{imap.FlagDeleted},
 		}, nil).Close(); err != nil {
 			return fmt.Errorf("store deleted: %w", err)
-		}
-		if !c.Caps().Has(imap.CapUIDPlus) {
-			return ErrNoSafeExpunge
 		}
 		if err := c.UIDExpunge(uidSet).Close(); err != nil {
 			return fmt.Errorf("uid expunge: %w", err)
@@ -123,43 +126,127 @@ func DeleteMessage(ctx context.Context, client *Client, mailboxName string, uid,
 // special use such as \Sent or \Drafts.
 var ErrSpecialMailboxNotFound = errors.New("imap: special-use mailbox not found")
 
-// specialMailboxNames are names commonly used for special-use mailboxes by
-// servers without SPECIAL-USE (RFC 6154), compared case-insensitively.
-var specialMailboxNames = map[string][]string{
-	`\Sent`:   {"Sent", "Sent Items", "Sent Messages", "Sent Mail"},
-	`\Drafts`: {"Drafts", "Draft"},
-	`\Trash`:  {"Trash", "Deleted Items", "Deleted Messages", "Bin"},
+// Mailbox roles reported to clients by MailboxRoles.
+const (
+	RoleInbox   = "inbox"
+	RoleDrafts  = "drafts"
+	RoleSent    = "sent"
+	RoleTrash   = "trash"
+	RoleJunk    = "junk"
+	RoleArchive = "archive"
+)
+
+// specialUses lists the special-use mailboxes (RFC 6154) with the names
+// commonly used for them by servers without SPECIAL-USE, compared
+// case-insensitively, in order of preference. The order of the entries
+// decides the role of a mailbox that carries several attributes.
+var specialUses = []struct {
+	role, attr string
+	names      []string
+}{
+	{RoleDrafts, `\Drafts`, []string{"Drafts", "Draft"}},
+	{RoleSent, `\Sent`, []string{"Sent", "Sent Items", "Sent Messages", "Sent Mail"}},
+	{RoleTrash, `\Trash`, []string{"Trash", "Deleted Items", "Deleted Messages", "Bin"}},
+	{RoleJunk, `\Junk`, []string{"Junk", "Spam", "Junk E-mail", "Junk Email"}},
+	{RoleArchive, `\Archive`, []string{"Archive", "Archives"}},
 }
 
 // FindSpecialMailbox returns the name of the account's mailbox for the given
 // special-use attribute (e.g. `\Sent`, `\Drafts`, `\Trash`) from the synced
-// mailbox list: by attribute, else by a well-known name, also below a
-// personal namespace prefix such as "INBOX." ("INBOX.Sent").
+// mailbox list, as chosen by findSpecial.
 func FindSpecialMailbox(ctx context.Context, database *db.DB, accountID, attribute string) (string, error) {
-	if mailbox, err := database.GetMailboxByAttribute(ctx, accountID, attribute); err == nil {
-		return mailbox.Name, nil
-	}
 	mailboxes, err := database.ListMailboxes(ctx, accountID)
 	if err != nil {
 		return "", err
 	}
-	for _, want := range specialMailboxNames[attribute] {
-		for _, mb := range mailboxes {
-			if strings.EqualFold(mb.Name, want) {
-				return mb.Name, nil
+	if mb, ok := findSpecial(mailboxes, attribute); ok {
+		return mb.Name, nil
+	}
+	return "", ErrSpecialMailboxNotFound
+}
+
+// MailboxRoles maps mailbox IDs to their role (RoleInbox, RoleDrafts, ...)
+// using the same resolution as FindSpecialMailbox, so clients show as e.g.
+// Drafts exactly the mailbox the server-side code saves drafts to. Each
+// role goes to at most one mailbox; mailboxes without a role are absent.
+func MailboxRoles(mailboxes []db.Mailbox) map[string]string {
+	roles := make(map[string]string)
+	for _, mb := range sortedByName(mailboxes) {
+		if strings.EqualFold(mb.Name, "INBOX") {
+			roles[mb.ID] = RoleInbox
+			break
+		}
+	}
+	for _, use := range specialUses {
+		if mb, ok := findSpecial(mailboxes, use.attr); ok {
+			if _, taken := roles[mb.ID]; !taken {
+				roles[mb.ID] = use.role
 			}
 		}
-		for _, mb := range mailboxes {
+	}
+	return roles
+}
+
+// findSpecial picks the mailbox for a special-use attribute: one carrying
+// the attribute (an exact-case match first, then by name), else one with a
+// well-known name, also below a personal namespace prefix such as "INBOX."
+// ("INBOX.Sent"). Mailboxes that cannot be selected are never chosen.
+func findSpecial(mailboxes []db.Mailbox, attribute string) (db.Mailbox, bool) {
+	candidates := slices.DeleteFunc(sortedByName(mailboxes), func(mb db.Mailbox) bool { return !selectable(mb) })
+	var foldMatch *db.Mailbox
+	for i, mb := range candidates {
+		for _, a := range mb.Attributes {
+			if a == attribute {
+				return mb, true
+			}
+			if foldMatch == nil && strings.EqualFold(a, attribute) {
+				foldMatch = &candidates[i]
+			}
+		}
+	}
+	if foldMatch != nil {
+		return *foldMatch, true
+	}
+
+	var names []string
+	for _, use := range specialUses {
+		if strings.EqualFold(use.attr, attribute) {
+			names = use.names
+		}
+	}
+	for _, want := range names {
+		for _, mb := range candidates {
+			if strings.EqualFold(mb.Name, want) {
+				return mb, true
+			}
+		}
+		for _, mb := range candidates {
 			if mb.Delimiter == "" {
 				continue
 			}
 			parts := strings.Split(mb.Name, mb.Delimiter)
 			if len(parts) == 2 && strings.EqualFold(parts[0], "INBOX") && strings.EqualFold(parts[1], want) {
-				return mb.Name, nil
+				return mb, true
 			}
 		}
 	}
-	return "", ErrSpecialMailboxNotFound
+	return db.Mailbox{}, false
+}
+
+// selectable reports whether a mailbox can hold messages.
+func selectable(mb db.Mailbox) bool {
+	for _, a := range mb.Attributes {
+		if strings.EqualFold(a, string(imap.MailboxAttrNoSelect)) || strings.EqualFold(a, string(imap.MailboxAttrNonExistent)) {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedByName(mailboxes []db.Mailbox) []db.Mailbox {
+	sorted := slices.Clone(mailboxes)
+	slices.SortStableFunc(sorted, func(a, b db.Mailbox) int { return strings.Compare(a.Name, b.Name) })
+	return sorted
 }
 
 // StoreAndFetchFlags stores flag changes and returns the resulting flag set.

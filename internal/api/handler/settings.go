@@ -1,11 +1,10 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -68,16 +67,18 @@ func (h *SettingsHandler) NotificationUpdate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Update IDLE connections if notify_enabled changed
+	// Update IDLE connections if notify_enabled changed. Both directions
+	// run synchronously (starting a loop needs no network round trip), and
+	// AddIDLEMailbox re-checks the stored setting under the manager lock,
+	// so quick on/off toggles always end with the loop matching the last
+	// stored value.
 	if oldPref.NotifyEnabled != req.NotifyEnabled {
 		mailbox, err := h.db.GetMailboxByID(r.Context(), mailboxID)
 		if err == nil {
 			if req.NotifyEnabled {
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-					defer cancel()
-					h.manager.AddIDLEMailbox(ctx, mailbox.AccountID, mailboxID)
-				}()
+				if err := h.manager.AddIDLEMailbox(r.Context(), mailbox.AccountID, mailboxID); err != nil {
+					slog.Warn("settings: start IDLE failed", "mailbox", mailboxID, "error", err)
+				}
 			} else {
 				h.manager.RemoveIDLEMailbox(mailbox.AccountID, mailboxID)
 			}

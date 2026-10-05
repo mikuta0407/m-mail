@@ -24,6 +24,10 @@ const (
 	// EventMailboxReset tells clients that cached UIDs of a mailbox are no
 	// longer valid (UIDVALIDITY changed) and the mailbox must be refetched.
 	EventMailboxReset EventType = "mailbox.reset"
+	// EventMailboxesChanged tells clients that the mailbox list of an
+	// account changed on the server (mailboxes added, removed or their
+	// attributes changed) and must be refetched.
+	EventMailboxesChanged EventType = "mailboxes.changed"
 )
 
 // Event is a single SSE event.
@@ -47,9 +51,12 @@ type MailMovedData struct {
 	AccountID       string `json:"account_id"`
 	SourceMailboxID string `json:"source_mailbox_id"`
 	TargetMailboxID string `json:"target_mailbox_id"`
-	UID             uint32 `json:"uid"`
-	FilterID        string `json:"filter_id,omitempty"`
-	FilterName      string `json:"filter_name,omitempty"`
+	// UID is the moved message's UID in the source mailbox; 0 for a bulk
+	// move of Count messages (a filter run), whose UIDs are not listed.
+	UID        uint32 `json:"uid"`
+	Count      int    `json:"count,omitempty"`
+	FilterID   string `json:"filter_id,omitempty"`
+	FilterName string `json:"filter_name,omitempty"`
 }
 
 // UnreadCountData is the payload for unread.count events.
@@ -77,6 +84,11 @@ type MailboxResetData struct {
 	AccountID   string `json:"account_id"`
 	MailboxID   string `json:"mailbox_id"`
 	UIDValidity uint32 `json:"uid_validity"`
+}
+
+// MailboxesChangedData is the payload for mailboxes.changed events.
+type MailboxesChangedData struct {
+	AccountID string `json:"account_id"`
 }
 
 // Address is an email address with optional display name.

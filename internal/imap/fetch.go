@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"mime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -75,11 +74,18 @@ func singleUID(uid uint32) (imap.UIDSet, error) {
 	return set, nil
 }
 
+// listCriteria selects the messages list views show: messages flagged
+// \Deleted are on their way out (another client, or a delete on a server
+// without UIDPLUS) and are hidden, from the page and from the total alike.
+func listCriteria() *imap.SearchCriteria {
+	return &imap.SearchCriteria{NotFlag: []imap.Flag{imap.FlagDeleted}}
+}
+
 // FetchHeaders retrieves a paginated list of message headers from a mailbox.
 // sortField: "date" | "from" | "subject" (default "date")
 // sortDir:   "asc"  | "desc"             (default "desc")
 // page is 1-based. Returns the slice of headers, the total message count and
-// the mailbox's UIDVALIDITY.
+// the mailbox's UIDVALIDITY. Messages flagged \Deleted are left out.
 func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page, pageSize int, sortField, sortDir string) ([]MessageHeader, int, uint32, error) {
 	if sortField == "" {
 		sortField = "date"
@@ -93,13 +99,15 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 	var uidValidity uint32
 
 	err := client.Do(ctx, func(c *imapclient.Client) error {
+		headers = nil
 		selectData, err := selectMailbox(c, mailboxName, true, 0)
 		if err != nil {
 			return err
 		}
 		uidValidity = selectData.UIDValidity
 
-		searchData, err := c.UIDSearch(&imap.SearchCriteria{}, nil).Wait()
+		criteria := listCriteria()
+		searchData, err := c.UIDSearch(criteria, nil).Wait()
 		if err != nil {
 			return fmt.Errorf("uid search: %w", err)
 		}
@@ -110,96 +118,93 @@ func FetchHeaders(ctx context.Context, client *Client, mailboxName string, page,
 			return nil
 		}
 
-		var sortedUIDs []imap.UID
-		if sortField == "date" {
-			// UID order ≈ arrival order, so no envelopes are needed.
-			sortedUIDs = make([]imap.UID, len(allUIDs))
-			copy(sortedUIDs, allUIDs)
-			slices.Sort(sortedUIDs)
-			if sortDir == "desc" {
-				slices.Reverse(sortedUIDs) // newest first
-			}
-		} else {
-			sortedUIDs, err = client.sortedUIDsLocked(c, mailboxName, selectData.UIDValidity, allUIDs, sortField, sortDir)
-			if err != nil {
-				return err
-			}
-			// SORT results only include messages present at the time; keep
-			// total consistent with what we paginate over.
-			total = len(sortedUIDs)
+		sortedUIDs, err := client.sortedUIDsLocked(c, mailboxName, selectData.UIDValidity, criteria, allUIDs, true, sortField, sortDir)
+		if err != nil {
+			return err
 		}
+		// SORT results only include messages present at the time; keep
+		// total consistent with what we paginate over.
+		total = len(sortedUIDs)
 
 		// Paginate the sorted UID list
 		start := (page - 1) * pageSize
 		if start >= total {
 			return nil
 		}
-		end := start + pageSize
-		if end > total {
-			end = total
-		}
-		pageUIDs := sortedUIDs[start:end]
-
-		var uidSet imap.UIDSet
-		for _, uid := range pageUIDs {
-			uidSet.AddNum(uid)
-		}
-
-		// Fetch full data for the page
-		msgs, err := c.Fetch(uidSet, &imap.FetchOptions{
-			UID:        true,
-			Flags:      true,
-			Envelope:   true,
-			RFC822Size: true,
-		}).Collect()
-		if err != nil {
-			return fmt.Errorf("uid fetch: %w", err)
-		}
-
-		byUID := make(map[imap.UID]*imapclient.FetchMessageBuffer, len(msgs))
-		for _, m := range msgs {
-			byUID[m.UID] = m
-		}
-
-		for _, uid := range pageUIDs {
-			m, ok := byUID[uid]
-			if !ok {
-				continue
-			}
-			h := MessageHeader{
-				UID:  uint32(m.UID),
-				Size: m.RFC822Size,
-			}
-			if m.Envelope != nil {
-				h.Subject = decodeHeader(m.Envelope.Subject)
-				h.Date = m.Envelope.Date
-				h.From = convertIMAPAddresses(m.Envelope.From)
-				h.To = convertIMAPAddresses(m.Envelope.To)
-			}
-			for _, f := range m.Flags {
-				h.Flags = append(h.Flags, string(f))
-				if f == imap.FlagSeen {
-					h.Seen = true
-				}
-			}
-			if h.Flags == nil {
-				h.Flags = []string{}
-			}
-			if h.From == nil {
-				h.From = []Address{}
-			}
-			if h.To == nil {
-				h.To = []Address{}
-			}
-			headers = append(headers, h)
-		}
-		return nil
+		end := min(start+pageSize, total)
+		headers, err = fetchHeaderPage(c, sortedUIDs[start:end])
+		return err
 	})
 
 	if headers == nil {
 		headers = []MessageHeader{}
 	}
 	return headers, total, uidValidity, err
+}
+
+// fetchHeaderPage fetches list data for uids and returns it in that order.
+// Messages expunged meanwhile are left out.
+func fetchHeaderPage(c *imapclient.Client, uids []imap.UID) ([]MessageHeader, error) {
+	if len(uids) == 0 {
+		return nil, nil
+	}
+	var uidSet imap.UIDSet
+	for _, uid := range uids {
+		uidSet.AddNum(uid)
+	}
+	msgs, err := c.Fetch(uidSet, &imap.FetchOptions{
+		UID:          true,
+		Flags:        true,
+		Envelope:     true,
+		InternalDate: true,
+		RFC822Size:   true,
+	}).Collect()
+	if err != nil {
+		return nil, fmt.Errorf("uid fetch: %w", err)
+	}
+
+	byUID := make(map[imap.UID]*imapclient.FetchMessageBuffer, len(msgs))
+	for _, m := range msgs {
+		byUID[m.UID] = m
+	}
+
+	headers := make([]MessageHeader, 0, len(uids))
+	for _, uid := range uids {
+		m, ok := byUID[uid]
+		if !ok {
+			continue
+		}
+		h := MessageHeader{
+			UID:  uint32(m.UID),
+			Size: m.RFC822Size,
+			Date: m.InternalDate,
+		}
+		if m.Envelope != nil {
+			h.Subject = decodeHeader(m.Envelope.Subject)
+			if !m.Envelope.Date.IsZero() {
+				h.Date = m.Envelope.Date
+			}
+			h.From = convertIMAPAddresses(m.Envelope.From)
+			h.To = convertIMAPAddresses(m.Envelope.To)
+		}
+		for _, f := range m.Flags {
+			h.Flags = append(h.Flags, string(f))
+			if f == imap.FlagSeen {
+				h.Seen = true
+			}
+		}
+		if h.Flags == nil {
+			h.Flags = []string{}
+		}
+		if h.From == nil {
+			h.From = []Address{}
+		}
+		if h.To == nil {
+			h.To = []Address{}
+		}
+		headers = append(headers, h)
+	}
+	return headers, nil
 }
 
 // FetchUnseenCount returns the number of unseen messages in the mailbox.
@@ -294,10 +299,11 @@ func FetchRaw(ctx context.Context, client *Client, mailboxName string, uid, uidV
 }
 
 // MoveMessage moves a message from srcMailbox to dstMailbox using IMAP MOVE
-// (RFC 6851). Without MOVE, go-imap falls back to COPY + STORE \Deleted +
-// UID EXPUNGE by itself. Servers lacking both MOVE and UIDPLUS are refused:
-// that fallback would issue a plain EXPUNGE, which also permanently removes
-// every other message flagged \Deleted (e.g. by another client).
+// (RFC 6851), or without MOVE, COPY + STORE \Deleted + UID EXPUNGE (see
+// MoveMessages). Servers lacking both MOVE and UIDPLUS are refused
+// (ErrNoSafeExpunge): that fallback would need a plain EXPUNGE, which also
+// permanently removes every other message flagged \Deleted (e.g. by
+// another client).
 //
 // uidValidity, if non-zero, must match the source mailbox's.
 func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox string, uid, uidValidity uint32) error {
@@ -305,17 +311,52 @@ func MoveMessage(ctx context.Context, client *Client, srcMailbox, dstMailbox str
 	if err != nil {
 		return err
 	}
-	// DoOnce: the library's COPY fallback is not idempotent.
+	return MoveMessages(ctx, client, srcMailbox, dstMailbox, uidSet, uidValidity)
+}
+
+// MoveMessages is MoveMessage for a set of UIDs, moved with one command.
+//
+// go-imap's own Move fallback pipelines COPY, STORE and EXPUNGE without
+// waiting for COPY's result, so a failed COPY (e.g. the target was deleted,
+// quota exceeded) would still expunge the messages: they would be lost. The
+// fallback here only flags and expunges after COPY succeeded, and expunges
+// exactly uids.
+func MoveMessages(ctx context.Context, client *Client, srcMailbox, dstMailbox string, uids imap.UIDSet, uidValidity uint32) error {
+	if len(uids) == 0 {
+		return nil
+	}
+	if uids.Dynamic() {
+		// A range ending in "*" (UID 0) would also hit the newest message.
+		return ErrMessageNotFound
+	}
+	// DoOnce: the COPY fallback is not idempotent.
 	return client.DoOnce(ctx, func(c *imapclient.Client) error {
-		if caps := c.Caps(); !caps.Has(imap.CapMove) && !caps.Has(imap.CapUIDPlus) {
+		caps := c.Caps()
+		if !caps.Has(imap.CapMove) && !caps.Has(imap.CapUIDPlus) {
 			return ErrNoSafeExpunge
 		}
 		if _, err := selectMailbox(c, srcMailbox, false, uidValidity); err != nil {
 			return err
 		}
 
-		if _, err := c.Move(uidSet, dstMailbox).Wait(); err != nil {
-			return fmt.Errorf("move: %w", err)
+		if caps.Has(imap.CapMove) {
+			if _, err := c.Move(uids, dstMailbox).Wait(); err != nil {
+				return fmt.Errorf("move: %w", err)
+			}
+			return nil
+		}
+		if _, err := c.Copy(uids, dstMailbox).Wait(); err != nil {
+			return fmt.Errorf("copy: %w", err)
+		}
+		if err := c.Store(uids, &imap.StoreFlags{
+			Op:     imap.StoreFlagsAdd,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagDeleted},
+		}, nil).Close(); err != nil {
+			return fmt.Errorf("store deleted after copy: %w", err)
+		}
+		if err := c.UIDExpunge(uids).Close(); err != nil {
+			return fmt.Errorf("uid expunge after copy: %w", err)
 		}
 		return nil
 	})

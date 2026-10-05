@@ -41,7 +41,21 @@ func (h *MailboxHandler) List(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
 	}
-	writeJSON(w, http.StatusOK, mailboxes)
+	roles := imappkg.MailboxRoles(mailboxes)
+	resp := make([]mailboxResponse, len(mailboxes))
+	for i, mb := range mailboxes {
+		resp[i] = mailboxResponse{Mailbox: mb, Role: roles[mb.ID]}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// mailboxResponse is a mailbox as listed to clients.
+type mailboxResponse struct {
+	db.Mailbox
+	// Role is "inbox", "drafts", "sent", "trash", "junk", "archive" or "",
+	// resolved exactly as the server picks e.g. the Drafts mailbox
+	// (imap.MailboxRoles); at most one mailbox per account has each role.
+	Role string `json:"role"`
 }
 
 // POST /api/accounts/:accountID/mailboxes/refresh-unread

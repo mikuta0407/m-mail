@@ -24,21 +24,23 @@ type SearchOptions struct {
 }
 
 // SearchMessages searches a mailbox using IMAP SEARCH and returns matching
-// headers newest-first, the total number of matches and the mailbox's
-// UIDVALIDITY.
+// headers newest-first (by message date, so results of several mailboxes
+// can be merged by date), the total number of matches and the mailbox's
+// UIDVALIDITY. Messages flagged \Deleted are left out, as in list views.
 func SearchMessages(ctx context.Context, client *Client, mailboxName string, crit SearchCriteria, opts SearchOptions) ([]MessageHeader, int, uint32, error) {
 	var headers []MessageHeader
 	var total int
 	var uidValidity uint32
 
 	err := client.Do(ctx, func(c *imapclient.Client) error {
+		headers = nil
 		selectData, err := selectMailbox(c, mailboxName, true, 0)
 		if err != nil {
 			return err
 		}
 		uidValidity = selectData.UIDValidity
 
-		sc := &imap.SearchCriteria{}
+		sc := listCriteria()
 		if crit.Query != "" {
 			sc.Text = []string{crit.Query}
 		}
@@ -69,75 +71,22 @@ func SearchMessages(ctx context.Context, client *Client, mailboxName string, cri
 			return nil
 		}
 
-		// Newest first: reverse UID order (UIDs are approximately date-ordered).
-		reversed := make([]imap.UID, len(allUIDs))
-		for i, uid := range allUIDs {
-			reversed[len(allUIDs)-1-i] = uid
-		}
-
-		start := opts.Offset
-		if start < 0 {
-			start = 0
-		}
-		if start >= len(reversed) {
-			return nil
-		}
-		end := len(reversed)
-		if opts.Limit > 0 && start+opts.Limit < end {
-			end = start + opts.Limit
-		}
-		reversed = reversed[start:end]
-
-		var uidSet imap.UIDSet
-		for _, uid := range reversed {
-			uidSet.AddNum(uid)
-		}
-
-		msgs, err := c.Fetch(uidSet, &imap.FetchOptions{
-			UID:        true,
-			Flags:      true,
-			Envelope:   true,
-			RFC822Size: true,
-		}).Collect()
+		sorted, err := client.sortedUIDsLocked(c, mailboxName, selectData.UIDValidity, sc, allUIDs, false, "date", "desc")
 		if err != nil {
 			return err
 		}
+		total = len(sorted)
 
-		byUID := make(map[imap.UID]*imapclient.FetchMessageBuffer, len(msgs))
-		for _, m := range msgs {
-			byUID[m.UID] = m
+		start := max(opts.Offset, 0)
+		if start >= len(sorted) {
+			return nil
 		}
-
-		for _, uid := range reversed {
-			m, ok := byUID[uid]
-			if !ok {
-				continue
-			}
-			h := MessageHeader{UID: uint32(m.UID), Size: m.RFC822Size}
-			if m.Envelope != nil {
-				h.Subject = decodeHeader(m.Envelope.Subject)
-				h.Date = m.Envelope.Date
-				h.From = convertIMAPAddresses(m.Envelope.From)
-				h.To = convertIMAPAddresses(m.Envelope.To)
-			}
-			for _, f := range m.Flags {
-				h.Flags = append(h.Flags, string(f))
-				if f == imap.FlagSeen {
-					h.Seen = true
-				}
-			}
-			if h.Flags == nil {
-				h.Flags = []string{}
-			}
-			if h.From == nil {
-				h.From = []Address{}
-			}
-			if h.To == nil {
-				h.To = []Address{}
-			}
-			headers = append(headers, h)
+		end := len(sorted)
+		if opts.Limit > 0 && start+opts.Limit < end {
+			end = start + opts.Limit
 		}
-		return nil
+		headers, err = fetchHeaderPage(c, sorted[start:end])
+		return err
 	})
 
 	if headers == nil {

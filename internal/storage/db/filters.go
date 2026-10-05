@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 )
@@ -221,13 +223,23 @@ func (db *DB) DeleteFilter(ctx context.Context, userID, filterID string) error {
 	return nil
 }
 
+// UpdateLastUID records the filter pass position of a mailbox.
 func (db *DB) UpdateLastUID(ctx context.Context, mailboxID string, lastUID int64) error {
-	_, err := db.ExecContext(ctx, `UPDATE mailboxes SET last_uid = ?, last_sync_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?`, lastUID, mailboxID)
+	_, err := db.ExecContext(ctx, `UPDATE mailboxes SET last_uid = ?, last_uid_set = 1, last_sync_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?`, lastUID, mailboxID)
 	return err
 }
 
-func (db *DB) UpdateLastUIDIfZero(ctx context.Context, mailboxID string, lastUID int64) error {
-	_, err := db.ExecContext(ctx, `UPDATE mailboxes SET last_uid = ?, last_sync_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ? AND last_uid = 0`, lastUID, mailboxID)
+// InitializeLastUID sets the filter pass position of a mailbox that has
+// none yet (a set position, even 0, is never moved). uidValidity is stored
+// too if the mailbox's is still unknown.
+func (db *DB) InitializeLastUID(ctx context.Context, mailboxID string, uidValidity, lastUID int64) error {
+	_, err := db.ExecContext(ctx, `
+		UPDATE mailboxes
+		SET last_uid = ?, last_uid_set = 1,
+		    uid_validity = CASE WHEN uid_validity = 0 THEN ? ELSE uid_validity END,
+		    last_sync_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+		WHERE id = ? AND last_uid_set = 0`,
+		lastUID, uidValidity, mailboxID)
 	return err
 }
 
@@ -314,6 +326,65 @@ func insertFilterConditions(ctx context.Context, tx *sql.Tx, filterID string, co
 	for i, c := range conditions {
 		if _, err := stmt.ExecContext(ctx, filterID, c.Field, c.HeaderName, c.Value, i); err != nil {
 			return fmt.Errorf("insert filter condition: %w", err)
+		}
+	}
+	return nil
+}
+
+// FindFilterCycle reports a cycle in the "source mailbox → target mailbox"
+// graph of the enabled filters, which would make them move matching mail
+// back and forth on every pass. It returns the mailbox IDs along the cycle
+// (first ID repeated at the end), or nil. A filter whose target is one of
+// its own sources is no edge: the move is skipped for that source.
+func FindFilterCycle(filters []MailFilter) []string {
+	edges := map[string][]string{}
+	for _, f := range filters {
+		if !f.Enabled {
+			continue
+		}
+		for _, c := range f.Conditions {
+			if c.Field == "mailbox" && c.Value != "" && c.Value != f.TargetMailboxID {
+				edges[c.Value] = append(edges[c.Value], f.TargetMailboxID)
+			}
+		}
+	}
+	nodes := make([]string, 0, len(edges))
+	for n := range edges {
+		nodes = append(nodes, n)
+	}
+	sort.Strings(nodes) // deterministic result
+
+	const (
+		unvisited = iota
+		onStack
+		done
+	)
+	state := map[string]int{}
+	var stack []string
+	var visit func(n string) []string
+	visit = func(n string) []string {
+		state[n] = onStack
+		stack = append(stack, n)
+		for _, next := range edges[n] {
+			switch state[next] {
+			case onStack:
+				i := slices.Index(stack, next)
+				return append(slices.Clone(stack[i:]), next)
+			case unvisited:
+				if cycle := visit(next); cycle != nil {
+					return cycle
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[n] = done
+		return nil
+	}
+	for _, n := range nodes {
+		if state[n] == unvisited {
+			if cycle := visit(n); cycle != nil {
+				return cycle
+			}
 		}
 	}
 	return nil

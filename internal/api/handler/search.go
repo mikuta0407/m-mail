@@ -86,15 +86,21 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s := r.URL.Query().Get("since"); s != "" {
-		if t, err := time.Parse(time.DateOnly, s); err == nil {
-			crit.Since = t
+		t, err := time.Parse(time.DateOnly, s)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "since must be a date (YYYY-MM-DD)", "BAD_REQUEST")
+			return
 		}
+		crit.Since = t
 	}
 	if b := r.URL.Query().Get("before"); b != "" {
-		if t, err := time.Parse(time.DateOnly, b); err == nil {
-			// Add one day so "before 2024-01-10" means up to end of Jan 9
-			crit.Before = t.AddDate(0, 0, 1)
+		t, err := time.Parse(time.DateOnly, b)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "before must be a date (YYYY-MM-DD)", "BAD_REQUEST")
+			return
 		}
+		// Add one day so "before 2024-01-10" includes Jan 10 itself
+		crit.Before = t.AddDate(0, 0, 1)
 	}
 
 	// At least one criterion required

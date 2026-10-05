@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	imap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -14,7 +15,7 @@ import (
 const sortKeyDisplay imapclient.SortKey = "DISPLAY"
 
 // sortCacheEntry caches per-message sort keys for one mailbox so that sorting
-// by from/subject only needs to fetch envelopes of messages not seen before,
+// by date/from/subject without server-side SORT only needs to fetch envelopes of messages not seen before,
 // instead of the whole mailbox on every page load.
 type sortCacheEntry struct {
 	uidValidity uint32
@@ -24,14 +25,20 @@ type sortCacheEntry struct {
 type sortKeys struct {
 	from    string
 	subject string
+	// date is the Date header, or INTERNALDATE if it has none, which is
+	// what SORT DATE (RFC 5256) orders by.
+	date time.Time
 }
 
-// sortedUIDsLocked returns all UIDs of the selected mailbox ordered by
-// sortField ("from" | "subject") and sortDir. It prefers server-side SORT
-// (RFC 5256/5957) and otherwise falls back to the local key cache.
-// Caller must be inside Client.Do.
-func (client *Client) sortedUIDsLocked(c *imapclient.Client, mailboxName string, uidValidity uint32, allUIDs []imap.UID, sortField, sortDir string) ([]imap.UID, error) {
-	if uids, ok := serverSort(c, sortField, sortDir); ok {
+// sortedUIDsLocked returns the UIDs of the selected mailbox matching
+// criteria, ordered by sortField ("date" | "from" | "subject") and sortDir.
+// allUIDs must be the result of UID SEARCH with the same criteria; complete
+// says it lists every message of the mailbox shown in lists, so cache
+// entries of other UIDs are of expunged messages and can be dropped. It
+// prefers server-side SORT (RFC 5256/5957) and otherwise falls back to the
+// local key cache. Caller must be inside Client.Do.
+func (client *Client) sortedUIDsLocked(c *imapclient.Client, mailboxName string, uidValidity uint32, criteria *imap.SearchCriteria, allUIDs []imap.UID, complete bool, sortField, sortDir string) ([]imap.UID, error) {
+	if uids, ok := serverSort(c, criteria, sortField, sortDir); ok {
 		return uids, nil
 	}
 
@@ -53,32 +60,43 @@ func (client *Client) sortedUIDsLocked(c *imapclient.Client, mailboxName string,
 		}
 	}
 	// Forget expunged messages.
-	for uid := range entry.keys {
-		if _, ok := present[uid]; !ok {
-			delete(entry.keys, uid)
+	if complete {
+		for uid := range entry.keys {
+			if _, ok := present[uid]; !ok {
+				delete(entry.keys, uid)
+			}
 		}
 	}
 
 	if len(missing) > 0 {
-		msgs, err := c.Fetch(missing, &imap.FetchOptions{UID: true, Envelope: true}).Collect()
+		msgs, err := c.Fetch(missing, &imap.FetchOptions{UID: true, Envelope: true, InternalDate: true}).Collect()
 		if err != nil {
 			return nil, fmt.Errorf("uid fetch envelopes: %w", err)
 		}
 		for _, m := range msgs {
-			entry.keys[m.UID] = envelopeSortKeys(m.Envelope)
+			k := envelopeSortKeys(m.Envelope)
+			if k.date.IsZero() {
+				k.date = m.InternalDate
+			}
+			entry.keys[m.UID] = k
 		}
 	}
 
-	key := func(uid imap.UID) string {
-		k := entry.keys[uid]
-		if sortField == "from" {
-			return k.from
+	compareKeys := func(a, b imap.UID) int {
+		ka, kb := entry.keys[a], entry.keys[b]
+		switch sortField {
+		case "from":
+			return strings.Compare(ka.from, kb.from)
+		case "subject":
+			return strings.Compare(ka.subject, kb.subject)
+		default:
+			// Equal dates fall back to UID (arrival) order, as SORT does.
+			return cmp.Or(ka.date.Compare(kb.date), cmp.Compare(a, b))
 		}
-		return k.subject
 	}
 	uids := slices.Clone(allUIDs)
 	slices.SortStableFunc(uids, func(a, b imap.UID) int {
-		c := strings.Compare(key(a), key(b))
+		c := compareKeys(a, b)
 		if c == 0 {
 			// Tie-break newest first so equal keys have a stable, useful order.
 			return cmp.Compare(b, a)
@@ -93,13 +111,15 @@ func (client *Client) sortedUIDsLocked(c *imapclient.Client, mailboxName string,
 
 // serverSort uses UID SORT when the server supports the needed sort key.
 // ok is false when the caller should fall back to local sorting.
-func serverSort(c *imapclient.Client, sortField, sortDir string) ([]imap.UID, bool) {
+func serverSort(c *imapclient.Client, criteria *imap.SearchCriteria, sortField, sortDir string) ([]imap.UID, bool) {
 	caps := c.Caps()
 	if !caps.Has(imap.CapSort) {
 		return nil, false
 	}
 	var key imapclient.SortKey
 	switch sortField {
+	case "date":
+		key = imapclient.SortKeyDate
 	case "subject":
 		key = imapclient.SortKeySubject
 	case "from":
@@ -114,7 +134,7 @@ func serverSort(c *imapclient.Client, sortField, sortDir string) ([]imap.UID, bo
 	}
 
 	nums, err := c.UIDSort(&imapclient.SortOptions{
-		SearchCriteria: &imap.SearchCriteria{},
+		SearchCriteria: criteria,
 		SortCriteria: []imapclient.SortCriterion{
 			{Key: key, Reverse: sortDir == "desc"},
 		},
@@ -144,5 +164,6 @@ func envelopeSortKeys(env *imap.Envelope) sortKeys {
 		}
 	}
 	k.subject = strings.ToLower(decodeHeader(env.Subject))
+	k.date = env.Date
 	return k
 }
