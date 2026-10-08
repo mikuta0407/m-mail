@@ -53,7 +53,9 @@ type exportedAccount struct {
 type exportedCondition struct {
 	Field      string `json:"field"`
 	HeaderName string `json:"header_name,omitempty"`
-	Value      string `json:"value"`
+	// Operator is omitted for "contains" (files of older versions).
+	Operator string `json:"operator,omitempty"`
+	Value    string `json:"value"`
 }
 
 type filterImportResult struct {
@@ -124,7 +126,11 @@ func (h *FilterHandler) Export(w http.ResponseWriter, r *http.Request) {
 			if c.Field == "mailbox" {
 				value = mailboxNames[c.Value]
 			}
-			out.Conditions = append(out.Conditions, exportedCondition{Field: c.Field, HeaderName: c.HeaderName, Value: value})
+			operator := c.Operator
+			if operator == db.OperatorContains {
+				operator = ""
+			}
+			out.Conditions = append(out.Conditions, exportedCondition{Field: c.Field, HeaderName: c.HeaderName, Operator: operator, Value: value})
 		}
 		doc.Filters = append(doc.Filters, out)
 	}
@@ -284,7 +290,7 @@ func importFilterParams(f exportedFilter, accountID string, mailboxes []db.Mailb
 			}
 			value = id
 		}
-		req.Conditions = append(req.Conditions, db.FilterCondition{Field: c.Field, HeaderName: c.HeaderName, Value: value})
+		req.Conditions = append(req.Conditions, db.FilterCondition{Field: c.Field, HeaderName: c.HeaderName, Operator: c.Operator, Value: value})
 	}
 	return req, ""
 }
@@ -308,7 +314,7 @@ func sameFilter(f db.MailFilter, req db.FilterParams) bool {
 	}
 	for i, c := range f.Conditions {
 		r := req.Conditions[i]
-		if c.Field != r.Field || c.HeaderName != r.HeaderName || c.Value != r.Value {
+		if c.Field != r.Field || c.HeaderName != r.HeaderName || c.Operator != r.Operator || c.Value != r.Value {
 			return false
 		}
 	}

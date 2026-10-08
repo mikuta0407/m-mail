@@ -20,6 +20,7 @@ import type {
   Account,
   FilterCondition,
   FilterConditionField,
+  FilterConditionOperator,
   FilterMatchMode,
   FilterRequest,
   Mailbox,
@@ -72,9 +73,19 @@ function MissingOption({ value, options }: { value: string; options: Mailbox[] }
   return <option value={value}>{t('(missing folder)')}</option>
 }
 
+/** A header condition that tests only whether the header is there (no value). */
+function hasOnlyName(condition: FilterCondition): boolean {
+  return condition.field === 'header' && (condition.operator === 'exists' || condition.operator === 'not_exists')
+}
+
 function conditionSummary(condition: FilterCondition, mailboxNameByID: Map<string, string>): string {
   if (condition.field === 'mailbox') return t('Mailbox is {name}', { name: mailboxName(condition.value, mailboxNameByID) })
-  if (condition.field === 'header') return t('{field} contains {value}', { field: condition.header_name || t('Header'), value: condition.value })
+  if (condition.field === 'header') {
+    const header = condition.header_name || t('Header')
+    if (condition.operator === 'exists') return t('Has header {name}', { name: header })
+    if (condition.operator === 'not_exists') return t('Has no header {name}', { name: header })
+    return t('{field} contains {value}', { field: header, value: condition.value })
+  }
   const option = CONDITION_FIELD_OPTIONS.find((o) => o.value === condition.field)
   const label = option ? t(option.label) : condition.field
   return t('{field} contains {value}', { field: label, value: condition.value })
@@ -158,7 +169,8 @@ function FilterDialog({
         conditions: conditions.map((condition, index) => ({
           field: condition.field,
           header_name: condition.field === 'header' ? condition.header_name ?? '' : '',
-          value: condition.value,
+          operator: condition.field === 'header' ? condition.operator ?? 'contains' : 'contains',
+          value: condition.field === 'header' && hasOnlyName(condition) ? '' : condition.value,
           sort_order: index,
         })),
       }
@@ -184,6 +196,7 @@ function FilterDialog({
       const next = { ...condition, ...patch }
       if (patch.field) {
         next.header_name = patch.field === 'header' ? condition.header_name ?? '' : ''
+        next.operator = 'contains'
         next.value = patch.field === 'mailbox' ? accountMailboxes[0]?.id ?? '' : ''
       }
       return next
@@ -272,12 +285,24 @@ function FilterDialog({
                     ))}
                   </select>
                   {condition.field === 'header' && (
-                    <TextField.Root
-                      value={condition.header_name ?? ''}
-                      onChange={(e) => updateCondition(index, { header_name: e.target.value })}
-                      placeholder={t('Header name')}
-                      style={{ width: 150 }}
-                    />
+                    <>
+                      <TextField.Root
+                        value={condition.header_name ?? ''}
+                        onChange={(e) => updateCondition(index, { header_name: e.target.value })}
+                        placeholder={t('Header name')}
+                        style={{ width: 150 }}
+                      />
+                      <select
+                        value={condition.operator ?? 'contains'}
+                        onChange={(e) => updateCondition(index, { operator: e.target.value as FilterConditionOperator })}
+                        style={selectStyle}
+                        aria-label={t('How the header is tested')}
+                      >
+                        <option value="contains">{t('contains')}</option>
+                        <option value="exists">{t('exists')}</option>
+                        <option value="not_exists">{t('does not exist')}</option>
+                      </select>
+                    </>
                   )}
                   {condition.field === 'mailbox' ? (
                     <select
@@ -294,6 +319,8 @@ function FilterDialog({
                         <option key={mailbox.id} value={mailbox.id}>{mailbox.name}</option>
                       ))}
                     </select>
+                  ) : hasOnlyName(condition) ? (
+                    <Box style={{ flex: '1 1 180px' }} />
                   ) : (
                     <TextField.Root
                       value={condition.value}

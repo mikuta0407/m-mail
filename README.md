@@ -268,7 +268,7 @@ For the current MVP these remain local preferences rather than server-side setti
 
 - Filters are configured on the Filters page (sidebar) and can be enabled or disabled individually.
 - Each filter has one or more source mailbox conditions, one target mailbox, and up to 64 total conditions.
-- Conditions can match `from`, `to`, `Subject`, arbitrary header name/value pairs, and source mailboxes.
+- Conditions can match `from`, `to`, `Subject`, arbitrary header name/value pairs, and source mailboxes. A header condition can also test only whether the header is present or absent, whatever its value.
 - A filter can require all non-mailbox conditions to match, or any non-mailbox condition to match.
 - Filters are tried from top to bottom in the order shown on the Filters page; the first enabled filter that matches moves the message and later ones are not tried for it. Reorder them by dragging the ⠿ handle or with the ↑ / ↓ buttons (`PUT /api/filters/order`); new and imported filters are added at the end.
 - The `to` condition matches the To header only (not Cc).
@@ -325,7 +325,7 @@ A filter file can also be written by hand. Exporting an existing filter gives a 
 - `name` and `target_mailbox` are required. `enabled` defaults to `false`, `match_mode` (`"all"` = AND, `"any"` = OR over the non-mailbox conditions) to `"all"`.
 - `account` is `{"email_address": ...}` or `{"username": ..., "imap_host": ...}`. It may be omitted when all filters are imported into an account chosen in the import dialog.
 - Folders (`target_mailbox`, `mailbox` conditions) are full folder names with the server's delimiter (`Lists/Go` or `Lists.Go`); `INBOX` is case-insensitive.
-- `conditions`: 1 to 64, at least one `mailbox` condition (a source folder; several are all watched). `field` is one of `mailbox`, `from`, `to`, `subject`, `header` (with `header_name`). `value` must not be empty. Non-mailbox conditions match case-insensitive substrings: `from` / `to` match the display name or address (`to` checks only the To header, not Cc), `header` matches the value of the named header.
+- `conditions`: 1 to 64, at least one `mailbox` condition (a source folder; several are all watched). `field` is one of `mailbox`, `from`, `to`, `subject`, `header` (with `header_name`). `value` must not be empty. Non-mailbox conditions match case-insensitive substrings: `from` / `to` match the display name or address (`to` checks only the To header, not Cc), `header` matches the value of the named header. A `header` condition with `"operator": "exists"` or `"not_exists"` matches when the header is present / absent and needs no `value`; without `operator` (or with `"contains"`) it matches the value. Example: `{ "field": "header", "header_name": "List-Id", "operator": "exists" }`.
 
 ## Non-Goals For The Current MVP
 

@@ -172,3 +172,48 @@ func TestReorderFilters(t *testing.T) {
 		t.Fatalf("order changed by a rejected reorder: %s", names(all))
 	}
 }
+
+func TestFilterConditionOperators(t *testing.T) {
+	ctx := context.Background()
+	database := openTestDB(t)
+	userID, accountID := createMailboxTestAccount(t, database)
+	source, err := database.UpsertMailbox(ctx, accountID, storagedb.MailboxUpsertParams{Name: "INBOX", Delimiter: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := database.UpsertMailbox(ctx, accountID, storagedb.MailboxUpsertParams{Name: "Lists", Delimiter: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := func(conditions ...storagedb.FilterCondition) storagedb.FilterParams {
+		return storagedb.FilterParams{
+			AccountID: accountID, Name: "lists", TargetMailboxID: target.ID,
+			Conditions: append([]storagedb.FilterCondition{{Field: "mailbox", Value: source.ID}}, conditions...),
+		}
+	}
+
+	f, err := database.CreateFilter(ctx, userID, params(
+		storagedb.FilterCondition{Field: "header", HeaderName: "List-Id", Operator: "EXISTS", Value: "ignored"},
+		storagedb.FilterCondition{Field: "header", HeaderName: "X-Spam", Operator: "not_exists"},
+		storagedb.FilterCondition{Field: "subject", Value: "news"},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := f.Conditions
+	if got[0].Operator != storagedb.OperatorContains || got[1].Operator != storagedb.OperatorExists || got[1].Value != "" ||
+		got[2].Operator != storagedb.OperatorNotExists || got[3].Operator != storagedb.OperatorContains || got[3].Value != "news" {
+		t.Fatalf("stored conditions: %+v", got)
+	}
+
+	for _, bad := range []storagedb.FilterCondition{
+		{Field: "subject", Operator: storagedb.OperatorExists},
+		{Field: "header", HeaderName: "X-A", Operator: "matches", Value: "x"},
+		{Field: "header", Operator: storagedb.OperatorExists},      // no header name
+		{Field: "header", HeaderName: "X-A", Operator: "contains"}, // no value
+	} {
+		if _, err := database.CreateFilter(ctx, userID, params(bad)); err == nil {
+			t.Fatalf("CreateFilter accepted %+v", bad)
+		}
+	}
+}

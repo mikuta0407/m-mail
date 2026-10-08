@@ -823,6 +823,12 @@ func matchesCondition(sourceMailboxID string, candidate FilterCandidate, conditi
 		return containsFold(candidate.Subject, condition.Value)
 	case "header":
 		values := candidate.Headers.Values(condition.HeaderName)
+		switch condition.Operator {
+		case db.OperatorExists:
+			return len(values) > 0
+		case db.OperatorNotExists:
+			return len(values) == 0
+		}
 		for _, value := range values {
 			if containsFold(decodeHeader(value), condition.Value) {
 				return true

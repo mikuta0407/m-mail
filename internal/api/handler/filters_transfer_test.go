@@ -50,6 +50,7 @@ func TestFilterExportImport(t *testing.T) {
 			{Field: "mailbox", Value: inbox1.ID},
 			{Field: "header", HeaderName: "List-Id", Value: "golang-nuts.googlegroups.com"},
 			{Field: "from", Value: "golang"},
+			{Field: "header", HeaderName: "List-Unsubscribe", Operator: storagedb.OperatorExists},
 		},
 	})
 	if err != nil {
@@ -92,7 +93,7 @@ func TestFilterExportImport(t *testing.T) {
 		t.Fatalf("export: %d %s", rec.Code, rec.Body)
 	}
 	exported := rec.Body.String()
-	for _, want := range []string{`"format":"m-mail-filters"`, `"target_mailbox":"Lists/Go"`, `"value":"INBOX"`, `"email_address":"one@example.com"`} {
+	for _, want := range []string{`"format":"m-mail-filters"`, `"target_mailbox":"Lists/Go"`, `"value":"INBOX"`, `"email_address":"one@example.com"`, `"operator":"exists"`} {
 		if !strings.Contains(exported, want) {
 			t.Fatalf("export lacks %s: %s", want, exported)
 		}
@@ -115,7 +116,8 @@ func TestFilterExportImport(t *testing.T) {
 	}
 	got := res.Imported[0]
 	if got.AccountID != acc1.ID || got.TargetMailboxID != lists1.ID || !got.Enabled || got.MatchMode != "any" ||
-		len(got.Conditions) != 3 || got.Conditions[0].Value != inbox1.ID || got.Conditions[1].HeaderName != "List-Id" {
+		len(got.Conditions) != 4 || got.Conditions[0].Value != inbox1.ID || got.Conditions[1].HeaderName != "List-Id" ||
+		got.Conditions[1].Operator != storagedb.OperatorContains || got.Conditions[3].Operator != storagedb.OperatorExists {
 		t.Fatalf("imported filter: %+v", got)
 	}
 

@@ -33,9 +33,20 @@ type FilterCondition struct {
 	FilterID   string `json:"filter_id,omitempty"`
 	Field      string `json:"field"`
 	HeaderName string `json:"header_name,omitempty"`
-	Value      string `json:"value"`
-	SortOrder  int    `json:"sort_order"`
+	// Operator is how the condition matches: OperatorContains (default),
+	// or for header conditions OperatorExists / OperatorNotExists, which
+	// test only whether the header is there (Value is then "").
+	Operator  string `json:"operator"`
+	Value     string `json:"value"`
+	SortOrder int    `json:"sort_order"`
 }
+
+// Filter condition operators.
+const (
+	OperatorContains  = "contains"
+	OperatorExists    = "exists"
+	OperatorNotExists = "not_exists"
+)
 
 type FilterParams struct {
 	AccountID       string            `json:"account_id"`
@@ -58,7 +69,14 @@ func (p *FilterParams) Normalize() {
 	for i := range p.Conditions {
 		p.Conditions[i].Field = strings.TrimSpace(strings.ToLower(p.Conditions[i].Field))
 		p.Conditions[i].HeaderName = strings.TrimSpace(p.Conditions[i].HeaderName)
+		p.Conditions[i].Operator = strings.TrimSpace(strings.ToLower(p.Conditions[i].Operator))
+		if p.Conditions[i].Operator == "" {
+			p.Conditions[i].Operator = OperatorContains
+		}
 		p.Conditions[i].Value = strings.TrimSpace(p.Conditions[i].Value)
+		if p.Conditions[i].Operator != OperatorContains {
+			p.Conditions[i].Value = ""
+		}
 		p.Conditions[i].SortOrder = i
 	}
 }
@@ -85,8 +103,17 @@ func (p FilterParams) Validate() error {
 
 	hasMailboxCondition := false
 	for _, c := range p.Conditions {
-		if c.Value == "" {
-			return fmt.Errorf("condition value is required")
+		switch c.Operator {
+		case OperatorContains:
+			if c.Value == "" {
+				return fmt.Errorf("condition value is required")
+			}
+		case OperatorExists, OperatorNotExists:
+			if c.Field != "header" {
+				return fmt.Errorf("operator %s is only supported for header conditions", c.Operator)
+			}
+		default:
+			return fmt.Errorf("unsupported condition operator: %s", c.Operator)
 		}
 		switch c.Field {
 		case "from", "to", "subject":
@@ -406,7 +433,7 @@ func (db *DB) listFilters(ctx context.Context, where string, args ...any) ([]Mai
 
 func (db *DB) listFilterConditions(ctx context.Context, filterID string) ([]FilterCondition, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, filter_id, field, header_name, value, sort_order
+		SELECT id, filter_id, field, header_name, operator, value, sort_order
 		FROM mail_filter_conditions
 		WHERE filter_id = ?
 		ORDER BY sort_order ASC, id ASC`,
@@ -420,7 +447,7 @@ func (db *DB) listFilterConditions(ctx context.Context, filterID string) ([]Filt
 	var conditions []FilterCondition
 	for rows.Next() {
 		var c FilterCondition
-		if err := rows.Scan(&c.ID, &c.FilterID, &c.Field, &c.HeaderName, &c.Value, &c.SortOrder); err != nil {
+		if err := rows.Scan(&c.ID, &c.FilterID, &c.Field, &c.HeaderName, &c.Operator, &c.Value, &c.SortOrder); err != nil {
 			return nil, fmt.Errorf("scan filter condition: %w", err)
 		}
 		conditions = append(conditions, c)
@@ -433,8 +460,8 @@ func (db *DB) listFilterConditions(ctx context.Context, filterID string) ([]Filt
 
 func insertFilterConditions(ctx context.Context, tx *sql.Tx, filterID string, conditions []FilterCondition) error {
 	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO mail_filter_conditions (filter_id, field, header_name, value, sort_order)
-		VALUES (?, ?, ?, ?, ?)`,
+		INSERT INTO mail_filter_conditions (filter_id, field, header_name, operator, value, sort_order)
+		VALUES (?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
 		return fmt.Errorf("prepare filter conditions: %w", err)
@@ -442,7 +469,7 @@ func insertFilterConditions(ctx context.Context, tx *sql.Tx, filterID string, co
 	defer stmt.Close()
 
 	for i, c := range conditions {
-		if _, err := stmt.ExecContext(ctx, filterID, c.Field, c.HeaderName, c.Value, i); err != nil {
+		if _, err := stmt.ExecContext(ctx, filterID, c.Field, c.HeaderName, c.Operator, c.Value, i); err != nil {
 			return fmt.Errorf("insert filter condition: %w", err)
 		}
 	}

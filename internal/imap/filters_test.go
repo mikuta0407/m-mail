@@ -86,3 +86,34 @@ func TestMatchesFilterAnyDoesNotMatchOnlyMailboxCondition(t *testing.T) {
 		t.Fatal("MatchesFilter returned true using only the mailbox scope")
 	}
 }
+
+// exists / not_exists test only whether the header is there, whatever its
+// value (also empty) and the case of its name.
+func TestMatchesFilterHeaderExists(t *testing.T) {
+	withList := FilterCandidate{Headers: parseHeader([]byte("List-Id: <go.example.com>\r\nX-Empty:\r\nSubject: hi\r\n\r\n"))}
+	without := FilterCandidate{Subject: "hi", Headers: parseHeader([]byte("Subject: hi\r\n\r\n"))}
+	filter := func(mode string, conditions ...db.FilterCondition) db.MailFilter {
+		return db.MailFilter{MatchMode: mode, Conditions: append([]db.FilterCondition{{Field: "mailbox", Value: "inbox-id"}}, conditions...)}
+	}
+	cases := []struct {
+		name      string
+		candidate FilterCandidate
+		filter    db.MailFilter
+		want      bool
+	}{
+		{"exists, present", withList, filter("all", db.FilterCondition{Field: "header", HeaderName: "list-id", Operator: db.OperatorExists}), true},
+		{"exists, absent", without, filter("all", db.FilterCondition{Field: "header", HeaderName: "List-Id", Operator: db.OperatorExists}), false},
+		{"exists, empty value", withList, filter("all", db.FilterCondition{Field: "header", HeaderName: "X-Empty", Operator: db.OperatorExists}), true},
+		{"not_exists, present", withList, filter("all", db.FilterCondition{Field: "header", HeaderName: "List-Id", Operator: db.OperatorNotExists}), false},
+		{"not_exists, absent", without, filter("all", db.FilterCondition{Field: "header", HeaderName: "List-Id", Operator: db.OperatorNotExists}), true},
+		{"contains still matches values", withList, filter("all", db.FilterCondition{Field: "header", HeaderName: "List-Id", Operator: db.OperatorContains, Value: "GO.example"}), true},
+		{"any: absent header or subject", without, filter("any",
+			db.FilterCondition{Field: "header", HeaderName: "List-Id", Operator: db.OperatorExists},
+			db.FilterCondition{Field: "subject", Value: "hi"}), true},
+	}
+	for _, c := range cases {
+		if got := MatchesFilter("inbox-id", c.candidate, c.filter); got != c.want {
+			t.Errorf("%s: MatchesFilter = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

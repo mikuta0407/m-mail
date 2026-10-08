@@ -155,4 +155,10 @@ export const settings: Record<string, string> = {
   'Run all enabled filters?': '有効なフィルタをすべて実行しますか？',
   'The {n} enabled filters are applied to all existing messages in their source folders, one after another from the top of the list. This may take a while; the result is shown when all are done.':
     '有効な {n} 件のフィルタを、一覧の上から順に、それぞれの移動元フォルダ内の既存のメールすべてに適用します。時間がかかることがあります。すべて完了すると結果が表示されます。',
+  'Has header {name}': 'ヘッダー {name} がある',
+  'Has no header {name}': 'ヘッダー {name} がない',
+  'How the header is tested': 'ヘッダーの判定方法',
+  'contains': 'を含む',
+  'exists': 'がある',
+  'does not exist': 'がない',
 }

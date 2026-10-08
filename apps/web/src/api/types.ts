@@ -207,10 +207,19 @@ export interface NotificationPref {
 export type FilterMatchMode = 'all' | 'any'
 export type FilterConditionField = 'from' | 'to' | 'subject' | 'header' | 'mailbox'
 
+/**
+ * How a condition matches: the value is a substring of the field
+ * ('contains'), or, for header conditions only, the header is present /
+ * absent ('exists' / 'not_exists'; value is then '').
+ */
+export type FilterConditionOperator = 'contains' | 'exists' | 'not_exists'
+
 export interface FilterCondition {
   id?: string
   field: FilterConditionField
   header_name?: string
+  /** Missing from older servers: 'contains'. */
+  operator?: FilterConditionOperator
   value: string
   sort_order: number
 }
