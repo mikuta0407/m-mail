@@ -156,6 +156,8 @@ function FilterDialog({
   const isMissing = (id: string) => !loadingMailboxes && !!id && !accountMailboxes.some((m) => m.id === id)
   const targetMissing = isMissing(targetMailboxID)
   const conditionMissing = conditions.some((c) => c.field === 'mailbox' && isMissing(c.value))
+  // The server requires a source folder: filters only watch those folders.
+  const noSourceFolder = !conditions.some((c) => c.field === 'mailbox')
 
   const saveMutation = useMutation({
     mutationFn: () => {
@@ -343,6 +345,11 @@ function FilterDialog({
           {conditionMissing && (
             <Text size="2" color="red">{t('A Mailbox condition refers to a folder that no longer exists.')}</Text>
           )}
+          {noSourceFolder && (
+            <Text size="2" color="red">
+              {t('Add at least one Mailbox condition: the filter only applies to mail in the folders chosen there.')}
+            </Text>
+          )}
           {loadingMailboxes ? (
             <Text size="2" color="gray">{t('Loading folders…')}</Text>
           ) : accountMailboxes.length === 0 && (
@@ -355,7 +362,7 @@ function FilterDialog({
             <Button
               onClick={() => saveMutation.mutate()}
               loading={saveMutation.isPending}
-              disabled={accountMailboxes.length === 0 || !targetMailboxID || targetMissing || conditionMissing}
+              disabled={accountMailboxes.length === 0 || !targetMailboxID || targetMissing || conditionMissing || noSourceFolder}
             >
               {t('Save')}
             </Button>

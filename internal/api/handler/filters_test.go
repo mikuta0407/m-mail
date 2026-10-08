@@ -73,8 +73,19 @@ func TestFilterCreate_RejectsUselessSources(t *testing.T) {
 	if status, code := create(inbox.ID, target.ID); status != http.StatusCreated {
 		t.Fatalf("valid filter: %d %s", status, code)
 	}
-	if filters, _ := db.ListFilters(ctx, user); len(filters) != 1 {
-		t.Fatalf("stored %d filters, want 1", len(filters))
+	// A header presence condition next to the source folder, as the UI
+	// sends it (operator set, value "").
+	body := fmt.Sprintf(`{"account_id":%q,"name":"lists","enabled":true,"match_mode":"all","target_mailbox_id":%q,"conditions":[`+
+		`{"field":"mailbox","operator":"contains","value":%q},{"field":"header","header_name":"List-Id","operator":"exists","value":""}]}`,
+		acc.ID, target.ID, inbox.ID)
+	req := withCookies(httptest.NewRequest(http.MethodPost, "/api/filters", strings.NewReader(body)), sessionCookies(t, sessions, user, 0))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("header exists filter: %d %s", rec.Code, rec.Body)
+	}
+	if filters, _ := db.ListFilters(ctx, user); len(filters) != 2 {
+		t.Fatalf("stored %d filters, want 2", len(filters))
 	}
 }
 

@@ -161,4 +161,5 @@ export const settings: Record<string, string> = {
   'contains': 'を含む',
   'exists': 'がある',
   'does not exist': 'がない',
+  'Add at least one Mailbox condition: the filter only applies to mail in the folders chosen there.': '「フォルダ」の条件を1つ以上追加してください。フィルタはそこで選んだフォルダのメールにだけ適用されます。',
 }
