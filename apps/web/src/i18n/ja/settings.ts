@@ -11,7 +11,6 @@ export const settings: Record<string, string> = {
   'Set as default': '既定にする',
 
   // Filter dialog
-  'Mailbox': 'フォルダ',
   'From': '差出人',
   'To header': '宛先 (To ヘッダー)',
   'Subject': '件名',
@@ -37,8 +36,6 @@ export const settings: Record<string, string> = {
   'Add Condition': '条件を追加',
   'Header name': 'ヘッダー名',
   'Contains': '含む文字列',
-  '{n}/{max} conditions': '条件 {n}/{max}',
-  'A Mailbox condition refers to a folder that no longer exists.': 'フォルダ条件に、存在しないフォルダが指定されています。',
   'Loading folders…': 'フォルダを読み込み中…',
   'No mailboxes are available for this account.': 'このアカウントには利用できるフォルダがありません。',
 
@@ -161,5 +158,13 @@ export const settings: Record<string, string> = {
   'contains': 'を含む',
   'exists': 'がある',
   'does not exist': 'がない',
-  'Add at least one Mailbox condition: the filter only applies to mail in the folders chosen there.': '「フォルダ」の条件を1つ以上追加してください。フィルタはそこで選んだフォルダのメールにだけ適用されます。',
+  'Source folders': '対象フォルダ',
+  'The filter applies to mail in these folders.': 'これらのフォルダのメールにフィルタを適用します。',
+  'Source folder': '対象フォルダ',
+  'Add folder': 'フォルダを追加',
+  'Remove folder': 'フォルダを外す',
+  'Remove condition': '条件を削除',
+  'A source folder no longer exists. Choose another one.': '対象フォルダの一つがもう存在しません。別のフォルダを選んでください。',
+  'No conditions: every message in the source folders is moved.': '条件なし: 対象フォルダのメールはすべて移動されます。',
+  '{n}/{max} conditions (folders included)': '条件 {n}/{max}(対象フォルダを含む)',
 }

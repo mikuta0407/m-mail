@@ -35,8 +35,9 @@ import { filterRunMessage, finishFilterRun, startFilterRun, useRunningFilters } 
 
 const MAX_FILTER_CONDITIONS = 64
 
+// Fields of the conditions list; the source folders (mailbox conditions)
+// are edited apart.
 const CONDITION_FIELD_OPTIONS: { value: FilterConditionField; label: string }[] = [
-  { value: 'mailbox', label: 'Mailbox' },
   { value: 'from', label: 'From' },
   // Only the To header (not Cc / Bcc).
   { value: 'to', label: 'To header' },
@@ -57,8 +58,14 @@ function mailboxName(mailboxID: string, mailboxNameByID: Map<string, string>): s
   return mailboxNameByID.get(mailboxID) ?? mailboxID
 }
 
-function defaultMailboxCondition(mailboxes: Mailbox[]): FilterCondition {
-  return { field: 'mailbox', value: mailboxes[0]?.id ?? '', sort_order: 0 }
+/** Source folder of a new filter: INBOX, else the first folder ('' = none yet). */
+function defaultSourceID(mailboxes: Mailbox[]): string {
+  return (mailboxes.find((m) => m.name.toUpperCase() === 'INBOX') ?? mailboxes[0])?.id ?? ''
+}
+
+/** Target of a new filter: the first folder that is not its source. */
+function defaultTargetID(mailboxes: Mailbox[], sourceID: string): string {
+  return (mailboxes.find((m) => m.id !== sourceID) ?? mailboxes[0])?.id ?? ''
 }
 
 /** Folders a filter can watch or move to (\Noselect nodes hold no mail). */
@@ -128,39 +135,50 @@ function FilterDialog({
   const [name, setName] = useState(filter?.name ?? '')
   const [enabled, setEnabled] = useState(filter?.enabled ?? true)
   const [accountID, setAccountID] = useState(initialAccountID)
-  const [targetMailboxID, setTargetMailboxID] = useState(filter?.target_mailbox_id ?? initialMailboxes[0]?.id ?? '')
+  // The source folders (the filter's mailbox conditions) are edited apart
+  // from the other conditions: at least one is required.
+  const [sources, setSources] = useState<string[]>(() => {
+    const ids = filter?.conditions.filter((c) => c.field === 'mailbox').map((c) => c.value) ?? []
+    return ids.length > 0 ? ids : [defaultSourceID(initialMailboxes)]
+  })
+  const [targetMailboxID, setTargetMailboxID] = useState(
+    filter?.target_mailbox_id ?? defaultTargetID(initialMailboxes, sources[0]),
+  )
   const [matchMode, setMatchMode] = useState<FilterMatchMode>(filter?.match_mode ?? 'all')
   const [conditions, setConditions] = useState<FilterCondition[]>(
-    filter?.conditions?.length ? filter.conditions : [defaultMailboxCondition(initialMailboxes)],
+    () => filter?.conditions.filter((c) => c.field !== 'mailbox') ?? [],
   )
   const [error, setError] = useState<string | null>(null)
 
   const accountMailboxes = filterMailboxes(mailboxesByAccount.get(accountID) ?? [])
   const loadingMailboxes = mailboxesLoading.has(accountID)
 
-  // Opened before the folders loaded: the empty target / mailbox-condition
-  // values would show the first option while saving ''. Fill them in once
-  // the folders are known (adjusted during render).
+  // Opened before the folders loaded: the empty target / source values
+  // would show the first option while saving ''. Fill them in once the
+  // folders are known (adjusted during render).
   // An existing filter has no target only when its folder was removed on
   // the server (the filter was disabled): make the user choose a new one.
   const targetCleared = !!filter && filter.target_mailbox_id === '' && targetMailboxID === ''
-  const firstMailboxID = accountMailboxes[0]?.id ?? ''
-  if (firstMailboxID && targetMailboxID === '' && !targetCleared) {
-    setTargetMailboxID(firstMailboxID)
+  if (accountMailboxes.length > 0 && sources.includes('')) {
+    const fallback = defaultSourceID(accountMailboxes)
+    setSources(sources.map((id) => id || fallback))
   }
-  if (firstMailboxID && conditions.some((c) => c.field === 'mailbox' && c.value === '')) {
-    setConditions(conditions.map((c) => (c.field === 'mailbox' && c.value === '' ? { ...c, value: firstMailboxID } : c)))
+  if (accountMailboxes.length > 0 && targetMailboxID === '' && !targetCleared) {
+    setTargetMailboxID(defaultTargetID(accountMailboxes, sources[0] || defaultSourceID(accountMailboxes)))
   }
 
   // A value that isn't among the folders (deleted / renamed folder).
   const isMissing = (id: string) => !loadingMailboxes && !!id && !accountMailboxes.some((m) => m.id === id)
   const targetMissing = isMissing(targetMailboxID)
-  const conditionMissing = conditions.some((c) => c.field === 'mailbox' && isMissing(c.value))
-  // The server requires a source folder: filters only watch those folders.
-  const noSourceFolder = !conditions.some((c) => c.field === 'mailbox')
+  const sourceMissing = sources.some(isMissing)
+  const total = sources.length + conditions.length
 
   const saveMutation = useMutation({
     mutationFn: () => {
+      const all: FilterCondition[] = [
+        ...sources.map((id) => ({ field: 'mailbox' as const, value: id, sort_order: 0 })),
+        ...conditions,
+      ]
       const payload: FilterRequest = {
         account_id: accountID,
         name,
@@ -168,7 +186,7 @@ function FilterDialog({
         match_mode: matchMode,
         target_mailbox_id: targetMailboxID,
         sort_order: filter?.sort_order ?? 0,
-        conditions: conditions.map((condition, index) => ({
+        conditions: all.map((condition, index) => ({
           field: condition.field,
           header_name: condition.field === 'header' ? condition.header_name ?? '' : '',
           operator: condition.field === 'header' ? condition.operator ?? 'contains' : 'contains',
@@ -187,9 +205,25 @@ function FilterDialog({
 
   function handleAccountChange(nextAccountID: string) {
     const nextMailboxes = filterMailboxes(mailboxesByAccount.get(nextAccountID) ?? [])
+    const source = defaultSourceID(nextMailboxes)
     setAccountID(nextAccountID)
-    setTargetMailboxID(nextMailboxes[0]?.id ?? '')
-    setConditions([defaultMailboxCondition(nextMailboxes)])
+    setSources([source])
+    setTargetMailboxID(defaultTargetID(nextMailboxes, source))
+  }
+
+  function updateSource(index: number, id: string) {
+    setSources((prev) => prev.map((s, i) => (i === index ? id : s)))
+  }
+
+  function addSource() {
+    if (total >= MAX_FILTER_CONDITIONS) return
+    // The first folder not watched yet.
+    const next = accountMailboxes.find((m) => !sources.includes(m.id))
+    if (next) setSources((prev) => [...prev, next.id])
+  }
+
+  function removeSource(index: number) {
+    setSources((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev))
   }
 
   function updateCondition(index: number, patch: Partial<FilterCondition>) {
@@ -199,14 +233,14 @@ function FilterDialog({
       if (patch.field) {
         next.header_name = patch.field === 'header' ? condition.header_name ?? '' : ''
         next.operator = 'contains'
-        next.value = patch.field === 'mailbox' ? accountMailboxes[0]?.id ?? '' : ''
+        next.value = ''
       }
       return next
     }))
   }
 
   function addCondition() {
-    if (conditions.length >= MAX_FILTER_CONDITIONS) return
+    if (total >= MAX_FILTER_CONDITIONS) return
     setConditions((prev) => [...prev, { field: 'from', value: '', sort_order: prev.length }])
   }
 
@@ -214,11 +248,18 @@ function FilterDialog({
     setConditions((prev) => prev.filter((_, i) => i !== index))
   }
 
+  const sectionLabel = (text: string, help?: string) => (
+    <Box mb="2">
+      <Text size="2" weight="medium" as="div">{text}</Text>
+      {help && <Text size="1" color="gray" as="div">{help}</Text>}
+    </Box>
+  )
+
   return (
     <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
       <Dialog.Content style={{ maxWidth: 760 }}>
         <Dialog.Title>{filter ? t('Edit Filter') : t('New Filter')}</Dialog.Title>
-        <Flex direction="column" gap="3" mt="3">
+        <Flex direction="column" gap="4" mt="3">
           <Flex gap="3" align="end" wrap="wrap">
             <Box style={{ flex: '1 1 220px' }}>
               <Text as="label" size="2" weight="medium">{t('Name')}</Text>
@@ -240,40 +281,102 @@ function FilterDialog({
             </Flex>
           </Flex>
 
-          <Flex gap="3" align="end" wrap="wrap">
-            <Box>
-              <Text as="label" size="2" weight="medium">{t('Match')}</Text>
-              <Box mt="1">
-                <select value={matchMode} onChange={(e) => setMatchMode(e.target.value as FilterMatchMode)} style={selectStyle}>
-                  <option value="all">{t('All conditions')}</option>
-                  <option value="any">{t('Any condition')}</option>
-                </select>
-              </Box>
-            </Box>
-            <Box style={{ flex: '1 1 220px' }}>
-              <Text as="label" size="2" weight="medium">{t('Move to')}</Text>
-              <Box mt="1">
-                <select value={targetMailboxID} onChange={(e) => setTargetMailboxID(e.target.value)} style={{ ...selectStyle, width: '100%' }}>
-                  {targetCleared && <option value="" disabled>{t('Choose a folder')}</option>}
-                  <MissingOption value={targetMailboxID} options={accountMailboxes} />
-                  {accountMailboxes.map((mailbox) => (
-                    <option key={mailbox.id} value={mailbox.id}>{mailbox.name}</option>
-                  ))}
-                </select>
-                {(targetMissing || targetCleared) && (
-                  <Text size="1" color="red" as="p" mt="1">{t('This folder no longer exists. Choose another target.')}</Text>
-                )}
-              </Box>
-            </Box>
-          </Flex>
-
+          {/* Source folders */}
           <Box>
-            <Flex align="center" justify="between" mb="2">
-              <Text size="2" weight="medium">{t('Conditions')}</Text>
-              <Button size="1" variant="soft" onClick={addCondition} disabled={conditions.length >= MAX_FILTER_CONDITIONS}>
+            <Flex align="start" justify="between" gap="3">
+              {sectionLabel(t('Source folders'), t('The filter applies to mail in these folders.'))}
+              <Button
+                size="1"
+                variant="soft"
+                onClick={addSource}
+                disabled={total >= MAX_FILTER_CONDITIONS || accountMailboxes.every((m) => sources.includes(m.id))}
+              >
+                {t('Add folder')}
+              </Button>
+            </Flex>
+            <Flex direction="column" gap="2">
+              {sources.map((id, index) => (
+                <Flex key={index} gap="2" align="center">
+                  <select
+                    value={id}
+                    onChange={(e) => updateSource(index, e.target.value)}
+                    aria-label={t('Source folder')}
+                    style={{
+                      ...selectStyle,
+                      flex: '1 1 auto',
+                      ...(isMissing(id) ? { border: '1px solid var(--red-9)' } : {}),
+                    }}
+                  >
+                    <MissingOption value={id} options={accountMailboxes} />
+                    {accountMailboxes.map((mailbox) => (
+                      <option
+                        key={mailbox.id}
+                        value={mailbox.id}
+                        // Each folder once.
+                        disabled={mailbox.id !== id && sources.includes(mailbox.id)}
+                      >
+                        {mailbox.name}
+                      </option>
+                    ))}
+                  </select>
+                  <IconButton
+                    variant="ghost"
+                    size="1"
+                    color="red"
+                    onClick={() => removeSource(index)}
+                    disabled={sources.length <= 1}
+                    title={t('Remove folder')}
+                    aria-label={t('Remove folder')}
+                  >
+                    x
+                  </IconButton>
+                </Flex>
+              ))}
+            </Flex>
+            {sourceMissing && (
+              <Text size="1" color="red" as="p" mt="1">{t('A source folder no longer exists. Choose another one.')}</Text>
+            )}
+          </Box>
+
+          {/* Target folder */}
+          <Box>
+            {sectionLabel(t('Move to'))}
+            <select value={targetMailboxID} onChange={(e) => setTargetMailboxID(e.target.value)} style={{ ...selectStyle, width: '100%' }}>
+              {targetCleared && <option value="" disabled>{t('Choose a folder')}</option>}
+              <MissingOption value={targetMailboxID} options={accountMailboxes} />
+              {accountMailboxes.map((mailbox) => (
+                <option key={mailbox.id} value={mailbox.id}>{mailbox.name}</option>
+              ))}
+            </select>
+            {(targetMissing || targetCleared) && (
+              <Text size="1" color="red" as="p" mt="1">{t('This folder no longer exists. Choose another target.')}</Text>
+            )}
+          </Box>
+
+          {/* Other conditions */}
+          <Box>
+            <Flex align="center" justify="between" gap="3" mb="2" wrap="wrap">
+              <Flex align="center" gap="3" wrap="wrap">
+                <Text size="2" weight="medium">{t('Conditions')}</Text>
+                {conditions.length > 1 && (
+                  <select
+                    value={matchMode}
+                    onChange={(e) => setMatchMode(e.target.value as FilterMatchMode)}
+                    style={selectStyle}
+                    aria-label={t('Match')}
+                  >
+                    <option value="all">{t('All conditions')}</option>
+                    <option value="any">{t('Any condition')}</option>
+                  </select>
+                )}
+              </Flex>
+              <Button size="1" variant="soft" onClick={addCondition} disabled={total >= MAX_FILTER_CONDITIONS}>
                 {t('Add Condition')}
               </Button>
             </Flex>
+            {conditions.length === 0 && (
+              <Text size="1" color="gray" as="p">{t('No conditions: every message in the source folders is moved.')}</Text>
+            )}
             <Flex direction="column" gap="2">
               {conditions.map((condition, index) => (
                 <Flex key={index} gap="2" align="center" wrap="wrap">
@@ -306,22 +409,7 @@ function FilterDialog({
                       </select>
                     </>
                   )}
-                  {condition.field === 'mailbox' ? (
-                    <select
-                      value={condition.value}
-                      onChange={(e) => updateCondition(index, { value: e.target.value })}
-                      style={{
-                        ...selectStyle,
-                        minWidth: 220,
-                        ...(isMissing(condition.value) ? { border: '1px solid var(--red-9)' } : {}),
-                      }}
-                    >
-                      <MissingOption value={condition.value} options={accountMailboxes} />
-                      {accountMailboxes.map((mailbox) => (
-                        <option key={mailbox.id} value={mailbox.id}>{mailbox.name}</option>
-                      ))}
-                    </select>
-                  ) : hasOnlyName(condition) ? (
+                  {hasOnlyName(condition) ? (
                     <Box style={{ flex: '1 1 180px' }} />
                   ) : (
                     <TextField.Root
@@ -331,25 +419,26 @@ function FilterDialog({
                       style={{ flex: '1 1 180px' }}
                     />
                   )}
-                  <IconButton variant="ghost" size="1" color="red" onClick={() => removeCondition(index)} disabled={conditions.length <= 1}>
+                  <IconButton
+                    variant="ghost"
+                    size="1"
+                    color="red"
+                    onClick={() => removeCondition(index)}
+                    title={t('Remove condition')}
+                    aria-label={t('Remove condition')}
+                  >
                     x
                   </IconButton>
                 </Flex>
               ))}
             </Flex>
-            <Text size="1" color="gray" mt="2" as="p">{t('{n}/{max} conditions', { n: conditions.length, max: MAX_FILTER_CONDITIONS })}</Text>
+            <Text size="1" color="gray" mt="2" as="p">
+              {t('{n}/{max} conditions (folders included)', { n: total, max: MAX_FILTER_CONDITIONS })}
+            </Text>
           </Box>
 
           {/* Server-side validation errors (e.g. a filter cycle) show here. */}
           {error && <Text size="2" color="red">{error}</Text>}
-          {conditionMissing && (
-            <Text size="2" color="red">{t('A Mailbox condition refers to a folder that no longer exists.')}</Text>
-          )}
-          {noSourceFolder && (
-            <Text size="2" color="red">
-              {t('Add at least one Mailbox condition: the filter only applies to mail in the folders chosen there.')}
-            </Text>
-          )}
           {loadingMailboxes ? (
             <Text size="2" color="gray">{t('Loading folders…')}</Text>
           ) : accountMailboxes.length === 0 && (
@@ -362,7 +451,7 @@ function FilterDialog({
             <Button
               onClick={() => saveMutation.mutate()}
               loading={saveMutation.isPending}
-              disabled={accountMailboxes.length === 0 || !targetMailboxID || targetMissing || conditionMissing || noSourceFolder}
+              disabled={accountMailboxes.length === 0 || !targetMailboxID || targetMissing || sourceMissing || sources.length === 0}
             >
               {t('Save')}
             </Button>
