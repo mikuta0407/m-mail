@@ -278,6 +278,50 @@ For the current MVP these remain local preferences rather than server-side setti
 - A filter whose target disappears from the server (or can no longer be opened) is disabled, not deleted, and its target is cleared; pick a new target to enable it again.
 - "Export" in Settings downloads all filters as a JSON file and "Import…" adds the filters of such a file (`GET /api/filters/export`, `POST /api/filters/import`). The file refers to accounts by address (same IMAP server and username, else same email address) and to folders by name, so it can be imported on another m-mail instance or after an account was re-added. An import can put all filters into one chosen account and can import them disabled. Imported filters are added after the existing ones; filters without a matching account or folder, filters failing the usual checks (loops, ...) and filters identical to an existing one are skipped and reported with the reason.
 
+### Filter File Format
+
+A filter file can also be written by hand. Exporting an existing filter gives a template with the folder names as the server spells them.
+
+```json
+{
+  "format": "m-mail-filters",
+  "version": 1,
+  "filters": [
+    {
+      "name": "golang-nuts",
+      "enabled": true,
+      "match_mode": "any",
+      "account": { "email_address": "work@example.com" },
+      "target_mailbox": "Lists/Go",
+      "conditions": [
+        { "field": "mailbox", "value": "INBOX" },
+        { "field": "header", "header_name": "List-Id", "value": "golang-nuts.googlegroups.com" },
+        { "field": "subject", "value": "[golang-nuts]" }
+      ]
+    },
+    {
+      "name": "Invoices",
+      "enabled": true,
+      "match_mode": "all",
+      "account": { "email_address": "work@example.com" },
+      "target_mailbox": "Billing",
+      "conditions": [
+        { "field": "mailbox", "value": "INBOX" },
+        { "field": "mailbox", "value": "Archive" },
+        { "field": "from", "value": "@billing.example.net" },
+        { "field": "subject", "value": "invoice" }
+      ]
+    }
+  ]
+}
+```
+
+- `format` and `version` are required and must be `"m-mail-filters"` and `1`. `exported_at` is optional; when present it must be an RFC 3339 time.
+- `name` and `target_mailbox` are required. `enabled` defaults to `false`, `match_mode` (`"all"` = AND, `"any"` = OR over the non-mailbox conditions) to `"all"`.
+- `account` is `{"email_address": ...}` or `{"username": ..., "imap_host": ...}`. It may be omitted when all filters are imported into an account chosen in the import dialog.
+- Folders (`target_mailbox`, `mailbox` conditions) are full folder names with the server's delimiter (`Lists/Go` or `Lists.Go`); `INBOX` is case-insensitive.
+- `conditions`: 1 to 64, at least one `mailbox` condition (a source folder; several are all watched). `field` is one of `mailbox`, `from`, `to`, `subject`, `header` (with `header_name`). `value` must not be empty. Non-mailbox conditions match case-insensitive substrings: `from` / `to` match the display name or address (`to` checks only the To header, not Cc), `header` matches the value of the named header.
+
 ## Non-Goals For The Current MVP
 
 - OAuth2 provider login

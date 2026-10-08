@@ -250,6 +250,50 @@ MVPではメッセージ本文や添付をDBにキャッシュしません。メ
 - 移動先がサーバーから消えた(または開けなくなった)フィルタは、削除せずに無効化され、移動先が未設定になります。移動先を選び直して再度有効化できます。
 - Settingsの「Export」で全フィルタをJSONファイルに書き出し、「Import…」で取り込めます(`GET /api/filters/export`、`POST /api/filters/import`)。ファイル内のアカウントはアドレス(同じIMAPサーバー・ユーザー名、なければ同じメールアドレス)、フォルダは名前で参照するため、別のm-mailやアカウントの再登録後にも取り込めます。取り込み時に全フィルタを1つのアカウントへ入れることや、無効状態で取り込むこともできます。フィルタは既存のものの後ろに追加され、対応するアカウント・フォルダがないもの、保存時の検証(循環など)に通らないもの、同一のフィルタが既にあるものはスキップされ、理由が表示されます。
 
+### フィルタファイルの形式
+
+フィルタファイルは手書きでも作れます。既存のフィルタを1つExportすると、サーバー上の表記どおりのフォルダ名が入った雛形になります。
+
+```json
+{
+  "format": "m-mail-filters",
+  "version": 1,
+  "filters": [
+    {
+      "name": "golang-nuts",
+      "enabled": true,
+      "match_mode": "any",
+      "account": { "email_address": "work@example.com" },
+      "target_mailbox": "Lists/Go",
+      "conditions": [
+        { "field": "mailbox", "value": "INBOX" },
+        { "field": "header", "header_name": "List-Id", "value": "golang-nuts.googlegroups.com" },
+        { "field": "subject", "value": "[golang-nuts]" }
+      ]
+    },
+    {
+      "name": "請求書",
+      "enabled": true,
+      "match_mode": "all",
+      "account": { "email_address": "work@example.com" },
+      "target_mailbox": "Billing",
+      "conditions": [
+        { "field": "mailbox", "value": "INBOX" },
+        { "field": "mailbox", "value": "Archive" },
+        { "field": "from", "value": "@billing.example.net" },
+        { "field": "subject", "value": "請求" }
+      ]
+    }
+  ]
+}
+```
+
+- `format` と `version` は必須で、値は `"m-mail-filters"` と `1` です。`exported_at` は省略可能で、書く場合はRFC 3339形式の日時にします(形式が違うとファイル全体が読み込めません)。
+- `name` と `target_mailbox` は必須です。`enabled` は省略すると `false`(無効)、`match_mode` は省略すると `"all"` です(`"all"` = AND、`"any"` = OR。mailbox以外の条件の組み合わせ方)。
+- `account` は `{"email_address": ...}` または `{"username": ..., "imap_host": ...}` です。インポート画面で取り込み先アカウントを1つ選ぶ場合は省略できます。
+- フォルダ(`target_mailbox` と `mailbox` 条件)はサーバーの区切り文字を使ったフルパスで書きます(`Lists/Go` か `Lists.Go` か)。`INBOX` は大文字小文字を区別しません。
+- `conditions` は1〜64個で、`mailbox` 条件(移動元フォルダ。複数書くとすべて監視)が最低1つ必要です。`field` は `mailbox`、`from`、`to`、`subject`、`header`(`header_name` を指定)のいずれかで、`value` は空にできません。mailbox以外の条件は大文字小文字を区別しない部分一致です。`from` / `to` は表示名かアドレス(`to` はToヘッダーのみでCcは対象外)、`header` は指定したヘッダーの値に一致します。
+
 ## 現MVPの非目標
 
 - OAuth2プロバイダログイン
