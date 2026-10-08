@@ -283,35 +283,104 @@ func (m *AccountManager) StartFilterRun(userID string, filter db.MailFilter, don
 	}
 	m.goLocked(func() {
 		defer finish()
-		ctx, cancel := context.WithTimeout(state.ctx, filterRunTimeout)
-		defer cancel()
-		result, err := RunFilter(ctx, state.opClient, m.database, m.broker, userID, filter)
-		data := notify.FilterRunDoneData{
-			FilterID: filter.ID,
-			Scanned:  result.Scanned,
-			Matched:  result.Matched,
-			Moved:    result.Moved,
-			Skipped:  result.Skipped,
-		}
-		switch {
-		case err == nil:
-		case errors.Is(err, ErrFilterTargetMissing):
-			data.Error = "the target mailbox no longer exists or cannot receive mail"
-		case errors.Is(err, context.DeadlineExceeded):
-			data.Error = fmt.Sprintf("the run took too long and was stopped after moving %d of %d matching messages; run it again to continue",
-				result.Moved, result.Matched)
-		default:
-			data.Error = fmt.Sprintf("the mail server could not complete the run; %d of %d matching messages were moved",
-				result.Moved, result.Matched)
-		}
-		if err != nil {
-			slog.Warn("filter run failed", "filter", filter.ID, "moved", result.Moved, "error", err)
-		}
+		data := m.runFilterOnce(userID, filter)
 		if m.broker != nil {
 			m.broker.Publish(userID, notify.Event{Type: notify.EventFilterRunDone, Data: data})
 		}
 	})
 	return nil
+}
+
+// StartFilterRunAll runs filters one after another in the given order in
+// the background, each as StartFilterRun does (a filter.run_done event
+// with RunAll set), then publishes one filter.run_all_done event with the
+// totals. A filter whose account is not connected fails without a run.
+// done, if set, is called for each filter when its run has ended (for
+// all of them, without events, when nothing could start: then an error is
+// returned).
+func (m *AccountManager) StartFilterRunAll(userID string, filters []db.MailFilter, done func(filterID string)) error {
+	finish := func(filterID string) {
+		if done != nil {
+			done(filterID)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		for _, filter := range filters {
+			finish(filter.ID)
+		}
+		return ErrAccountNotStarted
+	}
+	m.goLocked(func() {
+		total := notify.FilterRunAllDoneData{Filters: len(filters)}
+		for i, filter := range filters {
+			m.mu.RLock()
+			stopped := m.stopped
+			m.mu.RUnlock()
+			if stopped {
+				// Shutting down: the rest is not run (nobody would get
+				// the events anyway).
+				for _, rest := range filters[i:] {
+					finish(rest.ID)
+				}
+				return
+			}
+			data := m.runFilterOnce(userID, filter)
+			data.RunAll = true
+			finish(filter.ID)
+			total.Scanned += data.Scanned
+			total.Matched += data.Matched
+			total.Moved += data.Moved
+			total.Skipped += data.Skipped
+			if data.Error != "" {
+				total.Failed++
+			}
+			if m.broker != nil {
+				m.broker.Publish(userID, notify.Event{Type: notify.EventFilterRunDone, Data: data})
+			}
+		}
+		slog.Info("filter run all done", "filters", total.Filters, "moved", total.Moved, "failed", total.Failed)
+		if m.broker != nil {
+			m.broker.Publish(userID, notify.Event{Type: notify.EventFilterRunAllDone, Data: total})
+		}
+	})
+	return nil
+}
+
+// runFilterOnce runs filter (see RunFilter) bounded by filterRunTimeout
+// and the account's lifetime and describes the result.
+func (m *AccountManager) runFilterOnce(userID string, filter db.MailFilter) notify.FilterRunDoneData {
+	data := notify.FilterRunDoneData{FilterID: filter.ID}
+	m.mu.RLock()
+	state, ok := m.states[filter.AccountID]
+	m.mu.RUnlock()
+	if !ok || state.ctx.Err() != nil {
+		data.Error = "the account is not connected"
+		return data
+	}
+	ctx, cancel := context.WithTimeout(state.ctx, filterRunTimeout)
+	defer cancel()
+	result, err := RunFilter(ctx, state.opClient, m.database, m.broker, userID, filter)
+	data.Scanned, data.Matched, data.Moved, data.Skipped = result.Scanned, result.Matched, result.Moved, result.Skipped
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrFilterTargetMissing):
+		data.Error = "the target mailbox no longer exists or cannot receive mail"
+	case errors.Is(err, context.DeadlineExceeded):
+		data.Error = fmt.Sprintf("the run took too long and was stopped after moving %d of %d matching messages; run it again to continue",
+			result.Moved, result.Matched)
+	default:
+		data.Error = fmt.Sprintf("the mail server could not complete the run; %d of %d matching messages were moved",
+			result.Moved, result.Matched)
+	}
+	if err != nil {
+		slog.Warn("filter run failed", "filter", filter.ID, "moved", result.Moved, "error", err)
+	} else {
+		slog.Info("filter run done", "filter", filter.ID, "name", filter.Name,
+			"scanned", result.Scanned, "matched", result.Matched, "moved", result.Moved, "skipped", result.Skipped)
+	}
+	return data
 }
 
 // IsIDLEWatching reports whether an IDLE loop is connected and watching

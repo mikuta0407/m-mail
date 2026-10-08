@@ -17,6 +17,15 @@ export function deleteFilter(id: string): Promise<void> {
   return apiFetch(`/api/filters/${id}`, { method: 'DELETE' })
 }
 
+/**
+ * Set the evaluation order (the first matching filter moves a message).
+ * ids must be all of the user's filters; 409 FILTER_ORDER_MISMATCH if they
+ * changed meanwhile. Returns the filters in the new order.
+ */
+export function reorderFilters(ids: string[]): Promise<MailFilter[]> {
+  return apiFetch('/api/filters/order', { method: 'PUT', body: JSON.stringify({ ids }) })
+}
+
 /** Result of a filter run, reported by the filter.run_done SSE event. */
 export interface FilterRunDone {
   filter_id: string
@@ -30,6 +39,29 @@ export interface FilterRunDone {
   skipped?: number
   /** Set when the run stopped early; the counts are what was done so far. */
   error?: string
+  /** Set when the run is part of "Run all" (summarised by filter.run_all_done). */
+  run_all?: boolean
+}
+
+/** Totals of "Run all", reported by the filter.run_all_done SSE event. */
+export interface FilterRunAllDone {
+  filters: number
+  scanned: number
+  matched: number
+  moved: number
+  skipped: number
+  /** Runs that stopped early or could not start. */
+  failed: number
+}
+
+/**
+ * Run all enabled filters one after another, from the top of the list. Each
+ * result follows as a filter.run_done event (run_all set), the totals as a
+ * filter.run_all_done event. 409 FILTER_RUNNING if one of them is running,
+ * 400 NO_ENABLED_FILTERS if there is none.
+ */
+export function runAllFilters(): Promise<{ started: true; filters: number }> {
+  return apiFetch('/api/filters/run-all', { method: 'POST' })
 }
 
 /** 202 {"started": true}; servers before async runs answered 200 with the result. */

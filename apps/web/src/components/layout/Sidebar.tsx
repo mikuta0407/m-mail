@@ -23,6 +23,7 @@ import { useApp } from '../../store/AppContext'
 import type { Account, Mailbox, MailboxRole } from '../../api/types'
 import { isNoselect, mailboxPath, mailboxRole } from '../../utils/mailbox'
 import { readStorage, writeStorage } from '../../utils/storage'
+import { useT } from '../../i18n'
 
 // ── Tree types ───────────────────────────────────────────────────────────────
 
@@ -143,6 +144,7 @@ function SortableMailboxItem({
   const { mailboxId: activeMailboxId } = useParams()
   const queryClient = useQueryClient()
   const { addToast } = useApp()
+  const t = useT()
   const isActive = activeMailboxId === node.mailbox.id
   const hasChildren = node.children.length > 0
   const meta = getSpecialMeta(node.mailbox)
@@ -248,7 +250,7 @@ function SortableMailboxItem({
       queryClient.invalidateQueries({ queryKey: ['messages', node.mailbox.id] })
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     },
-    onError: (err) => addToast('Resync failed', `${node.mailbox.name}: ${err.message}`),
+    onError: (err) => addToast(t('Resync failed'), `${node.mailbox.name}: ${err.message}`),
   })
 
   const markReadMutation = useMutation({
@@ -257,7 +259,7 @@ function SortableMailboxItem({
       queryClient.invalidateQueries({ queryKey: ['messages', node.mailbox.id] })
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     },
-    onError: (err) => addToast('Mark all as read failed', `${node.mailbox.name}: ${err.message}`),
+    onError: (err) => addToast(t('Mark all as read failed'), `${node.mailbox.name}: ${err.message}`),
   })
 
   const row = (
@@ -356,7 +358,7 @@ function SortableMailboxItem({
     </NavLink>
   ) : (
     // Not a link: a \Noselect folder only groups its children.
-    <Box aria-disabled="true" title="This folder only contains other folders">
+    <Box aria-disabled="true" title={t('This folder only contains other folders')}>
       {row}
     </Box>
   )
@@ -392,13 +394,13 @@ function SortableMailboxItem({
           onClick={() => syncMutation.mutate()}
           disabled={!selectable || syncMutation.isPending}
         >
-          {syncMutation.isPending ? 'Syncing…' : 'Resync folder'}
+          {syncMutation.isPending ? t('Syncing…') : t('Resync folder')}
         </ContextMenu.Item>
         <ContextMenu.Item
           onClick={() => markReadMutation.mutate()}
           disabled={!selectable || markReadMutation.isPending}
         >
-          {markReadMutation.isPending ? 'Marking…' : 'Mark all as read'}
+          {markReadMutation.isPending ? t('Marking…') : t('Mark all as read')}
         </ContextMenu.Item>
       </ContextMenu.Content>
     </ContextMenu.Root>
@@ -529,6 +531,7 @@ function AccountSection({ account }: { account: Account }) {
 
 export default function Sidebar() {
   const { openCompose } = useApp()
+  const t = useT()
   const { accountId: routeAccountId } = useParams()
 
   const { data: accounts } = useQuery({
@@ -560,7 +563,7 @@ export default function Sidebar() {
           onClick={() => void openCompose({ accountId: composeAccountId })}
           style={{ width: '100%', cursor: 'pointer' }}
         >
-          Compose
+          {t('Compose')}
         </Button>
       </Box>
 
@@ -586,7 +589,7 @@ export default function Sidebar() {
               }}
             >
               <Text size="1" style={{ color: isActive ? 'var(--accent-11)' : 'var(--gray-11)' }}>
-                🔍 Search
+                🔍 {t('Search')}
               </Text>
             </Box>
           )}
@@ -602,7 +605,7 @@ export default function Sidebar() {
               }}
             >
               <Text size="1" style={{ color: isActive ? 'var(--accent-11)' : 'var(--gray-11)' }}>
-                ⚙️ Accounts
+                ⚙️ {t('Accounts')}
               </Text>
             </Box>
           )}
@@ -618,7 +621,7 @@ export default function Sidebar() {
               }}
             >
               <Text size="1" style={{ color: isActive ? 'var(--accent-11)' : 'var(--gray-11)' }}>
-                🔔 Notifications
+                🔔 {t('Notifications')}
               </Text>
             </Box>
           )}

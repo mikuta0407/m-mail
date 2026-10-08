@@ -5,10 +5,12 @@ import { Box, Card, Flex, Heading, Text, TextField, Button } from '@radix-ui/the
 import { login, getRegistrationStatus } from '../api/auth'
 import { getAppConfig } from '../api/config'
 import { useApp } from '../store/AppContext'
+import { useT } from '../i18n'
 
 export default function LoginPage() {
   const navigate = useNavigate()
   const { setUser } = useApp()
+  const t = useT()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -38,7 +40,7 @@ export default function LoginPage() {
       setUser(user)
       navigate('/', { replace: true })
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Login failed'
+      const message = err instanceof Error ? err.message : t('Login failed')
       setError(message)
     } finally {
       setLoading(false)
@@ -53,7 +55,7 @@ export default function LoginPage() {
           <form onSubmit={handleSubmit}>
             <Flex direction="column" gap="3">
               <Box>
-                <Text as="label" size="2" weight="medium" htmlFor="email">Email</Text>
+                <Text as="label" size="2" weight="medium" htmlFor="email">{t('Email')}</Text>
                 <TextField.Root
                   id="email"
                   type="email"
@@ -65,7 +67,7 @@ export default function LoginPage() {
                 />
               </Box>
               <Box>
-                <Text as="label" size="2" weight="medium" htmlFor="password">Password</Text>
+                <Text as="label" size="2" weight="medium" htmlFor="password">{t('Password')}</Text>
                 <TextField.Root
                   id="password"
                   type="password"
@@ -80,14 +82,14 @@ export default function LoginPage() {
                 <Text size="2" color="red">{error}</Text>
               )}
               <Button type="submit" loading={loading} style={{ width: '100%' }}>
-                Sign in
+                {t('Sign in')}
               </Button>
             </Flex>
           </form>
           {registration?.enabled && (
             <Text size="2" align="center" color="gray">
-              Don't have an account?{' '}
-              <Link to="/register" style={{ color: 'var(--accent-9)' }}>Create account</Link>
+              {t("Don't have an account?")}{' '}
+              <Link to="/register" style={{ color: 'var(--accent-9)' }}>{t('Create account')}</Link>
             </Text>
           )}
         </Flex>

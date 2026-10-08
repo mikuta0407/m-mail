@@ -35,6 +35,9 @@ const (
 	// EventFilterRunDone reports the result of an asynchronous filter run
 	// (POST /api/filters/{id}/run).
 	EventFilterRunDone EventType = "filter.run_done"
+	// EventFilterRunAllDone reports the totals of a run of all enabled
+	// filters (POST /api/filters/run-all), after its filter.run_done events.
+	EventFilterRunAllDone EventType = "filter.run_all_done"
 )
 
 // Event is a single SSE event.
@@ -69,6 +72,19 @@ type FilterRunDoneData struct {
 	// Skipped counts matching messages the server refused to move.
 	Skipped int    `json:"skipped"`
 	Error   string `json:"error,omitempty"`
+	// RunAll is set when the run is part of a run of all enabled filters.
+	RunAll bool `json:"run_all,omitempty"`
+}
+
+// FilterRunAllDoneData is the payload for filter.run_all_done events.
+type FilterRunAllDoneData struct {
+	Filters int `json:"filters"`
+	Scanned int `json:"scanned"`
+	Matched int `json:"matched"`
+	Moved   int `json:"moved"`
+	Skipped int `json:"skipped"`
+	// Failed counts the runs that stopped early or could not start.
+	Failed int `json:"failed"`
 }
 
 // MailMovedData is the payload for mail.moved events.

@@ -2,8 +2,12 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
@@ -13,6 +17,8 @@ import (
 type AdminHandler struct {
 	db           *db.DB
 	registration *Registration
+	// DefaultAppName is the app name when no admin set one (APP_NAME).
+	DefaultAppName string
 }
 
 func NewAdminHandler(database *db.DB, registration *Registration) *AdminHandler {
@@ -23,6 +29,10 @@ type adminSettingsResponse struct {
 	RegistrationEnabled bool `json:"registration_enabled"`
 	// RegistrationLocked is true when ALLOW_REGISTRATION pins the value.
 	RegistrationLocked bool `json:"registration_locked"`
+	// AppName is the name shown in the UI; AppNameDefault the one used
+	// when it is reset (APP_NAME, else "m-mail").
+	AppName        string `json:"app_name"`
+	AppNameDefault string `json:"app_name_default"`
 }
 
 func (h *AdminHandler) settings(r *http.Request) (adminSettingsResponse, error) {
@@ -30,6 +40,8 @@ func (h *AdminHandler) settings(r *http.Request) (adminSettingsResponse, error) 
 	return adminSettingsResponse{
 		RegistrationEnabled: enabled,
 		RegistrationLocked:  h.registration.LockedByEnv(),
+		AppName:             h.db.AppName(r.Context(), h.DefaultAppName),
+		AppNameDefault:      h.DefaultAppName,
 	}, err
 }
 
@@ -47,6 +59,8 @@ func (h *AdminHandler) SettingsGet(w http.ResponseWriter, r *http.Request) {
 func (h *AdminHandler) SettingsUpdate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RegistrationEnabled *bool `json:"registration_enabled"`
+		// AppName "" resets the name to the default.
+		AppName *string `json:"app_name"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body", "BAD_REQUEST")
@@ -60,6 +74,24 @@ func (h *AdminHandler) SettingsUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := h.db.SetAppSetting(r.Context(), db.SettingRegistrationEnabled,
 			strconv.FormatBool(*req.RegistrationEnabled)); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+			return
+		}
+	}
+	if req.AppName != nil {
+		name := strings.TrimSpace(*req.AppName)
+		if utf8.RuneCountInString(name) > db.MaxAppNameLength {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("app_name must be %d characters or fewer", db.MaxAppNameLength), "BAD_REQUEST")
+			return
+		}
+		if strings.IndexFunc(name, unicode.IsControl) >= 0 {
+			writeError(w, http.StatusBadRequest, "app_name must not contain control characters", "BAD_REQUEST")
+			return
+		}
+		if name == h.DefaultAppName {
+			name = ""
+		}
+		if err := h.db.SetAppSetting(r.Context(), db.SettingAppName, name); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 			return
 		}

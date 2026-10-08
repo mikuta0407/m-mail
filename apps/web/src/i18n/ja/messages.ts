@@ -1,0 +1,68 @@
+// Japanese texts of the messages area (see ./index.ts).
+export const messages: Record<string, string> = {
+  // MailboxPage
+  'Select a mailbox': 'フォルダを選択してください',
+  'Select a message': 'メールを選択してください',
+  'Back to list': '一覧に戻る',
+
+  // MessageList
+  '(no sender)': '(差出人なし)',
+  '(no subject)': '(件名なし)',
+  'Failed to open message': 'メールを開けませんでした',
+  'Select message from {from}: {subject}': '{from} からのメールを選択: {subject}',
+  'Mark as Read': '既読にする',
+  'Mark as Unread': '未読にする',
+  Flag: 'フラグ',
+  Unflag: 'フラグを外す',
+  'Move to folder': 'フォルダに移動',
+  'Save as .eml': '.eml として保存',
+  'Edit as New Message': '新規メールとして編集',
+  'New Message': '新規メール',
+  'Refresh failed': '更新に失敗しました',
+  'Selection cleared': '選択を解除しました',
+  'This folder changed on the server; the selected messages may no longer be the same.':
+    'サーバー上でこのフォルダが変更されたため、選択していたメールが同じものではなくなっている可能性があります。',
+  'Failed to load messages': 'メールを読み込めませんでした',
+  'Failed to update flags': 'フラグを更新できませんでした',
+  'Failed to update flags of {failed} of {total} messages': '{total} 件中 {failed} 件のメールのフラグを更新できませんでした',
+  '{n} selected': '{n} 件選択中',
+  Clear: '解除',
+  'Sort:': '並べ替え:',
+  Date: '日付',
+  From: '差出人',
+  Subject: '件名',
+  'Card view': 'カード表示',
+  'Compact view': 'コンパクト表示',
+  'Previous page': '前へ',
+  'Next page': '次へ',
+  Refresh: '更新',
+  Messages: 'メール',
+  'No messages': 'メールはありません',
+  'Delete permanently?': '完全に削除しますか?',
+  "This message can't be moved to Trash and will be deleted permanently. This cannot be undone.":
+    'このメールはゴミ箱に移動できないため、完全に削除されます。この操作は元に戻せません。',
+  "These {n} messages can't be moved to Trash and will be deleted permanently. This cannot be undone.":
+    'これら {n} 件のメールはゴミ箱に移動できないため、完全に削除されます。この操作は元に戻せません。',
+  'Delete permanently': '完全に削除',
+
+  // MessageView
+  attachment: '添付ファイル',
+  'This message is too large to display': 'このメールは大きすぎて表示できません',
+  'Failed to load message': 'メールを読み込めませんでした',
+  'Downloading it as .eml is limited the same way; open it in a desktop mail client instead.':
+    '.eml としてのダウンロードにも同じ制限があります。デスクトップのメールクライアントで開いてください。',
+  'Failed to load source': 'ソースを読み込めませんでした',
+  'Failed to update flag': 'フラグを更新できませんでした',
+  'Edit draft': '下書きを編集',
+  Reply: '返信',
+  'Reply All': '全員に返信',
+  Forward: '転送',
+  Source: 'ソース',
+  'From:': '差出人:',
+  'To:': '宛先:',
+  'Date:': '日付:',
+  'Remote images are blocked.': 'リモート画像はブロックされています。',
+  'Load images': '画像を表示',
+  'message body': 'メール本文',
+  'Message Source': 'メールのソース',
+}

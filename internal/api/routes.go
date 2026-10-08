@@ -72,6 +72,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	// Revoked sessions must not keep an open event stream.
 	authH.OnLogout = deps.Broker.DisconnectUser
 	adminH := handler.NewAdminHandler(deps.DB, registration)
+	adminH.DefaultAppName = deps.AppName
 	accountH := handler.NewAccountHandler(deps.DB, deps.Sessions, deps.Crypto, deps.Manager)
 	accountH.MaxAccounts = deps.MaxAccounts
 	mailboxH := handler.NewMailboxHandler(deps.DB, deps.Sessions, deps.Manager)
@@ -104,7 +105,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	r.Route("/api", func(r chi.Router) {
 		// Public
 		r.Get("/csrf-token", handler.CSRFToken)
-		r.Get("/config", appConfigHandler(deps.AppName, deps.AccentColor, deps.MaxAccounts))
+		r.Get("/config", appConfigHandler(deps.DB, deps.AppName, deps.AccentColor, deps.MaxAccounts))
 		r.With(loginLimiter.Limit).Post("/login", authH.Login)
 		r.Get("/registration", authH.RegistrationStatus)
 		r.With(loginLimiter.Limit).Post("/register", authH.Register)
@@ -161,6 +162,8 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 			r.Post("/filters", filterH.Create)
 			r.Get("/filters/export", filterH.Export)
 			r.Post("/filters/import", filterH.Import)
+			r.Put("/filters/order", filterH.Reorder)
+			r.Post("/filters/run-all", filterH.RunAll)
 			r.Put("/filters/{filterID}", filterH.Update)
 			r.Delete("/filters/{filterID}", filterH.Delete)
 			r.Post("/filters/{filterID}/run", filterH.Run)
@@ -212,13 +215,15 @@ func csrfProtect(deps RouterDeps) func(http.Handler) http.Handler {
 	)
 }
 
-func appConfigHandler(appName, accentColor string, maxAccounts int) http.HandlerFunc {
-	body, _ := json.Marshal(map[string]any{
-		"app_name":              appName,
-		"accent_color":          accentColor,
-		"max_accounts_per_user": maxAccounts,
-	})
+// appConfigHandler serves the public UI configuration. The app name set by
+// an admin (app setting) replaces defaultAppName (APP_NAME).
+func appConfigHandler(database *db.DB, defaultAppName, accentColor string, maxAccounts int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		body, _ := json.Marshal(map[string]any{
+			"app_name":              database.AppName(r.Context(), defaultAppName),
+			"accent_color":          accentColor,
+			"max_accounts_per_user": maxAccounts,
+		})
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(body)
 	}

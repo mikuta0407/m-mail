@@ -12,24 +12,25 @@ import { searchMessages } from '../api/search'
 import type { SearchResultItem } from '../api/search'
 import type { Mailbox } from '../api/types'
 import { isNoselect, mailboxLeafName } from '../utils/mailbox'
+import { t, useT } from '../i18n'
 
 const SEARCH_PAGE_SIZE = 50
 
 /** User-facing message for a failed search request. */
 function searchErrorMessage(error: unknown): string {
   if (isAPIError(error, 'SEARCH_CHARSET_UNSUPPORTED')) {
-    return 'The mail server cannot search for this text (non-ASCII search is not supported). Try different words.'
+    return t('The mail server cannot search for this text (non-ASCII search is not supported). Try different words.')
   }
   if (isAPIError(error, 'MAILBOX_NOT_FOUND')) {
-    return 'This folder no longer exists on the mail server. The folder list is being refreshed.'
+    return t('This folder no longer exists on the mail server. The folder list is being refreshed.')
   }
   if (isAPIError(error, 'MAILBOX_NOT_SELECTABLE')) {
-    return 'This folder cannot contain messages. Choose another folder.'
+    return t('This folder cannot contain messages. Choose another folder.')
   }
   if (isAPIError(error, 'ACCOUNT_NOT_CONNECTED')) {
-    return 'The account is not connected to the mail server. Try again later.'
+    return t('The account is not connected to the mail server. Try again later.')
   }
-  return error instanceof Error ? error.message : 'please try again.'
+  return error instanceof Error ? error.message : t('please try again.')
 }
 
 /** Whether two search param sets are equal, regardless of their order. */
@@ -45,6 +46,7 @@ function formatDate(dateStr: string): string {
 }
 
 export default function SearchPage() {
+  const t = useT()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
 
@@ -190,14 +192,14 @@ export default function SearchPage() {
   return (
     <Box style={{ height: '100%', overflowY: 'auto' }}>
       <Box p="5" style={{ maxWidth: 800, margin: '0 auto' }}>
-        <Heading size="5" mb="4">Search</Heading>
+        <Heading size="5" mb="4">{t('Search')}</Heading>
 
         <form onSubmit={handleSubmit}>
           <Flex direction="column" gap="3">
             {/* Account selector (if multiple accounts) */}
             {accounts.length > 1 && (
               <Flex align="center" gap="2">
-                <Text size="2" color="gray" style={{ minWidth: 80 }}>Account</Text>
+                <Text size="2" color="gray" style={{ minWidth: 80 }}>{t('Account')}</Text>
                 <select
                   value={effectiveAccountId}
                   onChange={(e) => { setAccountId(e.target.value); setMailboxId('') }}
@@ -214,12 +216,12 @@ export default function SearchPage() {
             <Flex gap="2">
               <TextField.Root
                 style={{ flex: 1 }}
-                placeholder="Search mail..."
+                placeholder={t('Search mail...')}
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
                 size="3"
               />
-              <Button type="submit" size="3">Search</Button>
+              <Button type="submit" size="3">{t('Search')}</Button>
               <Button
                 type="button"
                 variant="soft"
@@ -227,7 +229,7 @@ export default function SearchPage() {
                 size="3"
                 onClick={() => setShowAdvanced((v) => !v)}
               >
-                {showAdvanced ? 'Simple' : 'Advanced'}
+                {showAdvanced ? t('Simple') : t('Advanced')}
               </Button>
             </Flex>
 
@@ -242,7 +244,7 @@ export default function SearchPage() {
               >
                 <Flex direction="column" gap="2">
                   <Flex align="center" gap="2">
-                    <Text size="2" color="gray" style={{ minWidth: 80 }}>From</Text>
+                    <Text size="2" color="gray" style={{ minWidth: 80 }}>{t('From')}</Text>
                     <TextField.Root
                       style={{ flex: 1 }}
                       placeholder="sender@example.com"
@@ -251,7 +253,7 @@ export default function SearchPage() {
                     />
                   </Flex>
                   <Flex align="center" gap="2">
-                    <Text size="2" color="gray" style={{ minWidth: 80 }}>To</Text>
+                    <Text size="2" color="gray" style={{ minWidth: 80 }}>{t('To')}</Text>
                     <TextField.Root
                       style={{ flex: 1 }}
                       placeholder="recipient@example.com"
@@ -260,36 +262,36 @@ export default function SearchPage() {
                     />
                   </Flex>
                   <Flex align="center" gap="2">
-                    <Text size="2" color="gray" style={{ minWidth: 80 }}>Subject</Text>
+                    <Text size="2" color="gray" style={{ minWidth: 80 }}>{t('Subject')}</Text>
                     <TextField.Root
                       style={{ flex: 1 }}
-                      placeholder="Subject contains..."
+                      placeholder={t('Subject contains...')}
                       value={subject}
                       onChange={(e) => setSubject(e.target.value)}
                     />
                   </Flex>
                   <Flex align="center" gap="2">
-                    <Text size="2" color="gray" style={{ minWidth: 80 }}>Folder</Text>
+                    <Text size="2" color="gray" style={{ minWidth: 80 }}>{t('Folder')}</Text>
                     <select
                       value={mailboxId}
                       onChange={(e) => setMailboxId(e.target.value)}
                       style={{ flex: 1, padding: '4px 8px', borderRadius: 'var(--radius-2)', border: '1px solid var(--gray-6)', background: 'var(--color-background)', color: 'var(--gray-12)', fontSize: 13 }}
                     >
-                      <option value="">All folders</option>
+                      <option value="">{t('All folders')}</option>
                       {mailboxes.filter((mb) => !isNoselect(mb)).map((mb) => (
                         <option key={mb.id} value={mb.id}>{mb.name}</option>
                       ))}
                     </select>
                   </Flex>
                   <Flex align="center" gap="2">
-                    <Text size="2" color="gray" style={{ minWidth: 80 }}>Date from</Text>
+                    <Text size="2" color="gray" style={{ minWidth: 80 }}>{t('Date from')}</Text>
                     <input
                       type="date"
                       value={since}
                       onChange={(e) => setSince(e.target.value)}
                       style={{ flex: 1, padding: '4px 8px', borderRadius: 'var(--radius-2)', border: '1px solid var(--gray-6)', background: 'var(--color-background)', color: 'var(--gray-12)', fontSize: 13 }}
                     />
-                    <Text size="2" color="gray">to</Text>
+                    <Text size="2" color="gray">{t('to')}</Text>
                     <input
                       type="date"
                       value={before}
@@ -313,7 +315,7 @@ export default function SearchPage() {
         )}
         {isError && (
           <Callout.Root color="red" size="1" mb="3" role="alert">
-            <Callout.Text>Search failed: {searchErrorMessage(error)}</Callout.Text>
+            <Callout.Text>{t('Search failed: {reason}', { reason: searchErrorMessage(error) })}</Callout.Text>
           </Callout.Root>
         )}
         {results && (
@@ -321,21 +323,20 @@ export default function SearchPage() {
             {results.partial && (
               <Callout.Root color="amber" size="1" mb="3" role="status">
                 <Callout.Text>
-                  Some folders could not be searched, so results may be incomplete
                   {results.failed_mailboxes && results.failed_mailboxes.length > 0
-                    ? `: ${results.failed_mailboxes.join(', ')}`
-                    : '.'}
+                    ? t('Some folders could not be searched, so results may be incomplete: {folders}', { folders: results.failed_mailboxes.join(', ') })
+                    : t('Some folders could not be searched, so results may be incomplete.')}
                 </Callout.Text>
               </Callout.Root>
             )}
             <Flex align="center" justify="between" mb="3">
               <Text size="2" color="gray" style={{ display: 'block' }}>
                 {results.total === 0
-                  ? '0 results'
+                  ? t('0 results')
                   : results.results.length === 0
                   // A page past the end (e.g. an old link): no range to show.
-                  ? `${results.total} results`
-                  : `Showing ${results.offset + 1}-${results.offset + results.results.length} of ${results.total}`}
+                  ? t('{n} results', { n: results.total })
+                  : t('Showing {start}-{end} of {total}', { start: results.offset + 1, end: results.offset + results.results.length, total: results.total })}
               </Text>
               <Flex gap="2">
                 <Button
@@ -345,7 +346,7 @@ export default function SearchPage() {
                   disabled={results.offset === 0}
                   onClick={() => handlePage(results.offset - SEARCH_PAGE_SIZE)}
                 >
-                  Previous
+                  {t('Previous')}
                 </Button>
                 <Button
                   size="1"
@@ -354,19 +355,19 @@ export default function SearchPage() {
                   disabled={!results.has_more}
                   onClick={() => handlePage(results.offset + results.limit)}
                 >
-                  Next
+                  {t('Next')}
                 </Button>
               </Flex>
             </Flex>
             {results.results.length === 0 && results.total > 0 ? (
               <Flex align="center" gap="2">
-                <Text color="gray" size="2">No messages on this page.</Text>
+                <Text color="gray" size="2">{t('No messages on this page.')}</Text>
                 <Button size="1" variant="ghost" onClick={() => handlePage(0)}>
-                  Go to the first page
+                  {t('Go to the first page')}
                 </Button>
               </Flex>
             ) : results.results.length === 0 ? (
-              <Text color="gray" size="2">No messages found.</Text>
+              <Text color="gray" size="2">{t('No messages found.')}</Text>
             ) : (
               <Flex direction="column" gap="0">
                 {results.results.map((item) => (
@@ -392,6 +393,7 @@ function ResultRow({ item, mailbox, onClick }: {
   mailbox?: Mailbox
   onClick: (item: SearchResultItem) => void
 }) {
+  const t = useT()
   const [hovered, setHovered] = useState(false)
 
   return (
@@ -416,7 +418,7 @@ function ResultRow({ item, mailbox, onClick }: {
               weight={item.seen ? 'regular' : 'bold'}
               style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
             >
-              {item.from[0]?.name || item.from[0]?.address || '(unknown)'}
+              {item.from[0]?.name || item.from[0]?.address || t('(unknown)')}
             </Text>
             <Badge color="gray" size="1" variant="soft" style={{ flexShrink: 0 }}>
               {mailbox ? mailboxLeafName(mailbox) : item.mailbox_name}
@@ -426,7 +428,7 @@ function ResultRow({ item, mailbox, onClick }: {
             size="2"
             style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--gray-12)' }}
           >
-            {item.subject || '(no subject)'}
+            {item.subject || t('(no subject)')}
           </Text>
         </Flex>
         <Text size="1" color="gray" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>

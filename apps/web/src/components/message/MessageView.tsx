@@ -22,6 +22,7 @@ import { MAILBOX_NOT_FOUND, useLeaveGoneMailbox, useMailboxErrorHandler, useOpen
 import { messageText } from '../../utils/htmlToText'
 import { isDraftsMailbox } from '../../utils/drafts'
 import { afterFlagsChanged, cachedUidValidity } from '../../utils/messageCache'
+import { useT, dateLocale } from '../../i18n'
 import type { Attachment, EmailAddress, MessageDetail } from '../../api/types'
 
 // 413 for a message over the server's MAX_MESSAGE_SIZE_MB.
@@ -59,6 +60,7 @@ function buildForwardQuote(
   text: string,
   attachments: Attachment[] = [],
 ): string {
+  // Goes into the outgoing mail: not translated.
   const dateLabel = new Date(dateStr).toLocaleString()
   const fromLabel = formatAddresses(from)
   // Attachments are not re-attached when forwarding; say which were left out.
@@ -80,6 +82,7 @@ function replyThreading(msg: MessageDetail): { inReplyTo: string; references: st
 
 /** Build quoted text for reply */
 function buildQuote(dateStr: string, from: EmailAddress[], text: string): string {
+  // Goes into the outgoing mail: not translated.
   const dateLabel = new Date(dateStr).toLocaleString()
   const fromLabel = formatAddresses(from)
   const quotedLines = text
@@ -201,6 +204,7 @@ function normalizeCID(value: string): string {
 }
 
 export default function MessageView({ mailboxId, uid, accountId }: Props) {
+  const t = useT()
   const { openCompose, user, blockRemoteImages, addToast } = useApp()
   const { reportError, handleStale } = useMailboxErrorHandler()
   const queryClient = useQueryClient()
@@ -298,13 +302,13 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     const tooLarge = isAPIError(error, MESSAGE_TOO_LARGE) || (error instanceof APIError && error.status === 413)
     return (
       <Flex direction="column" align="center" justify="center" gap="2" px="4" style={{ height: '100%', textAlign: 'center' }}>
-        <Text color="red">{tooLarge ? 'This message is too large to display' : 'Failed to load message'}</Text>
+        <Text color="red">{tooLarge ? t('This message is too large to display') : t('Failed to load message')}</Text>
         {error instanceof APIError && (
           <Text size="2" color="gray">{error.message}</Text>
         )}
         {tooLarge && (
           <Text size="2" color="gray">
-            Downloading it as .eml is limited the same way; open it in a desktop mail client instead.
+            {t('Downloading it as .eml is limited the same way; open it in a desktop mail client instead.')}
           </Text>
         )}
       </Flex>
@@ -406,7 +410,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
       setSourceText(await res.text())
       setShowSource(true)
     } catch (err) {
-      addToast('Failed to load source', err instanceof Error ? err.message : String(err))
+      addToast(t('Failed to load source'), err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -421,7 +425,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
       : updateFlags(mailboxId, uid, { add: ['\\Flagged'] }, uidValidity)
     op.then(
       (res) => afterFlagsChanged(queryClient, mailboxId, uid, res.flags),
-      (err: unknown) => reportError(err, mailboxId, 'Failed to update flag'),
+      (err: unknown) => reportError(err, mailboxId, t('Failed to update flag')),
     )
   }
 
@@ -431,38 +435,38 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
       <Box px="4" py="3" style={{ borderBottom: '1px solid var(--gray-4)', flexShrink: 0 }}>
         <Flex justify="between" align="start" gap="2">
           <Heading size="4" style={{ flex: 1 }}>
-            {msg.subject || '(no subject)'}
+            {msg.subject || t('(no subject)')}
           </Heading>
           <Flex gap="2" align="center">
-            <IconButton variant="ghost" color={isFlagged ? 'amber' : 'gray'} onClick={toggleFlag} title={isFlagged ? 'Unflag' : 'Flag'}>
+            <IconButton variant="ghost" color={isFlagged ? 'amber' : 'gray'} onClick={toggleFlag} title={isFlagged ? t('Unflag') : t('Flag')}>
               ★
             </IconButton>
             {isDraft && (
               <Button size="2" onClick={() => void openDraft(accountId, mailboxId, uid, msg.uid_validity)}>
-                Edit draft
+                {t('Edit draft')}
               </Button>
             )}
-            <Button size="2" variant="soft" onClick={handleReply}>Reply</Button>
-            <Button size="2" variant="soft" onClick={handleReplyAll}>Reply All</Button>
-            <Button size="2" variant="soft" onClick={handleForward}>Forward</Button>
+            <Button size="2" variant="soft" onClick={handleReply}>{t('Reply')}</Button>
+            <Button size="2" variant="soft" onClick={handleReplyAll}>{t('Reply All')}</Button>
+            <Button size="2" variant="soft" onClick={handleForward}>{t('Forward')}</Button>
             <a href={rawURL(mailboxId, uid, msg.uid_validity)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none' }}>
               <Button size="2" variant="soft" color="gray" asChild>
                 <span>⬇ eml</span>
               </Button>
             </a>
             <Button size="2" variant="soft" color="gray" onClick={handleShowSource}>
-              Source
+              {t('Source')}
             </Button>
           </Flex>
         </Flex>
 
         <Flex direction="column" gap="1" mt="2">
           <Flex gap="2">
-            <Text size="2" color="gray" style={{ minWidth: 50 }}>From:</Text>
+            <Text size="2" color="gray" style={{ minWidth: 50 }}>{t('From:')}</Text>
             <Text size="2">{formatAddresses(msg.from)}</Text>
           </Flex>
           <Flex gap="2">
-            <Text size="2" color="gray" style={{ minWidth: 50 }}>To:</Text>
+            <Text size="2" color="gray" style={{ minWidth: 50 }}>{t('To:')}</Text>
             <Text size="2">{formatAddresses(msg.to)}</Text>
           </Flex>
           {(msg.cc?.length ?? 0) > 0 && (
@@ -472,8 +476,8 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
             </Flex>
           )}
           <Flex gap="2">
-            <Text size="2" color="gray" style={{ minWidth: 50 }}>Date:</Text>
-            <Text size="2">{new Date(msg.date).toLocaleString()}</Text>
+            <Text size="2" color="gray" style={{ minWidth: 50 }}>{t('Date:')}</Text>
+            <Text size="2">{new Date(msg.date).toLocaleString(dateLocale())}</Text>
           </Flex>
         </Flex>
 
@@ -487,7 +491,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
                 style={{ textDecoration: 'none' }}
               >
                 <Badge color="gray" variant="outline">
-                  📎 {att.filename || 'attachment'} ({Math.round(att.size / 1024)}KB)
+                  📎 {att.filename || t('attachment')} ({Math.round(att.size / 1024)}KB)
                 </Badge>
               </a>
             ))}
@@ -509,10 +513,10 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
           }}
         >
           <Text size="2" color="amber" style={{ flex: 1 }}>
-            Remote images are blocked.
+            {t('Remote images are blocked.')}
           </Text>
           <Button size="1" variant="soft" color="amber" onClick={() => setImagesAllowed(true)}>
-            Load images
+            {t('Load images')}
           </Button>
         </Flex>
       )}
@@ -527,7 +531,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
             // lets links (<base target="_blank">) open in a new tab, and
             // escape-sandbox so the opened page isn't crippled by our sandbox.
             sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
-            title="message body"
+            title={t('message body')}
             onLoad={(e) => handleFragmentLinks(e.currentTarget)}
           />
         ) : (
@@ -540,7 +544,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
       {/* Source dialog */}
       <Dialog.Root open={showSource} onOpenChange={setShowSource}>
         <Dialog.Content style={{ maxWidth: '90vw', width: 800 }}>
-          <Dialog.Title>Message Source</Dialog.Title>
+          <Dialog.Title>{t('Message Source')}</Dialog.Title>
           <ScrollArea style={{ height: '70vh' }}>
             <Box
               style={{
@@ -558,7 +562,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
           </ScrollArea>
           <Flex justify="end" mt="3">
             <Dialog.Close>
-              <Button variant="soft" color="gray">Close</Button>
+              <Button variant="soft" color="gray">{t('Close')}</Button>
             </Dialog.Close>
           </Flex>
         </Dialog.Content>

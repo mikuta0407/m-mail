@@ -5,9 +5,11 @@ import { useApp } from '../../store/AppContext'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getAppConfig } from '../../api/config'
 import { saveComposeBeforeSignOut } from '../../utils/drafts'
+import { useT } from '../../i18n'
 
 export default function TopBar() {
   const { user, setUser, closeCompose } = useApp()
+  const t = useT()
   const { data: appConfig } = useQuery({
     queryKey: ['app-config'],
     queryFn: getAppConfig,
@@ -51,7 +53,7 @@ export default function TopBar() {
           variant="ghost"
           style={{ cursor: 'pointer', color: 'white' }}
           onClick={() => navigate('/search')}
-          title="Search"
+          title={t('Search')}
         >
           🔍
         </Button>
@@ -67,14 +69,14 @@ export default function TopBar() {
             </DropdownMenu.Label>
             <DropdownMenu.Separator />
             <DropdownMenu.Item onClick={() => navigate('/accounts')}>
-              Accounts
+              {t('Accounts')}
             </DropdownMenu.Item>
             <DropdownMenu.Item onClick={() => navigate('/settings')}>
-              Settings
+              {t('Settings')}
             </DropdownMenu.Item>
             <DropdownMenu.Separator />
             <DropdownMenu.Item color="red" onClick={handleLogout}>
-              Sign out
+              {t('Sign out')}
             </DropdownMenu.Item>
           </DropdownMenu.Content>
         </DropdownMenu.Root>

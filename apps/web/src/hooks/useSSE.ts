@@ -5,12 +5,13 @@ import { useApp } from '../store/AppContext'
 import { getMe } from '../api/auth'
 import { APIError } from '../api/client'
 import { listMailboxes } from '../api/mailboxes'
-import type { FilterRunDone } from '../api/filters'
+import type { FilterRunAllDone, FilterRunDone } from '../api/filters'
 import type { Mailbox, MailFilter, NotificationPref } from '../api/types'
 import { applyFlagsToCache, cachedSeen } from '../utils/messageCache'
 import { findInbox } from '../utils/mailbox'
-import { clearFilterRuns, filterRunMessage, finishFilterRun } from '../utils/filterRuns'
+import { clearFilterRuns, filterRunAllMessage, filterRunMessage, finishFilterRun } from '../utils/filterRuns'
 import { isLocalRemoval } from '../utils/localRemovals'
+import { t } from '../i18n'
 
 interface MailNewData {
   account_id: string
@@ -58,7 +59,7 @@ interface SyncStatusData {
 // sends named events, so there is no generic onmessage handler.
 const EVENT_TYPES = [
   'mail.new', 'mail.new_batch', 'mail.moved', 'unread.count', 'flags.updated', 'sync.status',
-  'mailbox.reset', 'mailboxes.changed', 'filter.run_done', 'resync',
+  'mailbox.reset', 'mailboxes.changed', 'filter.run_done', 'filter.run_all_done', 'resync',
 ] as const
 
 // New-mail notifications arriving within this window of the last one shown
@@ -194,7 +195,7 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
     }
 
     function filterName(id: string): string {
-      return queryClient.getQueryData<MailFilter[]>(['filters'])?.find((f) => f.id === id)?.name ?? 'Filter'
+      return queryClient.getQueryData<MailFilter[]>(['filters'])?.find((f) => f.id === id)?.name ?? t('Filter')
     }
 
     /** The message open in the route, if it is in mailboxId (and is uid, if given). */
@@ -272,13 +273,13 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
       let body: string
       let tag: string
       if (single) {
-        title = single.from?.[0]?.name || single.from?.[0]?.address || 'New message'
-        body = single.subject || '(no subject)'
+        title = single.from?.[0]?.name || single.from?.[0]?.address || t('New message')
+        body = single.subject || t('(no subject)')
         tag = `mail-${single.mailbox_id}-${single.uid}`
       } else {
-        title = `${total} new messages`
+        title = t('{n} new messages', { n: total })
         const folders = new Set(notices.map((x) => x.mailboxId))
-        body = folders.size === 1 ? 'New mail arrived in one folder.' : `New mail arrived in ${folders.size} folders.`
+        body = folders.size === 1 ? t('New mail arrived in one folder.') : t('New mail arrived in {n} folders.', { n: folders.size })
         tag = `mail-batch-${notices[0].mailboxId}`
       }
       // Two mails with the same sender and subject are two toasts; the same
@@ -346,8 +347,8 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
                 // Still being removed by this tab: its caller moves on.
                 if (!open || isLocalRemoval(data.source_mailbox_id, uid)) return
                 open.leave()
-                if (deleted) addToast('Message deleted', 'The open message was deleted.')
-                else addToast('Message moved', 'The open message was moved to another folder.')
+                if (deleted) addToast(t('Message deleted'), t('The open message was deleted.'))
+                else addToast(t('Message moved'), t('The open message was moved to another folder.'))
                 queryClient.removeQueries({ queryKey: ['message', data.source_mailbox_id, uid] })
               }, MOVED_AWAY_GRACE_MS)
             } else {
@@ -375,13 +376,13 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           const data = event.data as SyncStatusData
           queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
           if (data.status === 'syncing') {
-            addToast('Account syncing', data.message || 'Connecting and refreshing mailboxes.')
+            addToast(t('Account syncing'), data.message || t('Connecting and refreshing mailboxes.'))
           }
           if (data.status === 'error') {
             // Once per failure, not for every retry of a still-broken account.
             if (!syncErrorShown.has(data.account_id)) {
               syncErrorShown.add(data.account_id)
-              addToast('Account sync failed', data.message || 'Account sync could not complete.')
+              addToast(t('Account sync failed'), data.message || t('Account sync could not complete.'))
             }
           } else {
             syncErrorShown.delete(data.account_id)
@@ -396,7 +397,7 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           const open = openMessageIn(data.mailbox_id)
           if (open) {
             open.leave()
-            addToast('Folder reloaded', 'This folder changed on the server and was reloaded.')
+            addToast(t('Folder reloaded'), t('This folder changed on the server and was reloaded.'))
           }
           queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
           queryClient.removeQueries({ queryKey: ['message', data.mailbox_id] })
@@ -411,10 +412,15 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           void handleMailboxesChanged(data.account_id)
           break
         }
+        case 'filter.run_all_done': {
+          addToast(...filterRunAllMessage(event.data as FilterRunAllDone))
+          break
+        }
         case 'filter.run_done': {
           const data = event.data as FilterRunDone
           finishFilterRun(data.filter_id)
-          addToast(...filterRunMessage(filterName(data.filter_id), data))
+          // Runs of "Run all" are summarised by filter.run_all_done.
+          if (!data.run_all) addToast(...filterRunMessage(filterName(data.filter_id), data))
           // mail.moved (bulk) already refreshed the folders; recheck counts
           // in case of an older server or a lost event.
           if (data.moved > 0) {
@@ -469,7 +475,7 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
       if (m?.params.accountId === accountId && m.params.mailboxId && !present.has(m.params.mailboxId)) {
         const inbox = findInbox(after)
         nav(inbox ? `/mailbox/${accountId}/${inbox.id}` : '/accounts', { replace: true })
-        addToast('Folder removed', 'The open folder no longer exists on the server.')
+        addToast(t('Folder removed'), t('The open folder no longer exists on the server.'))
       }
     }
 

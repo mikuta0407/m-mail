@@ -20,6 +20,7 @@ import { useMailboxErrorHandler } from '../../hooks/useMessageActions'
 import { APIError, isAPIError } from '../../api/client'
 import { splitAddrs } from '../../utils/addresses'
 import { registerComposeSaver } from '../../utils/drafts'
+import { t, useT } from '../../i18n'
 import type { Account, DraftRequest, DraftResponse, DraftSource, OutboxItem, SendRequest } from '../../api/types'
 
 const DRAFT_INTERVAL_MS = 30_000
@@ -87,20 +88,25 @@ async function watchOutbox(id: string, addToast: AddToast, queryClient: QueryCli
       delayedShown = true
       const waiting = item.pending_recipients ?? []
       addToast(
-        delivered.length > 0 ? 'Partially delivered' : 'Delivery delayed',
+        delivered.length > 0 ? t('Partially delivered') : t('Delivery delayed'),
         delivered.length > 0
-          ? `Delivered to ${delivered.join(', ')}. Not accepted yet: ${waiting.join(', ') || 'some recipients'}. m-mail keeps retrying them for up to 2 days.`
-          : `${item.error || 'The mail server is not accepting the message yet.'} m-mail keeps retrying for up to 2 days.`,
+          ? t('Delivered to {delivered}. Not accepted yet: {waiting}. m-mail keeps retrying them for up to 2 days.', {
+              delivered: delivered.join(', '),
+              waiting: waiting.join(', ') || t('some recipients'),
+            })
+          : t('{reason} m-mail keeps retrying for up to 2 days.', {
+              reason: item.error || t('The mail server is not accepting the message yet.'),
+            }),
       )
     }
     // Partially delivered: the Sent copy and draft deletion don't wait for
     // the remaining recipients.
     if (delivered.length > 0 && item.status !== 'sent' && item.post_delivery_done) refreshLists()
     if (item.status === 'sent') {
-      addToast('Message sent', 'The queued message was delivered.')
+      addToast(t('Message sent'), t('The queued message was delivered.'))
       const rejected = item.rejected_recipients ?? []
       if (rejected.length > 0) {
-        addToast('Some recipients were rejected', `Not delivered to: ${rejected.join(', ')}`)
+        addToast(t('Some recipients were rejected'), t('Not delivered to: {recipients}', { recipients: rejected.join(', ') }))
       }
       await followUp(item)
       refreshLists()
@@ -111,27 +117,30 @@ async function watchOutbox(id: string, addToast: AddToast, queryClient: QueryCli
       // failure: give it a moment before reporting.
       item = await followUp(item)
       if (item.draft_saved) refreshLists()
-      const reason = item.error || 'The queued message could not be delivered.'
+      const reason = item.error || t('The queued message could not be delivered.')
       addToast(
-        'Message failed',
-        item.draft_saved ? `${reason} The message was saved to Drafts.` : reason,
+        t('Message failed'),
+        item.draft_saved ? t('{reason} The message was saved to Drafts.', { reason }) : reason,
       )
       return
     }
   }
   if (last?.delivered_to?.length) {
     addToast(
-      'Still retrying some recipients',
-      `Delivered to ${last.delivered_to.join(', ')}; m-mail keeps retrying the others in the background (for up to 2 days).`,
+      t('Still retrying some recipients'),
+      t('Delivered to {delivered}; m-mail keeps retrying the others in the background (for up to 2 days).', {
+        delivered: last.delivered_to.join(', '),
+      }),
     )
     return
   }
   addToast(
-    'Message still queued',
-    'm-mail keeps retrying in the background (for up to 2 days). Check the Sent folder later; if it fails, the message is saved to Drafts.',
+    t('Message still queued'),
+    t('m-mail keeps retrying in the background (for up to 2 days). Check the Sent folder later; if it fails, the message is saved to Drafts.'),
   )
 }
 
+// English keys; translated where rendered.
 const TITLES: Record<ComposeMode, string> = {
   new: 'New Message',
   reply: 'Reply',
@@ -210,6 +219,9 @@ export default function ComposeModal() {
   const { compose, closeCompose, addToast, registerComposeGuard, setComposeDraft } = useApp()
   const { handleStale } = useMailboxErrorHandler()
   const queryClient = useQueryClient()
+  // Re-render on a language change; texts use the imported t, which also
+  // serves callbacks and effects at call time.
+  useT()
   const titleId = useId()
   const toInputRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLTextAreaElement>(null)
@@ -403,7 +415,7 @@ export default function ComposeModal() {
       saveDraft().then(
         (saved) => {
           if (!saved || doneRef.current) return
-          setDraftStatus('Draft saved')
+          setDraftStatus(t('Draft saved'))
           setTimeout(() => setDraftStatus(null), 2000)
         },
         () => {
@@ -429,11 +441,11 @@ export default function ComposeModal() {
       return true
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err)
-      if (confirm(`The message being written could not be saved as a draft (${reason}).\n\nDiscard it and continue?`)) {
+      if (confirm(t('The message being written could not be saved as a draft ({reason}).\n\nDiscard it and continue?', { reason }))) {
         doneRef.current = true
         return true
       }
-      setError(`Failed to save draft: ${reason}`)
+      setError(t('Failed to save draft: {reason}', { reason }))
       return false
     }
   }, [saveDraft])
@@ -452,8 +464,8 @@ export default function ComposeModal() {
       mountedRef.current = false
       if (doneRef.current) return
       saveDraftRef.current().then(
-        (saved) => { if (saved) addToast('Draft saved', 'The unsent message was saved to Drafts.') },
-        (err: unknown) => addToast('Draft not saved', err instanceof Error ? err.message : String(err)),
+        (saved) => { if (saved) addToast(t('Draft saved'), t('The unsent message was saved to Drafts.')) },
+        (err: unknown) => addToast(t('Draft not saved'), err instanceof Error ? err.message : String(err)),
       )
     }
   }, [addToast])
@@ -502,7 +514,7 @@ export default function ComposeModal() {
       }
     },
     onSuccess: (res, { req, otherDraft }) => {
-      addToast('Message queued', 'm-mail will send it from the outbox.')
+      addToast(t('Message queued'), t('m-mail will send it from the outbox.'))
       void watchOutbox(res.outbox_id, addToast, queryClient)
       if (req.draft_mailbox_id) {
         queryClient.invalidateQueries({ queryKey: ['messages', req.draft_mailbox_id] })
@@ -520,7 +532,7 @@ export default function ComposeModal() {
     onError: (err: Error) => {
       if (!mountedRef.current) {
         // This window was already replaced: report it some other way.
-        addToast('Message not sent', err.message)
+        addToast(t('Message not sent'), err.message)
         return
       }
       doneRef.current = false
@@ -549,7 +561,7 @@ export default function ComposeModal() {
     const bccList = splitAddrs(bcc)
 
     if (!toList.length || !subject) {
-      setError('To and Subject are required')
+      setError(t('To and Subject are required'))
       sendingRef.current = false
       setSending(false)
       return false
@@ -613,7 +625,7 @@ export default function ComposeModal() {
   }
 
   async function handleDiscard() {
-    if (hasContent() && !confirm('Discard this draft?')) {
+    if (hasContent() && !confirm(t('Discard this draft?'))) {
       return
     }
     setClosing(true)
@@ -640,7 +652,7 @@ export default function ComposeModal() {
     } catch (err) {
       doneRef.current = false
       setClosing(false)
-      setError(`Failed to save draft: ${err instanceof Error ? err.message : String(err)}`)
+      setError(t('Failed to save draft: {reason}', { reason: err instanceof Error ? err.message : String(err) }))
       return
     }
     closeSelf()
@@ -689,15 +701,15 @@ export default function ComposeModal() {
         }}
       >
         <Heading id={titleId} size="2" style={{ color: 'white' }}>
-          {TITLES[compose.mode ?? 'new']}
+          {t(TITLES[compose.mode ?? 'new'])}
         </Heading>
         <IconButton
           variant="ghost"
           size="1"
           onClick={handleClose}
           disabled={busy}
-          title="Save draft and close"
-          aria-label="Save draft and close"
+          title={t('Save draft and close')}
+          aria-label={t('Save draft and close')}
           style={{ color: 'white' }}
         >
           ✕
@@ -707,9 +719,9 @@ export default function ComposeModal() {
       <Flex direction="column" gap="0" px="3" py="2" style={{ flex: 1 }}>
         {/* From account selector */}
         <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
-          <Text size="2" color="gray" style={{ minWidth: 44 }}>From</Text>
+          <Text size="2" color="gray" style={{ minWidth: 44 }}>{t('From')}</Text>
           <Select.Root value={accountId} onValueChange={setAccountId} size="1">
-            <Select.Trigger variant="ghost" aria-label="From account" />
+            <Select.Trigger variant="ghost" aria-label={t('From account')} />
             <Select.Content>
               {accounts?.map((a) => (
                 <Select.Item key={a.id} value={a.id}>
@@ -721,12 +733,12 @@ export default function ComposeModal() {
         </Flex>
 
         <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
-          <Text size="2" color="gray" style={{ minWidth: 44 }}>To</Text>
+          <Text size="2" color="gray" style={{ minWidth: 44 }}>{t('To')}</Text>
           <TextField.Root
             variant="soft"
             size="1"
             ref={toInputRef}
-            aria-label="To"
+            aria-label={t('To')}
             placeholder="recipient@example.com"
             value={to}
             onChange={(e) => setTo(e.target.value)}
@@ -761,12 +773,12 @@ export default function ComposeModal() {
         </Flex>
 
         <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
-          <Text size="2" color="gray" style={{ minWidth: 44 }}>Subject</Text>
+          <Text size="2" color="gray" style={{ minWidth: 44 }}>{t('Subject')}</Text>
           <TextField.Root
             variant="soft"
             size="1"
             placeholder=""
-            aria-label="Subject"
+            aria-label={t('Subject')}
             value={subject}
             onChange={(e) => setSubject(e.target.value)}
             style={{ flex: 1, border: 'none', background: 'transparent' }}
@@ -775,8 +787,8 @@ export default function ComposeModal() {
 
         <TextArea
           ref={bodyRef}
-          aria-label="Message body"
-          placeholder="Write your message..."
+          aria-label={t('Message body')}
+          placeholder={t('Write your message...')}
           value={bodyText}
           onChange={(e) => setBodyText(e.target.value)}
           onSelect={(e) => {
@@ -797,13 +809,13 @@ export default function ComposeModal() {
               loading={sending}
               disabled={closing}
             >
-              Send
+              {t('Send')}
             </Button>
             {/* Signatures are only added to new messages automatically. */}
             <DropdownMenu.Root>
               <DropdownMenu.Trigger disabled={busy || !signatures?.length}>
-                <Button variant="soft" color="gray" size="2" title="Insert signature">
-                  Signature
+                <Button variant="soft" color="gray" size="2" title={t('Insert signature')}>
+                  {t('Signature')}
                   <DropdownMenu.TriggerIcon />
                 </Button>
               </DropdownMenu.Trigger>
@@ -811,14 +823,14 @@ export default function ComposeModal() {
               <DropdownMenu.Content style={{ zIndex: 1001 }}>
                 {signatures?.map((sig) => (
                   <DropdownMenu.Item key={sig.id} onSelect={() => insertSignature(sig.body)}>
-                    {sig.name || '(unnamed)'}
-                    {sig.is_default ? ' (default)' : ''}
+                    {sig.name || t('(unnamed)')}
+                    {sig.is_default ? t(' (default)') : ''}
                   </DropdownMenu.Item>
                 ))}
               </DropdownMenu.Content>
             </DropdownMenu.Root>
           </Flex>
-          <IconButton variant="ghost" color="red" size="2" onClick={handleDiscard} disabled={busy} title="Discard draft" aria-label="Discard draft">
+          <IconButton variant="ghost" color="red" size="2" onClick={handleDiscard} disabled={busy} title={t('Discard draft')} aria-label={t('Discard draft')}>
             🗑
           </IconButton>
         </Flex>

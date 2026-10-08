@@ -5,12 +5,14 @@ import { Box, Card, Flex, Heading, Text, TextField, Button, Spinner } from '@rad
 import { register, getRegistrationStatus } from '../api/auth'
 import { getAppConfig } from '../api/config'
 import { useApp } from '../store/AppContext'
+import { useT } from '../i18n'
 
 const MAX_PASSWORD_BYTES = 72
 
 export default function RegisterPage() {
   const navigate = useNavigate()
   const { setUser } = useApp()
+  const t = useT()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -31,7 +33,7 @@ export default function RegisterPage() {
     setError(null)
     // bcrypt only uses the first 72 bytes; the server rejects longer passwords.
     if (new TextEncoder().encode(password).length > MAX_PASSWORD_BYTES) {
-      setError(`Password is too long (max ${MAX_PASSWORD_BYTES} bytes).`)
+      setError(t('Password is too long (max {n} bytes).', { n: MAX_PASSWORD_BYTES }))
       return
     }
     setLoading(true)
@@ -46,7 +48,7 @@ export default function RegisterPage() {
       setUser(user)
       navigate('/', { replace: true })
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Registration failed'
+      const message = err instanceof Error ? err.message : t('Registration failed')
       setError(message)
     } finally {
       setLoading(false)
@@ -62,13 +64,13 @@ export default function RegisterPage() {
             <Flex justify="center"><Spinner /></Flex>
           ) : !registration?.enabled ? (
             <Text size="2" align="center" color="gray">
-              Registration is disabled. Ask an administrator to enable it.
+              {t('Registration is disabled. Ask an administrator to enable it.')}
             </Text>
           ) : (
           <form onSubmit={handleSubmit}>
             <Flex direction="column" gap="3">
               <Box>
-                <Text as="label" size="2" weight="medium" htmlFor="email">Email</Text>
+                <Text as="label" size="2" weight="medium" htmlFor="email">{t('Email')}</Text>
                 <TextField.Root
                   id="email"
                   type="email"
@@ -80,11 +82,11 @@ export default function RegisterPage() {
                 />
               </Box>
               <Box>
-                <Text as="label" size="2" weight="medium" htmlFor="password">Password</Text>
+                <Text as="label" size="2" weight="medium" htmlFor="password">{t('Password')}</Text>
                 <TextField.Root
                   id="password"
                   type="password"
-                  placeholder="At least 8 characters"
+                  placeholder={t('At least 8 characters')}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required
@@ -96,14 +98,14 @@ export default function RegisterPage() {
                 <Text size="2" color="red">{error}</Text>
               )}
               <Button type="submit" loading={loading} style={{ width: '100%' }}>
-                Create account
+                {t('Create account')}
               </Button>
             </Flex>
           </form>
           )}
           <Text size="2" align="center" color="gray">
-            Already have an account?{' '}
-            <Link to="/login" style={{ color: 'var(--accent-9)' }}>Sign in</Link>
+            {t('Already have an account?')}{' '}
+            <Link to="/login" style={{ color: 'var(--accent-9)' }}>{t('Sign in')}</Link>
           </Text>
         </Flex>
       </Card>

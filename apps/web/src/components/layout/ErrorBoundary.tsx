@@ -1,5 +1,6 @@
 import { Component, type ReactNode } from 'react'
 import { Flex, Text, Button } from '@radix-ui/themes'
+import { t } from '../../i18n'
 
 interface Props {
   children: ReactNode
@@ -43,13 +44,13 @@ export class ErrorBoundary extends Component<Props, State> {
           style={{ height: '100%', padding: 'var(--space-6)' }}
         >
           <Text size="4" weight="bold" color="red">
-            Something went wrong
+            {t('Something went wrong')}
           </Text>
           <Text size="2" color="gray" style={{ maxWidth: 400, textAlign: 'center' }}>
             {this.state.message}
           </Text>
           <Button variant="soft" onClick={this.handleReset}>
-            Try again
+            {t('Try again')}
           </Button>
         </Flex>
       )

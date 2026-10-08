@@ -35,6 +35,7 @@ As of 2026-06-18:
 - Reply, reply-all, forward, CC/BCC, and default signatures
 - SSE-based new-mail, unread-count, flag, and sync-status updates
 - Per-folder notification settings and optional desktop notifications
+- English and Japanese UI (Settings → Appearance → Language; Auto follows the browser)
 - React UI with sidebar, mailbox tree, three layout modes, dark/system theme, search, account settings, signatures, filters, context menus, D&D move, and multi-select move
 - Docker image and `docker compose` setup with persistent SQLite data
 
@@ -155,7 +156,7 @@ All runtime configuration comes from environment variables or `.env`.
 | `MAX_ACCOUNTS_PER_USER` | no | Mail accounts each user can add, default `3`; `0` = unlimited. Every account keeps IMAP connections open on the server |
 | `MAX_MESSAGE_SIZE_MB` | no | Largest message the server loads to display it, download it or its attachments, default `50`. Larger messages are refused with `413` |
 | `SECURE` | no | Set to `true` whenever the app is reached over HTTPS — including behind a TLS-terminating reverse proxy — so session/CSRF cookies get the `Secure` flag. Leave unset only for local plain-HTTP development; the server logs a warning at startup while it is not `true` |
-| `APP_NAME` | no | UI app name, default `m-mail` |
+| `APP_NAME` | no | UI app name, default `m-mail`. An admin can override it under Settings → Administration (reset goes back to this value) |
 | `ACCENT_COLOR` | no | Radix UI accent color token, default `blue` |
 | `ALLOW_REGISTRATION` | no | `true`/`false`: force self-registration on/off for users after the first. When set, the admin toggle in the UI is locked. Unset (default): the admin decides (initially open) |
 | `TRUSTED_PROXIES` | no | Comma-separated IPs/CIDRs of reverse proxies (e.g. `127.0.0.1,10.0.0.0/8`) whose `X-Forwarded-For` / `X-Real-IP` are trusted for the client IP. Unset: these headers are ignored. Set this when running behind a proxy, otherwise all clients share the proxy's login rate-limit bucket |
@@ -268,10 +269,13 @@ For the current MVP these remain local preferences rather than server-side setti
 - Each filter has one or more source mailbox conditions, one target mailbox, and up to 64 total conditions.
 - Conditions can match `from`, `to`, `Subject`, arbitrary header name/value pairs, and source mailboxes.
 - A filter can require all non-mailbox conditions to match, or any non-mailbox condition to match.
+- Filters are tried from top to bottom in the order shown in Settings; the first enabled filter that matches moves the message and later ones are not tried for it. Reorder them by dragging the ⠿ handle or with the ↑ / ↓ buttons (`PUT /api/filters/order`); new and imported filters are added at the end.
 - The `to` condition matches the To header only (not Cc).
 - Matching messages are moved with the IMAP move path. The UI receives SSE updates for both source and target folders so message lists and unread counts refresh after the move.
 - Filters apply automatically to new mail: mail that was already there when a filter was created or enabled (or a source was added) is left alone. Mail that arrived while m-mail was stopped is caught up from the last processed position after a restart (without desktop notifications).
 - A message whose move failed is retried on the next pass. Failures that retrying cannot fix (quota exceeded, no permission, ...) at once, and other server refusals after 3 consecutive attempts, leave the message unmoved (announced as new mail if the folder is watched) so the messages after it are still filtered. Connection errors are always retried.
+- "Run all" runs every enabled filter like "Run now", one after another from the top of the list (so a message matching an earlier filter is moved by that one first), and reports the totals once all are done.
+- Messages moved by automatic filtering are logged at INFO level (`imap: filter moved message` with the filter name, source and target folder and UID; no addresses or subjects), and the result of every "Run now" / "Run all" run as `filter run done` / `filter run all done`.
 - "Run now" on a filter applies it to all existing messages in its source mailboxes (disabled filters can be run too). It runs in the background and reports the result (scanned / matched / moved / skipped) when done. Messages the server refuses to move (e.g. over quota) are skipped and the run goes on; a run stopped by its 30-minute limit or a connection error continues where it stopped the next time.
 - Enabled filters that would move messages around in a loop (e.g. INBOX → X and X → INBOX) are rejected on save. A `\Noselect` folder can be neither a target nor a source, and a filter whose only source is its target is rejected.
 - If a source mailbox disappears from the server, that condition is removed from its filters. A filter with other sources left keeps running on them; one left without any source is disabled.

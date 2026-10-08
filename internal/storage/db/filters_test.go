@@ -2,6 +2,7 @@ package db_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	storagedb "github.com/mikuta0407/m-mail/internal/storage/db"
@@ -101,5 +102,73 @@ func TestFilterConditionLimit(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("CreateFilter with %d conditions succeeded, want error", len(conditions))
+	}
+}
+
+func TestReorderFilters(t *testing.T) {
+	ctx := context.Background()
+	database := openTestDB(t)
+	userID, accountID := createMailboxTestAccount(t, database)
+	source, err := database.UpsertMailbox(ctx, accountID, storagedb.MailboxUpsertParams{Name: "INBOX", Delimiter: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := database.UpsertMailbox(ctx, accountID, storagedb.MailboxUpsertParams{Name: "Archive", Delimiter: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, name := range []string{"a", "b", "c"} {
+		f, err := database.CreateFilter(ctx, userID, storagedb.FilterParams{
+			AccountID: accountID, Name: name, Enabled: true, TargetMailboxID: target.ID,
+			Conditions: []storagedb.FilterCondition{{Field: "mailbox", Value: source.ID}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, f.ID)
+	}
+	names := func(filters []storagedb.MailFilter) string {
+		var s string
+		for _, f := range filters {
+			s += f.Name
+		}
+		return s
+	}
+
+	if err := database.ReorderFilters(ctx, userID, []string{ids[2], ids[0], ids[1]}); err != nil {
+		t.Fatal(err)
+	}
+	if all, _ := database.ListFilters(ctx, userID); names(all) != "cab" {
+		t.Fatalf("order after reorder: %s", names(all))
+	}
+	// Evaluation uses the same order.
+	if enabled, _ := database.ListEnabledFiltersForAccount(ctx, accountID); names(enabled) != "cab" {
+		t.Fatalf("evaluation order: %s", names(enabled))
+	}
+	// A new filter goes last.
+	if _, err := database.CreateFilter(ctx, userID, storagedb.FilterParams{
+		AccountID: accountID, Name: "d", TargetMailboxID: target.ID,
+		Conditions: []storagedb.FilterCondition{{Field: "mailbox", Value: source.ID}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	all, _ := database.ListFilters(ctx, userID)
+	if names(all) != "cabd" {
+		t.Fatalf("order after create: %s", names(all))
+	}
+
+	for _, bad := range [][]string{
+		{ids[0], ids[1], ids[2]},                 // one missing
+		{ids[0], ids[1], ids[2], ids[2]},         // repeated
+		{ids[0], ids[1], ids[2], "unknown-id"},   // not the user's
+		{ids[0], ids[1], ids[2], all[3].ID, "x"}, // one too many
+	} {
+		if err := database.ReorderFilters(ctx, userID, bad); !errors.Is(err, storagedb.ErrFilterOrderMismatch) {
+			t.Fatalf("ReorderFilters(%v) = %v, want mismatch", bad, err)
+		}
+	}
+	if all, _ := database.ListFilters(ctx, userID); names(all) != "cabd" {
+		t.Fatalf("order changed by a rejected reorder: %s", names(all))
 	}
 }

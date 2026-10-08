@@ -9,6 +9,7 @@ import type { Mailbox, MessageListResponse } from '../api/types'
 import { draftComposeOptions } from '../utils/drafts'
 import { findInbox, isDraftsMailbox } from '../utils/mailbox'
 import { beginLocalRemoval } from '../utils/localRemovals'
+import { t } from '../i18n'
 
 const UIDVALIDITY_CHANGED = 'UIDVALIDITY_CHANGED'
 const CONFIRM_PERMANENT_DELETE = 'CONFIRM_PERMANENT_DELETE'
@@ -18,7 +19,8 @@ const NOT_FOUND = 'NOT_FOUND'
 // folder list (a mailboxes.changed event follows).
 export const MAILBOX_NOT_FOUND = 'MAILBOX_NOT_FOUND'
 
-// Wording for error codes whose server message is terse.
+// Wording for error codes whose server message is terse (English keys,
+// translated in errorMessage).
 const CODE_MESSAGES: Record<string, string> = {
   MAILBOX_NOT_FOUND: 'The folder no longer exists on the mail server.',
   SAME_MAILBOX: 'The message is already in that folder.',
@@ -26,7 +28,7 @@ const CODE_MESSAGES: Record<string, string> = {
 }
 
 function errorMessage(err: unknown): string {
-  if (err instanceof APIError && CODE_MESSAGES[err.code]) return CODE_MESSAGES[err.code]
+  if (err instanceof APIError && CODE_MESSAGES[err.code]) return t(CODE_MESSAGES[err.code])
   return err instanceof Error ? err.message : String(err)
 }
 
@@ -56,7 +58,7 @@ export function useMailboxErrorHandler() {
 
   const handleStale = useCallback((err: unknown, mailboxId: string): boolean => {
     if (isAPIError(err, MAILBOX_NOT_FOUND)) {
-      addToast('Folder not found', 'The folder no longer exists on the mail server; the folder list is being refreshed.')
+      addToast(t('Folder not found'), t('The folder no longer exists on the mail server; the folder list is being refreshed.'))
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
       queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
       queryClient.invalidateQueries({ queryKey: ['search'] })
@@ -64,7 +66,7 @@ export function useMailboxErrorHandler() {
       return true
     }
     if (!isAPIError(err, UIDVALIDITY_CHANGED)) return false
-    addToast('Folder reloaded', 'This folder changed on the server and was reloaded.')
+    addToast(t('Folder reloaded'), t('This folder changed on the server and was reloaded.'))
     queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
     queryClient.removeQueries({ queryKey: ['message', mailboxId] })
     queryClient.invalidateQueries({ queryKey: ['search'] })
@@ -156,7 +158,7 @@ function useAfterRemoval() {
 }
 
 function countLabel(n: number): string {
-  return n === 1 ? '1 message' : `${n} messages`
+  return n === 1 ? t('1 message') : t('{n} messages', { n })
 }
 
 export function useMoveMessages() {
@@ -164,31 +166,34 @@ export function useMoveMessages() {
   const { handleStale } = useMailboxErrorHandler()
   const afterRemoval = useAfterRemoval()
 
-  return useCallback(async (t: BulkTarget & { targetMailboxId: string }) => {
-    const endRemoval = beginLocalRemoval(t.mailboxId, t.uids)
+  return useCallback(async (target: BulkTarget & { targetMailboxId: string }) => {
+    const endRemoval = beginLocalRemoval(target.mailboxId, target.uids)
     const results = await Promise.allSettled(
-      t.uids.map((uid) => moveMessage(t.mailboxId, uid, t.targetMailboxId, t.uidValidity)),
+      target.uids.map((uid) => moveMessage(target.mailboxId, uid, target.targetMailboxId, target.uidValidity)),
     ).finally(endRemoval)
-    const moved = t.uids.filter((_, i) => results[i].status === 'fulfilled')
+    const moved = target.uids.filter((_, i) => results[i].status === 'fulfilled')
     // Already gone (moved or deleted elsewhere): drop them from the list too.
-    const gone = t.uids.filter((_, i) => {
+    const gone = target.uids.filter((_, i) => {
       const r = results[i]
       return r.status === 'rejected' && isAPIError(r.reason, NOT_FOUND)
     })
     const failures = results.filter((r): r is PromiseRejectedResult =>
       r.status === 'rejected' && !isAPIError(r.reason, NOT_FOUND))
-    afterRemoval(t, [...moved, ...gone], t.targetMailboxId)
+    afterRemoval(target, [...moved, ...gone], target.targetMailboxId)
 
     if (failures.length === 0) {
-      addToast('Moved', gone.length > 0
-        ? `${countLabel(moved.length)} moved; ${countLabel(gone.length)} had already left this folder.`
-        : `${countLabel(moved.length)} moved.`)
+      addToast(t('Moved'), gone.length > 0
+        ? t('{moved} moved; {gone} had already left this folder.', {
+            moved: countLabel(moved.length),
+            gone: countLabel(gone.length),
+          })
+        : t('{count} moved.', { count: countLabel(moved.length) }))
       return
     }
-    if (failures.some((f) => handleStale(f.reason, t.mailboxId))) return
+    if (failures.some((f) => handleStale(f.reason, target.mailboxId))) return
     addToast(
-      moved.length > 0 ? `Moved ${moved.length} of ${t.uids.length}` : 'Move failed',
-      `${countLabel(failures.length)} could not be moved: ${errorMessage(failures[0].reason)}`,
+      moved.length > 0 ? t('Moved {moved} of {total}', { moved: moved.length, total: target.uids.length }) : t('Move failed'),
+      t('{count} could not be moved: {error}', { count: countLabel(failures.length), error: errorMessage(failures[0].reason) }),
     )
   }, [addToast, handleStale, afterRemoval])
 }
@@ -204,10 +209,10 @@ export function useDeleteMessages() {
   const afterRemoval = useAfterRemoval()
   const [pendingPermanent, setPendingPermanent] = useState<BulkTarget | null>(null)
 
-  const run = useCallback(async (t: BulkTarget, permanent: boolean) => {
-    const endRemoval = beginLocalRemoval(t.mailboxId, t.uids)
+  const run = useCallback(async (target: BulkTarget, permanent: boolean) => {
+    const endRemoval = beginLocalRemoval(target.mailboxId, target.uids)
     const results = await Promise.allSettled(
-      t.uids.map((uid) => deleteMessage(t.mailboxId, uid, { uidValidity: t.uidValidity, permanent })),
+      target.uids.map((uid) => deleteMessage(target.mailboxId, uid, { uidValidity: target.uidValidity, permanent })),
     ).finally(endRemoval)
     const deleted: number[] = []
     const needConfirm: number[] = []
@@ -216,31 +221,35 @@ export function useDeleteMessages() {
     let trashId: string | undefined
     results.forEach((r, i) => {
       if (r.status === 'fulfilled') {
-        deleted.push(t.uids[i])
+        deleted.push(target.uids[i])
         trashId ??= r.value?.target_mailbox_id
       } else if (!permanent && isAPIError(r.reason, CONFIRM_PERMANENT_DELETE)) {
-        needConfirm.push(t.uids[i])
+        needConfirm.push(target.uids[i])
       } else if (isAPIError(r.reason, NOT_FOUND)) {
         // Already gone (moved or deleted elsewhere).
-        gone.push(t.uids[i])
+        gone.push(target.uids[i])
       } else {
         failures.push(r.reason)
       }
     })
 
-    if (deleted.length > 0 || gone.length > 0) afterRemoval(t, [...deleted, ...gone], trashId)
-    if (needConfirm.length > 0) setPendingPermanent({ ...t, uids: needConfirm })
+    if (deleted.length > 0 || gone.length > 0) afterRemoval(target, [...deleted, ...gone], trashId)
+    if (needConfirm.length > 0) setPendingPermanent({ ...target, uids: needConfirm })
 
     if (failures.length > 0) {
-      if (failures.some((f) => handleStale(f, t.mailboxId))) return
+      if (failures.some((f) => handleStale(f, target.mailboxId))) return
       addToast(
-        'Delete failed',
-        `${countLabel(failures.length)} could not be deleted: ${errorMessage(failures[0])}`,
+        t('Delete failed'),
+        t('{count} could not be deleted: {error}', { count: countLabel(failures.length), error: errorMessage(failures[0]) }),
       )
     } else if (deleted.length > 0) {
-      addToast(permanent ? 'Deleted' : 'Moved to Trash', `${countLabel(deleted.length)} ${permanent ? 'deleted permanently' : 'moved to Trash'}.`)
+      const count = countLabel(deleted.length)
+      addToast(
+        permanent ? t('Deleted') : t('Moved to Trash'),
+        permanent ? t('{count} deleted permanently.', { count }) : t('{count} moved to Trash.', { count }),
+      )
     } else if (gone.length > 0) {
-      addToast('Already removed', `${countLabel(gone.length)} had already left this folder.`)
+      addToast(t('Already removed'), t('{count} had already left this folder.', { count: countLabel(gone.length) }))
     }
   }, [addToast, handleStale, afterRemoval])
 
@@ -268,7 +277,7 @@ export function useOpenDraft() {
   const { reportError } = useMailboxErrorHandler()
 
   return useCallback(async (accountId: string, mailboxId: string, uid: number, uidValidity?: number) => {
-    const alreadyOpen = () => addToast('Draft already open', 'This draft is being edited in the compose window.')
+    const alreadyOpen = () => addToast(t('Draft already open'), t('This draft is being edited in the compose window.'))
     if (isDraftInCompose(mailboxId, uid)) {
       alreadyOpen()
       return
@@ -292,7 +301,7 @@ export function useOpenDraft() {
         return draftComposeOptions(detail, accountId, mailboxId)
       })
     } catch (err) {
-      reportError(err, mailboxId, 'Failed to open draft')
+      reportError(err, mailboxId, t('Failed to open draft'))
     }
   }, [queryClient, openCompose, isDraftInCompose, composeDraftUidUnknown, addToast, reportError])
 }
@@ -343,6 +352,6 @@ export function useLeaveGoneMailbox() {
     const inbox = findInbox(mailboxes)
     navigate(inbox ? `/mailbox/${accountId}/${inbox.id}` : '/accounts', { replace: true })
     // Same wording as useSSE's mailboxes.changed handler: shown once.
-    addToast('Folder removed', 'The open folder no longer exists on the server.')
+    addToast(t('Folder removed'), t('The open folder no longer exists on the server.'))
   }, [queryClient, navigate, addToast, clearChecked])
 }

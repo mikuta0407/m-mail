@@ -8,6 +8,7 @@ import { listAccounts, createAccount, updateAccount, deleteAccount, testConnecti
 import { getAppConfig } from '../api/config'
 import type { CreateAccountRequest, UpdateAccountRequest } from '../api/accounts'
 import type { Account } from '../api/types'
+import { useT } from '../i18n'
 
 type FormData = CreateAccountRequest & { id?: string }
 
@@ -47,6 +48,7 @@ function AccountForm({
   isPending: boolean
   error: string | null
 }) {
+  const t = useT()
   const [form, setForm] = useState<FormData>(initial)
   const [testStatus, setTestStatus] = useState<'idle' | 'loading' | 'ok' | 'error'>('idle')
   const [testError, setTestError] = useState<string | null>(null)
@@ -65,7 +67,7 @@ function AccountForm({
     const imap = parsePort(imapPort)
     const smtp = parsePort(smtpPort)
     if (imap === null || smtp === null) {
-      setPortError(`Enter a valid ${imap === null ? 'IMAP' : 'SMTP'} port (1-65535).`)
+      setPortError(t('Enter a valid {protocol} port (1-65535).', { protocol: imap === null ? 'IMAP' : 'SMTP' }))
       return null
     }
     setPortError(null)
@@ -98,44 +100,44 @@ function AccountForm({
       setTestStatus('ok')
     } catch (e: unknown) {
       setTestStatus('error')
-      setTestError(e instanceof Error ? e.message : 'Connection failed')
+      setTestError(e instanceof Error ? e.message : t('Connection failed'))
     }
   }
 
   return (
     <Flex direction="column" gap="3" mt="3">
       <Box>
-        <Text size="2" weight="medium">Account Label</Text>
-        <Text size="1" color="gray">Shown only in this app (e.g. "Work Gmail")</Text>
-        <TextField.Root mt="1" placeholder="Work Gmail" value={form.display_name} onChange={(e) => field('display_name', e.target.value)} />
+        <Text size="2" weight="medium">{t('Account Label')}</Text>
+        <Text size="1" color="gray">{t('Shown only in this app (e.g. "Work Gmail")')}</Text>
+        <TextField.Root mt="1" placeholder={t('Work Gmail')} value={form.display_name} onChange={(e) => field('display_name', e.target.value)} />
       </Box>
       <Box>
-        <Text size="2" weight="medium">Sender Name</Text>
-        <Text size="1" color="gray">Shown to recipients in From: (e.g. "John Doe")</Text>
-        <TextField.Root mt="1" placeholder="John Doe" value={form.sender_name} onChange={(e) => field('sender_name', e.target.value)} />
+        <Text size="2" weight="medium">{t('Sender Name')}</Text>
+        <Text size="1" color="gray">{t('Shown to recipients in From: (e.g. "John Doe")')}</Text>
+        <TextField.Root mt="1" placeholder={t('John Doe')} value={form.sender_name} onChange={(e) => field('sender_name', e.target.value)} />
       </Box>
       <Box>
-        <Text size="2" weight="medium">Username</Text>
-        <Text size="1" color="gray">IMAP/SMTP login name</Text>
+        <Text size="2" weight="medium">{t('Username')}</Text>
+        <Text size="1" color="gray">{t('IMAP/SMTP login name')}</Text>
         <TextField.Root mt="1" placeholder="you@example.com" value={form.username} onChange={(e) => field('username', e.target.value)} />
       </Box>
       <Box>
-        <Text size="2" weight="medium">Email Address</Text>
-        <Text size="1" color="gray">Used as the From: address (leave blank if same as username)</Text>
+        <Text size="2" weight="medium">{t('Email Address')}</Text>
+        <Text size="1" color="gray">{t('Used as the From: address (leave blank if same as username)')}</Text>
         <TextField.Root mt="1" type="email" placeholder={form.username.includes('@') ? form.username : 'you@example.com'} value={form.email_address} onChange={(e) => field('email_address', e.target.value)} />
       </Box>
       <Box>
-        <Text size="2" weight="medium">Password {isEdit && <Text size="1" color="gray">(leave blank to keep current)</Text>}</Text>
+        <Text size="2" weight="medium">{t('Password')} {isEdit && <Text size="1" color="gray">{t('(leave blank to keep current)')}</Text>}</Text>
         <TextField.Root mt="1" type="password" value={form.password} onChange={(e) => field('password', e.target.value)} />
       </Box>
 
       <Flex gap="3">
         <Box style={{ flex: 1 }}>
-          <Text size="2" weight="medium">IMAP Host</Text>
+          <Text size="2" weight="medium">{t('IMAP Host')}</Text>
           <TextField.Root mt="1" placeholder="imap.gmail.com" value={form.imap_host} onChange={(e) => field('imap_host', e.target.value)} />
         </Box>
         <Box style={{ width: 80 }}>
-          <Text size="2" weight="medium">Port</Text>
+          <Text size="2" weight="medium">{t('Port')}</Text>
           <TextField.Root mt="1" type="number" placeholder="993" value={imapPort} onChange={(e) => setImapPort(e.target.value)} />
         </Box>
         <Box style={{ width: 110 }}>
@@ -145,7 +147,7 @@ function AccountForm({
             <Select.Content>
               <Select.Item value="tls">TLS</Select.Item>
               <Select.Item value="starttls">STARTTLS</Select.Item>
-              <Select.Item value="none">None</Select.Item>
+              <Select.Item value="none">{t('None')}</Select.Item>
             </Select.Content>
           </Select.Root>
         </Box>
@@ -153,11 +155,11 @@ function AccountForm({
 
       <Flex gap="3">
         <Box style={{ flex: 1 }}>
-          <Text size="2" weight="medium">SMTP Host</Text>
+          <Text size="2" weight="medium">{t('SMTP Host')}</Text>
           <TextField.Root mt="1" placeholder="smtp.gmail.com" value={form.smtp_host} onChange={(e) => field('smtp_host', e.target.value)} />
         </Box>
         <Box style={{ width: 80 }}>
-          <Text size="2" weight="medium">Port</Text>
+          <Text size="2" weight="medium">{t('Port')}</Text>
           <TextField.Root mt="1" type="number" placeholder="587" value={smtpPort} onChange={(e) => setSmtpPort(e.target.value)} />
         </Box>
         <Box style={{ width: 110 }}>
@@ -167,7 +169,7 @@ function AccountForm({
             <Select.Content>
               <Select.Item value="tls">TLS</Select.Item>
               <Select.Item value="starttls">STARTTLS</Select.Item>
-              <Select.Item value="none">None</Select.Item>
+              <Select.Item value="none">{t('None')}</Select.Item>
             </Select.Content>
           </Select.Root>
         </Box>
@@ -176,9 +178,9 @@ function AccountForm({
       {/* Connection test */}
       <Flex align="center" gap="2">
         <Button size="2" variant="soft" color="gray" onClick={handleTest} loading={testStatus === 'loading'}>
-          Test Connection
+          {t('Test Connection')}
         </Button>
-        {testStatus === 'ok' && <Badge color="green">Connected ✓</Badge>}
+        {testStatus === 'ok' && <Badge color="green">{t('Connected ✓')}</Badge>}
         {testStatus === 'error' && <Text size="2" color="red">{testError}</Text>}
       </Flex>
 
@@ -186,9 +188,9 @@ function AccountForm({
       {error && <Text color="red" size="2">{error}</Text>}
 
       <Flex justify="end" gap="2" mt="2">
-        <Button variant="soft" color="gray" onClick={onClose}>Cancel</Button>
+        <Button variant="soft" color="gray" onClick={onClose}>{t('Cancel')}</Button>
         <Button onClick={handleSubmit} loading={isPending}>
-          {isEdit ? 'Save Changes' : 'Add Account'}
+          {isEdit ? t('Save Changes') : t('Add Account')}
         </Button>
       </Flex>
     </Flex>
@@ -196,6 +198,7 @@ function AccountForm({
 }
 
 export default function AccountsPage() {
+  const t = useT()
   const queryClient = useQueryClient()
   const [addOpen, setAddOpen] = useState(false)
   const [editAccount, setEditAccount] = useState<Account | null>(null)
@@ -256,14 +259,16 @@ export default function AccountsPage() {
   return (
     <Box p="5" style={{ maxWidth: 640 }}>
       <Flex justify="between" align="center" mb="4">
-        <Heading size="5">Mail Accounts</Heading>
+        <Heading size="5">{t('Mail Accounts')}</Heading>
         <Button size="2" disabled={atLimit} onClick={() => { setFormError(null); setAddOpen(true) }}>
-          Add Account
+          {t('Add Account')}
         </Button>
       </Flex>
       {atLimit && (
         <Text as="p" size="2" color="gray" mb="3">
-          You can register up to {maxAccounts} {maxAccounts === 1 ? 'account' : 'accounts'}.
+          {maxAccounts === 1
+            ? t('You can register up to 1 account.')
+            : t('You can register up to {n} accounts.', { n: maxAccounts })}
         </Text>
       )}
 
@@ -272,7 +277,7 @@ export default function AccountsPage() {
           <Text color="red" size="2">{formError}</Text>
         )}
         {accounts?.length === 0 && (
-          <Text color="gray">No accounts yet. Add one to get started.</Text>
+          <Text color="gray">{t('No accounts yet. Add one to get started.')}</Text>
         )}
         {accounts?.map((account) => (
           <Card key={account.id}>
@@ -297,7 +302,7 @@ export default function AccountsPage() {
                   variant="ghost"
                   size="2"
                   onClick={() => {
-                    if (confirm(`Remove account ${account.username}?`)) {
+                    if (confirm(t('Remove account {name}?', { name: account.username }))) {
                       deleteMutation.mutate(account.id)
                     }
                   }}
@@ -313,7 +318,7 @@ export default function AccountsPage() {
       {/* Add dialog */}
       <Dialog.Root open={addOpen} onOpenChange={setAddOpen}>
         <Dialog.Content style={{ maxWidth: 480 }}>
-          <Dialog.Title>Add Mail Account</Dialog.Title>
+          <Dialog.Title>{t('Add Mail Account')}</Dialog.Title>
           <AccountForm
             initial={defaultForm}
             isEdit={false}
@@ -329,7 +334,7 @@ export default function AccountsPage() {
       {editAccount && (
         <Dialog.Root open onOpenChange={(open) => !open && setEditAccount(null)}>
           <Dialog.Content style={{ maxWidth: 480 }}>
-            <Dialog.Title>Edit Account</Dialog.Title>
+            <Dialog.Title>{t('Edit Account')}</Dialog.Title>
             <AccountForm
               initial={{
                 ...editAccount,

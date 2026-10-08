@@ -126,6 +126,34 @@ func (h *FilterHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// PUT /api/filters/order
+// Body {"ids": [...]}: all of the user's filter IDs in the order they are
+// to be evaluated (the first matching filter moves a message). 409
+// FILTER_ORDER_MISMATCH if they are not exactly the user's filters.
+func (h *FilterHandler) Reorder(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body", "BAD_REQUEST")
+		return
+	}
+	if err := h.db.ReorderFilters(r.Context(), userID, req.IDs); errors.Is(err, db.ErrFilterOrderMismatch) {
+		writeError(w, http.StatusConflict, "the filters changed meanwhile; reload them", "FILTER_ORDER_MISMATCH")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
+	filters, err := h.db.ListFilters(r.Context(), userID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
+	writeJSON(w, http.StatusOK, filters)
+}
+
 // POST /api/filters/:filterID/run
 // Applies the filter (even a disabled one) to the messages already in its
 // source mailboxes. The run happens in the background: 202 {"started":
@@ -166,6 +194,40 @@ func (h *FilterHandler) Run(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"started": true})
+}
+
+// POST /api/filters/run-all
+// Runs all enabled filters of the user one after another, from the top of
+// the list (as Run does for one; a filter whose account is not connected
+// fails). 202 {"started": true, "filters": n}; each result arrives as a
+// filter.run_done event with run_all set, the totals as a
+// filter.run_all_done event. 409 FILTER_RUNNING if one of them is running.
+func (h *FilterHandler) RunAll(w http.ResponseWriter, r *http.Request) {
+	userID, _ := h.sessions.GetUserID(r)
+	all, err := h.db.ListFilters(r.Context(), userID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
+		return
+	}
+	filters := slices.DeleteFunc(all, func(f db.MailFilter) bool { return !f.Enabled || f.TargetMailboxID == "" })
+	if len(filters) == 0 {
+		writeError(w, http.StatusBadRequest, "there are no enabled filters", "NO_ENABLED_FILTERS")
+		return
+	}
+	for i, f := range filters {
+		if _, busy := h.running.LoadOrStore(f.ID, struct{}{}); busy {
+			for _, started := range filters[:i] {
+				h.running.Delete(started.ID)
+			}
+			writeError(w, http.StatusConflict, "filter "+f.Name+" is already running", "FILTER_RUNNING")
+			return
+		}
+	}
+	if err := h.manager.StartFilterRunAll(userID, filters, func(id string) { h.running.Delete(id) }); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "the server is shutting down", "UNAVAILABLE")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "filters": len(filters)})
 }
 
 // validateFilterParams checks req for a create (filterID "") or an update

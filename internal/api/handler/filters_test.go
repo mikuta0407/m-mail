@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -74,5 +75,77 @@ func TestFilterCreate_RejectsUselessSources(t *testing.T) {
 	}
 	if filters, _ := db.ListFilters(ctx, user); len(filters) != 1 {
 		t.Fatalf("stored %d filters, want 1", len(filters))
+	}
+}
+
+// "Run all" needs an enabled filter and refuses while one of them runs.
+func TestFilterRunAll(t *testing.T) {
+	db := openTestDB(t)
+	sessions := newTestSessions()
+	manager, _ := newTestManager(t, db)
+	ctx := context.Background()
+	user := createTestUser(t, db, "owner@example.com", "pw")
+	acc, err := db.CreateAccount(ctx, user, storagedb.CreateAccountParams{
+		IMAPHost: "127.0.0.1", IMAPPort: 1, IMAPTLS: "none",
+		SMTPHost: "127.0.0.1", SMTPPort: 1, SMTPTLS: "none",
+		Username: "owner", EncryptedSecret: []byte("x"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := db.UpsertMailbox(ctx, acc.ID, storagedb.MailboxUpsertParams{Name: "INBOX", Delimiter: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.UpsertMailbox(ctx, acc.ID, storagedb.MailboxUpsertParams{Name: "Target", Delimiter: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := storagedb.FilterParams{
+		AccountID: acc.ID, Name: "f", TargetMailboxID: target.ID,
+		Conditions: []storagedb.FilterCondition{{Field: "mailbox", Value: inbox.ID}},
+	}
+
+	h := handler.NewFilterHandler(db, sessions, manager)
+	r := chi.NewRouter()
+	r.Post("/api/filters/run-all", h.RunAll)
+	runAll := func() (int, string) {
+		req := withCookies(httptest.NewRequest(http.MethodPost, "/api/filters/run-all", nil), sessionCookies(t, sessions, user, 0))
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		var res struct {
+			Code string `json:"code"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		return rec.Code, res.Code
+	}
+
+	// Only a disabled filter.
+	if _, err := db.CreateFilter(ctx, user, params); err != nil {
+		t.Fatal(err)
+	}
+	if status, code := runAll(); status != http.StatusBadRequest || code != "NO_ENABLED_FILTERS" {
+		t.Fatalf("no enabled filters: %d %s", status, code)
+	}
+
+	params.Enabled = true
+	if _, err := db.CreateFilter(ctx, user, params); err != nil {
+		t.Fatal(err)
+	}
+	// The account is not connected: the run fails at once and the
+	// filter can be run again.
+	if status, code := runAll(); status != http.StatusAccepted {
+		t.Fatalf("run all: %d %s", status, code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, code := runAll()
+		if status == http.StatusAccepted {
+			break
+		}
+		if code != "FILTER_RUNNING" || time.Now().After(deadline) {
+			t.Fatalf("run all again: %d %s", status, code)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

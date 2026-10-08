@@ -5,6 +5,7 @@ import MessageList from '../components/mailbox/MessageList'
 import MessageView from '../components/message/MessageView'
 import { useApp } from '../store/AppContext'
 import { readStorage, writeStorage } from '../utils/storage'
+import { useT } from '../i18n'
 
 function loadListWidth(): number {
   const saved = parseFloat(readStorage('threePane.listWidth') ?? '')
@@ -18,6 +19,7 @@ function loadSplitPercent(): number {
 
 export default function MailboxPage() {
   const { accountId = '', mailboxId = '', uid: uidParam } = useParams()
+  const t = useT()
   const navigate = useNavigate()
   const { layoutMode } = useApp()
 
@@ -107,7 +109,7 @@ export default function MailboxPage() {
   if (!mailboxId) {
     return (
       <Flex align="center" justify="center" style={{ height: '100%' }}>
-        <Text color="gray">Select a mailbox</Text>
+        <Text color="gray">{t('Select a mailbox')}</Text>
       </Flex>
     )
   }
@@ -149,7 +151,7 @@ export default function MailboxPage() {
             <MessageView key={`${mailboxId}-${selectedUid}`} mailboxId={mailboxId} uid={selectedUid} accountId={accountId} />
           ) : (
             <Flex align="center" justify="center" style={{ height: '100%' }}>
-              <Text color="gray">Select a message</Text>
+              <Text color="gray">{t('Select a message')}</Text>
             </Flex>
           )}
         </Box>
@@ -178,11 +180,11 @@ export default function MailboxPage() {
                 variant="ghost"
                 size="1"
                 onClick={handleBack}
-                title="Back to list"
+                title={t('Back to list')}
               >
                 ←
               </IconButton>
-              <Text size="2" color="gray">Back to list</Text>
+              <Text size="2" color="gray">{t('Back to list')}</Text>
             </Flex>
             <Box style={{ flex: 1, overflow: 'hidden' }}>
               <MessageView key={`${mailboxId}-${selectedUid}`} mailboxId={mailboxId} uid={selectedUid} accountId={accountId} />
@@ -229,7 +231,7 @@ export default function MailboxPage() {
           <MessageView key={`${mailboxId}-${selectedUid}`} mailboxId={mailboxId} uid={selectedUid} accountId={accountId} />
         ) : (
           <Flex align="center" justify="center" style={{ height: '100%' }}>
-            <Text color="gray">Select a message</Text>
+            <Text color="gray">{t('Select a message')}</Text>
           </Flex>
         )}
       </Box>

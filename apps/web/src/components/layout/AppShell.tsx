@@ -20,6 +20,7 @@ import { useApp } from '../../store/AppContext'
 import { listNotificationPrefs } from '../../api/settings'
 import { useMoveMessages } from '../../hooks/useMessageActions'
 import ComposeModal from '../compose/ComposeModal'
+import { useT } from '../../i18n'
 
 interface ActiveDragData {
   type: string
@@ -30,6 +31,7 @@ interface ActiveDragData {
 export default function AppShell() {
   const { user, compose, composeKey, checkedUids, clearChecked, checkedUidValidity } = useApp()
   const location = useLocation()
+  const t = useT()
 
   // Leaving a folder drops its multi-selection. Done here rather than in
   // MessageList, which is not mounted in every layout (two-pane-switch hides
@@ -118,7 +120,7 @@ export default function AppShell() {
   if (activeDrag?.type === 'message') {
     const checked = checkedUids.get(activeDrag.mailboxId)
     const count = checked && checked.has(activeDrag.uid) && checked.size > 1 ? checked.size : 1
-    dragLabel = count === 1 ? '1 message' : `${count} messages`
+    dragLabel = count === 1 ? t('1 message') : t('{n} messages', { n: count })
   }
 
   return (

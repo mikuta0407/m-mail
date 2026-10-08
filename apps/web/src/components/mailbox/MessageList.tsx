@@ -13,6 +13,7 @@ import { messageText } from '../../utils/htmlToText'
 import { isDraftsMailbox, isSentMailbox, moveTargets } from '../../utils/mailbox'
 import { afterFlagsChanged } from '../../utils/messageCache'
 import { readStorage, writeStorage } from '../../utils/storage'
+import { useT } from '../../i18n'
 import type { MessageHeader, Mailbox } from '../../api/types'
 
 type SortField = 'date' | 'subject' | 'from'
@@ -81,6 +82,7 @@ function DraggableMessageRow({
   onDelete: () => void
   onMove: (targetMailboxId: string) => void
 }) {
+  const t = useT()
   const { openCompose } = useApp()
   const { reportError } = useMailboxErrorHandler()
 
@@ -89,7 +91,7 @@ function DraggableMessageRow({
     data: { type: 'message', uid: msg.uid, accountId, mailboxId, uidValidity },
   })
 
-  const fromName = msg.from?.[0]?.name || msg.from?.[0]?.address || '(no sender)'
+  const fromName = msg.from?.[0]?.name || msg.from?.[0]?.address || t('(no sender)')
 
   const isSeen = msg.seen
   const isFlagged = msg.flags?.includes('\\Flagged')
@@ -114,7 +116,7 @@ function DraggableMessageRow({
         },
       })
     } catch (err) {
-      reportError(err, mailboxId, 'Failed to open message')
+      reportError(err, mailboxId, t('Failed to open message'))
     }
   }
 
@@ -133,7 +135,7 @@ function DraggableMessageRow({
     <input
       type="checkbox"
       className="msg-row-check"
-      aria-label={`Select message from ${fromName}: ${msg.subject || '(no subject)'}`}
+      aria-label={t('Select message from {from}: {subject}', { from: fromName, subject: msg.subject || t('(no subject)') })}
       checked={checked}
       onChange={() => {}}
       onClick={(e) => { e.stopPropagation(); onCheck(e) }}
@@ -190,7 +192,7 @@ function DraggableMessageRow({
               weight={isSeen ? 'regular' : 'medium'}
               style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: isSeen ? 'var(--gray-11)' : undefined }}
             >
-              {msg.subject || '(no subject)'}
+              {msg.subject || t('(no subject)')}
             </Text>
             <Text size="1" color="gray" style={{ flexShrink: 0, minWidth: 50, textAlign: 'right' }}>
               {formatDate(msg.date)}
@@ -238,7 +240,7 @@ function DraggableMessageRow({
                 color={isSeen ? 'gray' : undefined}
                 style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
               >
-                {msg.subject || '(no subject)'}
+                {msg.subject || t('(no subject)')}
               </Text>
             </Flex>
           </Flex>
@@ -248,21 +250,21 @@ function DraggableMessageRow({
       <ContextMenu.Content>
         {/* Labels follow the right-clicked message; the action covers the checked set. */}
         <ContextMenu.Item onClick={() => onFlags(isSeen ? { remove: ['\\Seen'] } : { add: ['\\Seen'] })}>
-          {isSeen ? 'Mark as Unread' : 'Mark as Read'}
+          {isSeen ? t('Mark as Unread') : t('Mark as Read')}
         </ContextMenu.Item>
         <ContextMenu.Item onClick={() => onFlags(isFlagged ? { remove: ['\\Flagged'] } : { add: ['\\Flagged'] })}>
-          {isFlagged ? 'Unflag' : 'Flag'}
+          {isFlagged ? t('Unflag') : t('Flag')}
         </ContextMenu.Item>
         <ContextMenu.Separator />
         <ContextMenu.Item color="red" onClick={onDelete}>
-          Delete
+          {t('Delete')}
         </ContextMenu.Item>
         <ContextMenu.Separator />
 
         {/* Move to folder submenu */}
         {otherMailboxes.length > 0 && (
           <ContextMenu.Sub>
-            <ContextMenu.SubTrigger>Move to folder</ContextMenu.SubTrigger>
+            <ContextMenu.SubTrigger>{t('Move to folder')}</ContextMenu.SubTrigger>
             <ContextMenu.SubContent>
               {otherMailboxes.map((mb) => (
                 <ContextMenu.Item key={mb.id} onClick={() => onMove(mb.id)}>
@@ -276,18 +278,18 @@ function DraggableMessageRow({
         <ContextMenu.Separator />
         <ContextMenu.Item asChild>
           <a href={rawURL(mailboxId, msg.uid, uidValidity)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none', color: 'inherit' }}>
-            Save as .eml
+            {t('Save as .eml')}
           </a>
         </ContextMenu.Item>
         <ContextMenu.Separator />
 
         {isSent ? (
           <ContextMenu.Item onClick={handleEditAsNew}>
-            Edit as New Message
+            {t('Edit as New Message')}
           </ContextMenu.Item>
         ) : (
           <ContextMenu.Item onClick={() => void openCompose({ accountId })}>
-            New Message
+            {t('New Message')}
           </ContextMenu.Item>
         )}
       </ContextMenu.Content>
@@ -332,6 +334,7 @@ function SortButton({
 // ── Main component ─────────────────────────────────────────────────────────
 
 export default function MessageList({ accountId, mailboxId, selectedUid, onSelect, page, onPageChange }: Props) {
+  const t = useT()
   const queryClient = useQueryClient()
   const { checkedUids, toggleCheck, rangeCheck, clearChecked, checkedUidValidity, addToast } = useApp()
   const { reportError } = useMailboxErrorHandler()
@@ -410,7 +413,7 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
       queryClient.invalidateQueries({ queryKey: ['messages', mailboxId] })
       queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
     },
-    onError: (err) => addToast('Refresh failed', err instanceof Error ? err.message : String(err)),
+    onError: (err) => addToast(t('Refresh failed'), err instanceof Error ? err.message : String(err)),
   })
 
   // The folder vanished from the server: go to the INBOX unless the
@@ -432,8 +435,8 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     if (picked === undefined || picked === listUidValidity) return
     clearChecked(mailboxId)
     queryClient.removeQueries({ queryKey: ['message', mailboxId] })
-    addToast('Selection cleared', 'This folder changed on the server; the selected messages may no longer be the same.')
-  }, [hasChecked, listUidValidity, mailboxId, checkedUidValidity, clearChecked, queryClient, addToast])
+    addToast(t('Selection cleared'), t('This folder changed on the server; the selected messages may no longer be the same.'))
+  }, [hasChecked, listUidValidity, mailboxId, checkedUidValidity, clearChecked, queryClient, addToast, t])
 
   // The list shrank (e.g. the last item of the last page was deleted):
   // move back to the last existing page.
@@ -453,7 +456,7 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
   if (isError) {
     return (
       <Flex align="center" justify="center" style={{ height: '100%' }}>
-        <Text color="red">Failed to load messages</Text>
+        <Text color="red">{t('Failed to load messages')}</Text>
       </Flex>
     )
   }
@@ -489,8 +492,8 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
     const failed = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
     if (failed.length > 0) {
       const title = failed.length === uids.length
-        ? 'Failed to update flags'
-        : `Failed to update flags of ${failed.length} of ${uids.length} messages`
+        ? t('Failed to update flags')
+        : t('Failed to update flags of {failed} of {total} messages', { failed: failed.length, total: uids.length })
       reportError(failed[0].reason, mailboxId, title)
     }
   }
@@ -530,20 +533,20 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
         <Flex align="center" gap="1">
           {checkedSet.size > 0 ? (
             <>
-              <Text size="1" color="blue" weight="medium">{checkedSet.size} selected</Text>
+              <Text size="1" color="blue" weight="medium">{t('{n} selected', { n: checkedSet.size })}</Text>
               <button
                 onClick={() => clearChecked(mailboxId)}
                 style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '0 4px', fontSize: 11, color: 'var(--gray-10)' }}
               >
-                ✕ Clear
+                ✕ {t('Clear')}
               </button>
             </>
           ) : (
             <>
-              <Text size="1" color="gray" style={{ marginRight: 2 }}>Sort:</Text>
-              <SortButton label="Date"    field="date"    current={sortField} dir={sortDir} onClick={handleSort} />
-              <SortButton label="From"    field="from"    current={sortField} dir={sortDir} onClick={handleSort} />
-              <SortButton label="Subject" field="subject" current={sortField} dir={sortDir} onClick={handleSort} />
+              <Text size="1" color="gray" style={{ marginRight: 2 }}>{t('Sort:')}</Text>
+              <SortButton label={t('Date')}field="date"    current={sortField} dir={sortDir} onClick={handleSort} />
+              <SortButton label={t('From')}field="from"    current={sortField} dir={sortDir} onClick={handleSort} />
+              <SortButton label={t('Subject')}field="subject" current={sortField} dir={sortDir} onClick={handleSort} />
             </>
           )}
         </Flex>
@@ -554,7 +557,7 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
             variant={viewMode === 'card' ? 'solid' : 'ghost'}
             size="1"
             onClick={() => handleViewMode('card')}
-            title="Card view"
+            title={t('Card view')}
           >
             ☰
           </IconButton>
@@ -562,7 +565,7 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
             variant={viewMode === 'compact' ? 'solid' : 'ghost'}
             size="1"
             onClick={() => handleViewMode('compact')}
-            title="Compact view"
+            title={t('Compact view')}
           >
             ≡
           </IconButton>
@@ -577,8 +580,8 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
                 size="1"
                 disabled={page <= 1}
                 onClick={() => onPageChange(page - 1)}
-                aria-label="Previous page"
-                title="Previous page"
+                aria-label={t('Previous page')}
+                title={t('Previous page')}
               >
                 ‹
               </IconButton>
@@ -587,8 +590,8 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
                 size="1"
                 disabled={page >= totalPages}
                 onClick={() => onPageChange(page + 1)}
-                aria-label="Next page"
-                title="Next page"
+                aria-label={t('Next page')}
+                title={t('Next page')}
               >
                 ›
               </IconButton>
@@ -600,7 +603,7 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
             variant="ghost"
             size="1"
             onClick={() => syncMutation.mutate()}
-            title="Refresh"
+            title={t('Refresh')}
             loading={syncMutation.isPending}
           >
             🔄
@@ -610,13 +613,13 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
 
       <Box
         role="listbox"
-        aria-label="Messages"
+        aria-label={t('Messages')}
         aria-multiselectable
         style={{ flex: 1, overflowY: 'auto' }}
       >
         {messages.length === 0 ? (
           <Flex align="center" justify="center" style={{ height: '100%' }}>
-            <Text color="gray">No messages</Text>
+            <Text color="gray">{t('No messages')}</Text>
           </Flex>
         ) : (
           messages.map((msg) => (
@@ -650,19 +653,18 @@ export default function MessageList({ accountId, mailboxId, selectedUid, onSelec
 
       <AlertDialog.Root open={!!pendingPermanent} onOpenChange={(open) => !open && cancelPermanent()}>
         <AlertDialog.Content maxWidth="420px">
-          <AlertDialog.Title>Delete permanently?</AlertDialog.Title>
+          <AlertDialog.Title>{t('Delete permanently?')}</AlertDialog.Title>
           <AlertDialog.Description size="2">
             {pendingPermanent?.uids.length === 1
-              ? 'This message'
-              : `These ${pendingPermanent?.uids.length ?? 0} messages`}{' '}
-            can't be moved to Trash and will be deleted permanently. This cannot be undone.
+              ? t("This message can't be moved to Trash and will be deleted permanently. This cannot be undone.")
+              : t("These {n} messages can't be moved to Trash and will be deleted permanently. This cannot be undone.", { n: pendingPermanent?.uids.length ?? 0 })}
           </AlertDialog.Description>
           <Flex gap="3" mt="4" justify="end">
             <AlertDialog.Cancel>
-              <Button variant="soft" color="gray">Cancel</Button>
+              <Button variant="soft" color="gray">{t('Cancel')}</Button>
             </AlertDialog.Cancel>
             <AlertDialog.Action>
-              <Button color="red" onClick={confirmPermanent}>Delete permanently</Button>
+              <Button color="red" onClick={confirmPermanent}>{t('Delete permanently')}</Button>
             </AlertDialog.Action>
           </Flex>
         </AlertDialog.Content>

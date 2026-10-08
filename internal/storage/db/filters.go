@@ -225,6 +225,57 @@ func (db *DB) DeleteFilter(ctx context.Context, userID, filterID string) error {
 	return nil
 }
 
+// ReorderFilters sets the evaluation order of the user's filters to the
+// order of filterIDs, which must list each of them exactly once.
+func (db *DB) ReorderFilters(ctx context.Context, userID string, filterIDs []string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin filter reorder: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM mail_filters WHERE user_id = ?`, userID)
+	if err != nil {
+		return fmt.Errorf("list filter ids: %w", err)
+	}
+	existing := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan filter id: %w", err)
+		}
+		existing[id] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("list filter ids: %w", err)
+	}
+	if len(filterIDs) != len(existing) {
+		return ErrFilterOrderMismatch
+	}
+	for _, id := range filterIDs {
+		if !existing[id] {
+			return ErrFilterOrderMismatch
+		}
+		delete(existing, id) // a repeated ID is then a mismatch
+	}
+
+	for i, id := range filterIDs {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE mail_filters
+			SET sort_order = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+			WHERE id = ? AND user_id = ? AND sort_order != ?`,
+			i, id, userID, i); err != nil {
+			return fmt.Errorf("reorder filter: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit filter reorder: %w", err)
+	}
+	return nil
+}
+
 // UpdateLastUID records the filter pass position of a mailbox.
 func (db *DB) UpdateLastUID(ctx context.Context, mailboxID string, lastUID int64) error {
 	_, err := db.ExecContext(ctx, `UPDATE mailboxes SET last_uid = ?, last_uid_set = 1, last_sync_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?`, lastUID, mailboxID)
