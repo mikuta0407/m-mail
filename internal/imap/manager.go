@@ -283,7 +283,7 @@ func (m *AccountManager) StartFilterRun(userID string, filter db.MailFilter, don
 	}
 	m.goLocked(func() {
 		defer finish()
-		data := m.runFilterOnce(userID, filter)
+		data := m.runFilterOnce(userID, filter, slog.LevelInfo)
 		if m.broker != nil {
 			m.broker.Publish(userID, notify.Event{Type: notify.EventFilterRunDone, Data: data})
 		}
@@ -326,7 +326,8 @@ func (m *AccountManager) StartFilterRunAll(userID string, filters []db.MailFilte
 				}
 				return
 			}
-			data := m.runFilterOnce(userID, filter)
+			// The totals are logged at info below.
+			data := m.runFilterOnce(userID, filter, slog.LevelDebug)
 			data.RunAll = true
 			finish(filter.ID)
 			total.Scanned += data.Scanned
@@ -349,8 +350,9 @@ func (m *AccountManager) StartFilterRunAll(userID string, filters []db.MailFilte
 }
 
 // runFilterOnce runs filter (see RunFilter) bounded by filterRunTimeout
-// and the account's lifetime and describes the result.
-func (m *AccountManager) runFilterOnce(userID string, filter db.MailFilter) notify.FilterRunDoneData {
+// and the account's lifetime and describes the result. A completed run is
+// logged at level, a failed one as a warning.
+func (m *AccountManager) runFilterOnce(userID string, filter db.MailFilter, level slog.Level) notify.FilterRunDoneData {
 	data := notify.FilterRunDoneData{FilterID: filter.ID}
 	m.mu.RLock()
 	state, ok := m.states[filter.AccountID]
@@ -377,7 +379,7 @@ func (m *AccountManager) runFilterOnce(userID string, filter db.MailFilter) noti
 	if err != nil {
 		slog.Warn("filter run failed", "filter", filter.ID, "moved", result.Moved, "error", err)
 	} else {
-		slog.Info("filter run done", "filter", filter.ID, "name", filter.Name,
+		slog.Log(context.Background(), level, "filter run done", "filter", filter.ID, "name", filter.Name,
 			"scanned", result.Scanned, "matched", result.Matched, "moved", result.Moved, "skipped", result.Skipped)
 	}
 	return data

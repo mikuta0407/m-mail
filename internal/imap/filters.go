@@ -683,7 +683,8 @@ func ApplyFiltersToCandidate(
 			}
 			return FilterMoveResult{}, err
 		}
-		slog.Info("imap: filter moved message", "account", sourceMailbox.AccountID, "filter", filter.Name,
+		// One line per message: debug only (LOG_LEVEL=debug).
+		slog.Debug("imap: filter moved message", "account", sourceMailbox.AccountID, "filter", filter.Name,
 			"from", sourceMailbox.Name, "to", targetMailbox.Name, "uid", candidate.UID)
 		publishMailboxChanged(ctx, database, broker, userID, client, sourceMailbox)
 		publishMailboxChanged(ctx, database, broker, userID, client, targetMailbox)
