@@ -10,6 +10,7 @@ import LoginPage from './pages/LoginPage'
 import RegisterPage from './pages/RegisterPage'
 import MailboxPage from './pages/MailboxPage'
 import SettingsPage from './pages/SettingsPage'
+import FiltersPage from './pages/FiltersPage'
 import AccountsPage from './pages/AccountsPage'
 import SearchPage from './pages/SearchPage'
 
@@ -81,6 +82,7 @@ export default function App() {
         <Route path="mailbox/:accountId/:mailboxId" element={<MailboxPage />} />
         <Route path="mailbox/:accountId/:mailboxId/:uid" element={<MailboxPage />} />
         <Route path="settings" element={<SettingsPage />} />
+        <Route path="filters" element={<FiltersPage />} />
         <Route path="accounts" element={<AccountsPage />} />
         <Route path="search" element={<SearchPage />} />
       </Route>

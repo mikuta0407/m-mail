@@ -35,6 +35,7 @@ As of 2026-06-18:
 - Reply, reply-all, forward, CC/BCC, and default signatures
 - SSE-based new-mail, unread-count, flag, and sync-status updates
 - Per-folder notification settings and optional desktop notifications
+- Compose window floating at the bottom right or full screen (button or double-click on its title bar; the choice is remembered)
 - English and Japanese UI (Settings → Appearance → Language; Auto follows the browser)
 - React UI with sidebar, mailbox tree, three layout modes, dark/system theme, search, account settings, signatures, filters, context menus, D&D move, and multi-select move
 - Docker image and `docker compose` setup with persistent SQLite data
@@ -265,11 +266,11 @@ For the current MVP these remain local preferences rather than server-side setti
 
 ## Mail Filters
 
-- Filters are configured in Settings and can be enabled or disabled individually.
+- Filters are configured on the Filters page (sidebar) and can be enabled or disabled individually.
 - Each filter has one or more source mailbox conditions, one target mailbox, and up to 64 total conditions.
 - Conditions can match `from`, `to`, `Subject`, arbitrary header name/value pairs, and source mailboxes.
 - A filter can require all non-mailbox conditions to match, or any non-mailbox condition to match.
-- Filters are tried from top to bottom in the order shown in Settings; the first enabled filter that matches moves the message and later ones are not tried for it. Reorder them by dragging the ⠿ handle or with the ↑ / ↓ buttons (`PUT /api/filters/order`); new and imported filters are added at the end.
+- Filters are tried from top to bottom in the order shown on the Filters page; the first enabled filter that matches moves the message and later ones are not tried for it. Reorder them by dragging the ⠿ handle or with the ↑ / ↓ buttons (`PUT /api/filters/order`); new and imported filters are added at the end.
 - The `to` condition matches the To header only (not Cc).
 - Matching messages are moved with the IMAP move path. The UI receives SSE updates for both source and target folders so message lists and unread counts refresh after the move.
 - Filters apply automatically to new mail: mail that was already there when a filter was created or enabled (or a source was added) is left alone. Mail that arrived while m-mail was stopped is caught up from the last processed position after a restart (without desktop notifications).
@@ -280,7 +281,7 @@ For the current MVP these remain local preferences rather than server-side setti
 - Enabled filters that would move messages around in a loop (e.g. INBOX → X and X → INBOX) are rejected on save. A `\Noselect` folder can be neither a target nor a source, and a filter whose only source is its target is rejected.
 - If a source mailbox disappears from the server, that condition is removed from its filters. A filter with other sources left keeps running on them; one left without any source is disabled.
 - A filter whose target disappears from the server (or can no longer be opened) is disabled, not deleted, and its target is cleared; pick a new target to enable it again.
-- "Export" in Settings downloads all filters as a JSON file and "Import…" adds the filters of such a file (`GET /api/filters/export`, `POST /api/filters/import`). The file refers to accounts by address (same IMAP server and username, else same email address) and to folders by name, so it can be imported on another m-mail instance or after an account was re-added. An import can put all filters into one chosen account and can import them disabled. Imported filters are added after the existing ones; filters without a matching account or folder, filters failing the usual checks (loops, ...) and filters identical to an existing one are skipped and reported with the reason.
+- "Export" on the Filters page downloads all filters as a JSON file and "Import…" adds the filters of such a file (`GET /api/filters/export`, `POST /api/filters/import`). The file refers to accounts by address (same IMAP server and username, else same email address) and to folders by name, so it can be imported on another m-mail instance or after an account was re-added. An import can put all filters into one chosen account and can import them disabled. Imported filters are added after the existing ones; filters without a matching account or folder, filters failing the usual checks (loops, ...) and filters identical to an existing one are skipped and reported with the reason.
 
 ### Filter File Format
 

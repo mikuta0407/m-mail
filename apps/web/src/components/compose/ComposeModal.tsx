@@ -20,6 +20,7 @@ import { useMailboxErrorHandler } from '../../hooks/useMessageActions'
 import { APIError, isAPIError } from '../../api/client'
 import { splitAddrs } from '../../utils/addresses'
 import { registerComposeSaver } from '../../utils/drafts'
+import { readStorage, writeStorage } from '../../utils/storage'
 import { t, useT } from '../../i18n'
 import type { Account, DraftRequest, DraftResponse, DraftSource, OutboxItem, SendRequest } from '../../api/types'
 
@@ -215,6 +216,19 @@ interface SendVars {
   otherDraft: DraftRef | null
 }
 
+const FULLSCREEN_KEY = 'm-mail:compose-fullscreen'
+
+/** Corner arrows pointing out (enter full screen) or in (exit). */
+function FullscreenIcon({ exit }: { exit: boolean }) {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+      {exit
+        ? <path d="M5 1v4H1M9 1v4h4M5 13V9H1M9 13V9h4" />
+        : <path d="M1 5V1h4M13 5V1H9M1 9v4h4M13 9v4H9" />}
+    </svg>
+  )
+}
+
 export default function ComposeModal() {
   const { compose, closeCompose, addToast, registerComposeGuard, setComposeDraft } = useApp()
   const { handleStale } = useMailboxErrorHandler()
@@ -223,6 +237,14 @@ export default function ComposeModal() {
   // serves callbacks and effects at call time.
   useT()
   const titleId = useId()
+  // Full-window instead of the floating window; remembered for the next one.
+  const [fullscreen, setFullscreen] = useState(() => readStorage(FULLSCREEN_KEY) === '1')
+  function toggleFullscreen() {
+    setFullscreen((prev) => {
+      writeStorage(FULLSCREEN_KEY, prev ? '0' : '1')
+      return !prev
+    })
+  }
   const toInputRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLTextAreaElement>(null)
 
@@ -676,12 +698,12 @@ export default function ComposeModal() {
       onKeyDown={handleKeyDown}
       style={{
         position: 'fixed',
-        bottom: 0,
-        right: 'var(--space-6)',
-        width: 520,
+        ...(fullscreen
+          ? { inset: 0 }
+          : { bottom: 0, right: 'var(--space-6)', width: 520, maxHeight: '100vh' }),
         background: 'var(--color-background)',
-        border: '1px solid var(--gray-5)',
-        borderRadius: 'var(--radius-3) var(--radius-3) 0 0',
+        border: fullscreen ? 'none' : '1px solid var(--gray-5)',
+        borderRadius: fullscreen ? 0 : 'var(--radius-3) var(--radius-3) 0 0',
         boxShadow: 'var(--shadow-5)',
         zIndex: 1000,
         display: 'flex',
@@ -696,27 +718,41 @@ export default function ComposeModal() {
         py="2"
         style={{
           background: 'var(--gray-12)',
-          borderRadius: 'var(--radius-3) var(--radius-3) 0 0',
+          borderRadius: fullscreen ? 0 : 'var(--radius-3) var(--radius-3) 0 0',
           cursor: 'default',
         }}
+        onDoubleClick={toggleFullscreen}
       >
         <Heading id={titleId} size="2" style={{ color: 'white' }}>
           {t(TITLES[compose.mode ?? 'new'])}
         </Heading>
-        <IconButton
-          variant="ghost"
-          size="1"
-          onClick={handleClose}
-          disabled={busy}
-          title={t('Save draft and close')}
-          aria-label={t('Save draft and close')}
-          style={{ color: 'white' }}
-        >
-          ✕
-        </IconButton>
+        <Flex align="center" gap="3">
+          <IconButton
+            variant="ghost"
+            size="1"
+            onClick={toggleFullscreen}
+            title={fullscreen ? t('Exit full screen') : t('Full screen')}
+            aria-label={fullscreen ? t('Exit full screen') : t('Full screen')}
+            aria-pressed={fullscreen}
+            style={{ color: 'white' }}
+          >
+            <FullscreenIcon exit={fullscreen} />
+          </IconButton>
+          <IconButton
+            variant="ghost"
+            size="1"
+            onClick={handleClose}
+            disabled={busy}
+            title={t('Save draft and close')}
+            aria-label={t('Save draft and close')}
+            style={{ color: 'white' }}
+          >
+            ✕
+          </IconButton>
+        </Flex>
       </Flex>
 
-      <Flex direction="column" gap="0" px="3" py="2" style={{ flex: 1 }}>
+      <Flex direction="column" gap="0" px="3" py="2" style={{ flex: 1, minHeight: 0 }}>
         {/* From account selector */}
         <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
           <Text size="2" color="gray" style={{ minWidth: 44 }}>{t('From')}</Text>

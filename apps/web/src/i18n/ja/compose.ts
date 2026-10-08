@@ -83,4 +83,6 @@ export const compose: Record<string, string> = {
   'Failed to open draft': '下書きを開けませんでした',
   'Folder removed': 'フォルダが削除されました',
   'The open folder no longer exists on the server.': '開いていたフォルダはサーバー上に存在しなくなりました。',
+  'Full screen': '全画面表示',
+  'Exit full screen': '全画面表示を終了',
 }
