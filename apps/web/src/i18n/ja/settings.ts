@@ -167,4 +167,6 @@ export const settings: Record<string, string> = {
   'A source folder no longer exists. Choose another one.': '対象フォルダの一つがもう存在しません。別のフォルダを選んでください。',
   'No conditions: every message in the source folders is moved.': '条件なし: 対象フォルダのメールはすべて移動されます。',
   '{n}/{max} conditions (folders included)': '条件 {n}/{max}(対象フォルダを含む)',
+  'Filter settings': 'フィルタ設定',
+  'Move incoming mail to folders automatically.': '受信したメールを自動でフォルダに振り分けます。',
 }

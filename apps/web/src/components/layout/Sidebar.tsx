@@ -549,7 +549,9 @@ export default function Sidebar() {
       style={{
         width: 220,
         minWidth: 220,
-        height: '100vh',
+        // Fills the space below the top bar (100vh would run past the
+        // bottom of the window by the top bar's height).
+        height: '100%',
         background: 'var(--gray-1)',
         borderRight: '1px solid var(--gray-4)',
         padding: 'var(--space-2)',
@@ -606,22 +608,6 @@ export default function Sidebar() {
             >
               <Text size="1" style={{ color: isActive ? 'var(--accent-11)' : 'var(--gray-11)' }}>
                 ⚙️ {t('Accounts')}
-              </Text>
-            </Box>
-          )}
-        </NavLink>
-        <NavLink to="/filters" style={{ textDecoration: 'none' }}>
-          {({ isActive }) => (
-            <Box
-              style={{
-                borderRadius: 'var(--radius-2)',
-                background: isActive ? 'var(--accent-3)' : 'transparent',
-                padding: '2px var(--space-2)',
-                cursor: 'pointer',
-              }}
-            >
-              <Text size="1" style={{ color: isActive ? 'var(--accent-11)' : 'var(--gray-11)' }}>
-                🗂️ {t('Filters')}
               </Text>
             </Box>
           )}

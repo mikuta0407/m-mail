@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient, useQueries } from '@tanstack/react-query'
 import {
   Box, Flex, Heading, Text, Switch, Separator, Spinner,
@@ -424,6 +425,21 @@ export default function SettingsPage() {
           ))}
         </Flex>
       )}
+
+      <Separator size="4" my="4" />
+
+      {/* ── Filters (own page) ── */}
+      <Flex justify="between" align="center" gap="3">
+        <Box>
+          <Heading size="5">{t('Filters')}</Heading>
+          <Text size="1" color="gray" as="p" mt="1">
+            {t('Move incoming mail to folders automatically.')}
+          </Text>
+        </Box>
+        <Button size="2" variant="soft" asChild>
+          <Link to="/filters">{t('Filter settings')} →</Link>
+        </Button>
+      </Flex>
 
       <Separator size="4" my="4" />
 

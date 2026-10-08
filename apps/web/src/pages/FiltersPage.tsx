@@ -1,4 +1,5 @@
 import { useState, type CSSProperties, type ReactNode } from 'react'
+import { Link } from 'react-router-dom'
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors } from '@dnd-kit/core'
 import type { DragEndEvent } from '@dnd-kit/core'
 import { SortableContext, verticalListSortingStrategy, useSortable, arrayMove } from '@dnd-kit/sortable'
@@ -749,7 +750,12 @@ export default function FiltersPage() {
     <Box p="5" style={{ maxWidth: 800, overflowY: 'auto', height: '100%' }}>
       {/* ── Filters ── */}
       <Flex justify="between" align="center" mb="3">
-        <Heading size="5">{t('Filters')}</Heading>
+        <Box>
+          <Link to="/settings" style={{ fontSize: 'var(--font-size-1)', color: 'var(--accent-11)', textDecoration: 'none' }}>
+            ← {t('Settings')}
+          </Link>
+          <Heading size="5">{t('Filter settings')}</Heading>
+        </Box>
         <Flex gap="2">
           <Button
             size="2"

@@ -266,7 +266,7 @@ For the current MVP these remain local preferences rather than server-side setti
 
 ## Mail Filters
 
-- Filters are configured on the Filters page (sidebar) and can be enabled or disabled individually.
+- Filters are configured on the Filters page (Settings → Filter settings) and can be enabled or disabled individually.
 - Each filter has one or more source mailbox conditions, one target mailbox, and up to 64 total conditions.
 - Conditions can match `from`, `to`, `Subject`, arbitrary header name/value pairs, and source mailboxes. A header condition can also test only whether the header is present or absent, whatever its value.
 - A filter can require all non-mailbox conditions to match, or any non-mailbox condition to match.
