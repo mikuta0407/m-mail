@@ -159,6 +159,8 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 			// Filters
 			r.Get("/filters", filterH.List)
 			r.Post("/filters", filterH.Create)
+			r.Get("/filters/export", filterH.Export)
+			r.Post("/filters/import", filterH.Import)
 			r.Put("/filters/{filterID}", filterH.Update)
 			r.Delete("/filters/{filterID}", filterH.Delete)
 			r.Post("/filters/{filterID}/run", filterH.Run)

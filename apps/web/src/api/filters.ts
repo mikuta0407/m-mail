@@ -43,3 +43,41 @@ export type FilterRunStart = { started: true } | Omit<FilterRunDone, 'filter_id'
 export function runFilter(id: string): Promise<FilterRunStart> {
   return apiFetch(`/api/filters/${id}/run`, { method: 'POST' })
 }
+
+/**
+ * Filter export document: accounts and folders are referred to by address
+ * and folder name, so it can be imported on another instance.
+ */
+export interface FilterExport {
+  format: 'm-mail-filters'
+  version: number
+  exported_at: string
+  filters: unknown[]
+}
+
+export function exportFilters(): Promise<FilterExport> {
+  return apiFetch('/api/filters/export')
+}
+
+export interface FilterImportResult {
+  imported: MailFilter[]
+  /** Filters of the document that were not imported, with the reason. */
+  skipped: { index: number; name: string; error: string; code: string }[]
+}
+
+/**
+ * Add the filters of an export document. Each goes to the matching account
+ * (same login and server, else same address) unless accountID is given;
+ * disable imports them disabled. Filters that cannot be imported are
+ * skipped and reported, the others are imported.
+ */
+export function importFilters(
+  doc: unknown,
+  options: { accountID?: string; disable?: boolean } = {},
+): Promise<FilterImportResult> {
+  const params = new URLSearchParams()
+  if (options.accountID) params.set('account_id', options.accountID)
+  if (options.disable) params.set('disable', '1')
+  const query = params.toString()
+  return apiFetch(`/api/filters/import${query ? `?${query}` : ''}`, { method: 'POST', body: JSON.stringify(doc) })
+}

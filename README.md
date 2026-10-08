@@ -276,6 +276,7 @@ For the current MVP these remain local preferences rather than server-side setti
 - Enabled filters that would move messages around in a loop (e.g. INBOX → X and X → INBOX) are rejected on save. A `\Noselect` folder can be neither a target nor a source, and a filter whose only source is its target is rejected.
 - If a source mailbox disappears from the server, that condition is removed from its filters. A filter with other sources left keeps running on them; one left without any source is disabled.
 - A filter whose target disappears from the server (or can no longer be opened) is disabled, not deleted, and its target is cleared; pick a new target to enable it again.
+- "Export" in Settings downloads all filters as a JSON file and "Import…" adds the filters of such a file (`GET /api/filters/export`, `POST /api/filters/import`). The file refers to accounts by address (same IMAP server and username, else same email address) and to folders by name, so it can be imported on another m-mail instance or after an account was re-added. An import can put all filters into one chosen account and can import them disabled. Imported filters are added after the existing ones; filters without a matching account or folder, filters failing the usual checks (loops, ...) and filters identical to an existing one are skipped and reported with the reason.
 
 ## Non-Goals For The Current MVP
 

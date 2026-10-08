@@ -52,18 +52,11 @@ func (h *FilterHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if !h.validateFilterParams(w, r, userID, "", &req) {
 		return
 	}
-	if req.Enabled {
-		if err := h.resetStaleSourcePositions(r.Context(), "", req.AccountID, filterSources(req.Conditions)); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
-			return
-		}
-	}
-	filter, err := h.db.CreateFilter(r.Context(), userID, req)
+	filter, err := h.createFilter(r.Context(), userID, req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
 	}
-	h.baselineSourceMailboxes(filter)
 	writeJSON(w, http.StatusCreated, filter)
 }
 
@@ -178,39 +171,52 @@ func (h *FilterHandler) Run(w http.ResponseWriter, r *http.Request) {
 // validateFilterParams checks req for a create (filterID "") or an update
 // of filterID and writes the error response if it is invalid.
 func (h *FilterHandler) validateFilterParams(w http.ResponseWriter, r *http.Request, userID, filterID string, req *db.FilterParams) bool {
+	if err := h.checkFilterParams(r.Context(), userID, filterID, req); err != nil {
+		writeError(w, err.status, err.message, err.code)
+		return false
+	}
+	return true
+}
+
+// filterParamsError is why checkFilterParams rejected a filter.
+type filterParamsError struct {
+	status  int
+	message string
+	code    string
+}
+
+// checkFilterParams normalizes req and checks it for a create (filterID
+// "") or an update of filterID.
+func (h *FilterHandler) checkFilterParams(ctx context.Context, userID, filterID string, req *db.FilterParams) *filterParamsError {
+	invalid := func(message, code string) *filterParamsError {
+		return &filterParamsError{status: http.StatusBadRequest, message: message, code: code}
+	}
 	req.Normalize()
 	if err := req.Validate(); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error(), "BAD_REQUEST")
-		return false
+		return invalid(err.Error(), "BAD_REQUEST")
 	}
-	if _, err := h.db.GetAccount(r.Context(), userID, req.AccountID); err != nil {
-		writeError(w, http.StatusNotFound, "account not found", "NOT_FOUND")
-		return false
+	if _, err := h.db.GetAccount(ctx, userID, req.AccountID); err != nil {
+		return &filterParamsError{status: http.StatusNotFound, message: "account not found", code: "NOT_FOUND"}
 	}
-	target, err := h.db.GetMailboxByID(r.Context(), req.TargetMailboxID)
+	target, err := h.db.GetMailboxByID(ctx, req.TargetMailboxID)
 	if err != nil || target.AccountID != req.AccountID {
-		writeError(w, http.StatusBadRequest, "target mailbox not found", "BAD_REQUEST")
-		return false
+		return invalid("target mailbox not found", "BAD_REQUEST")
 	}
 	if !target.Selectable() {
-		writeError(w, http.StatusBadRequest, "target mailbox cannot receive mail (\\Noselect)", "BAD_REQUEST")
-		return false
+		return invalid("target mailbox cannot receive mail (\\Noselect)", "BAD_REQUEST")
 	}
 	onlyTarget := true
 	for _, condition := range req.Conditions {
 		if condition.Field != "mailbox" {
 			continue
 		}
-		source, err := h.db.GetMailboxByID(r.Context(), condition.Value)
+		source, err := h.db.GetMailboxByID(ctx, condition.Value)
 		if err != nil || source.AccountID != req.AccountID {
-			writeError(w, http.StatusBadRequest, "condition mailbox not found", "BAD_REQUEST")
-			return false
+			return invalid("condition mailbox not found", "BAD_REQUEST")
 		}
 		if !source.Selectable() {
 			// It holds no mail: the filter would never apply.
-			writeError(w, http.StatusBadRequest,
-				"source mailbox "+source.Name+" cannot hold mail (\\Noselect)", "MAILBOX_NOT_SELECTABLE")
-			return false
+			return invalid("source mailbox "+source.Name+" cannot hold mail (\\Noselect)", "MAILBOX_NOT_SELECTABLE")
 		}
 		if source.ID != target.ID {
 			onlyTarget = false
@@ -218,25 +224,20 @@ func (h *FilterHandler) validateFilterParams(w http.ResponseWriter, r *http.Requ
 	}
 	if onlyTarget {
 		// Messages are never moved to the mailbox they are in.
-		writeError(w, http.StatusBadRequest,
-			"the filter would move messages to the mailbox they are already in; choose a different target or source mailbox",
+		return invalid("the filter would move messages to the mailbox they are already in; choose a different target or source mailbox",
 			"SAME_MAILBOX")
-		return false
 	}
 	if req.Enabled {
-		cycle, err := h.filterCycle(r.Context(), filterID, req)
+		cycle, err := h.filterCycle(ctx, filterID, req)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
-			return false
+			return &filterParamsError{status: http.StatusInternalServerError, message: "internal error", code: "INTERNAL_ERROR"}
 		}
 		if cycle != "" {
-			writeError(w, http.StatusBadRequest,
-				"enabled filters would move messages around in a loop ("+cycle+"); change the target or disable one of them",
+			return invalid("enabled filters would move messages around in a loop ("+cycle+"); change the target or disable one of them",
 				"BAD_REQUEST")
-			return false
 		}
 	}
-	return true
+	return nil
 }
 
 // filterCycle returns the mailbox names along a cycle that the account's

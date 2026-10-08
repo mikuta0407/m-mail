@@ -7,7 +7,10 @@ import {
 } from '@radix-ui/themes'
 import { listNotificationPrefs, updateNotificationPref } from '../api/settings'
 import { listSignatures, createSignature, updateSignature, deleteSignature } from '../api/signatures'
-import { listFilters, createFilter, updateFilter, deleteFilter, runFilter } from '../api/filters'
+import {
+  listFilters, createFilter, updateFilter, deleteFilter, runFilter, exportFilters, importFilters,
+} from '../api/filters'
+import type { FilterImportResult } from '../api/filters'
 import { isAPIError } from '../api/client'
 import { listAccounts } from '../api/accounts'
 import { listMailboxes } from '../api/mailboxes'
@@ -418,6 +421,109 @@ function FilterDialog({
   )
 }
 
+// ── Filter import dialog ────────────────────────────────────────────────────
+
+function FilterImportDialog({ accounts, onClose }: { accounts: Account[]; onClose: () => void }) {
+  const queryClient = useQueryClient()
+  const [doc, setDoc] = useState<unknown>(null)
+  const [fileError, setFileError] = useState<string | null>(null)
+  // '' = each filter goes to the account it was exported from.
+  const [accountID, setAccountID] = useState('')
+  const [disable, setDisable] = useState(false)
+  const [result, setResult] = useState<FilterImportResult | null>(null)
+
+  async function handleFile(file: File | undefined) {
+    setDoc(null)
+    setFileError(null)
+    setResult(null)
+    if (!file) return
+    try {
+      const parsed: unknown = JSON.parse(await file.text())
+      if (typeof parsed !== 'object' || parsed === null || (parsed as { format?: unknown }).format !== 'm-mail-filters') {
+        setFileError('This is not an m-mail filter export.')
+        return
+      }
+      setDoc(parsed)
+    } catch {
+      setFileError('The file is not valid JSON.')
+    }
+  }
+
+  const importMutation = useMutation({
+    mutationFn: () => importFilters(doc, { accountID: accountID || undefined, disable }),
+    onSuccess: (res) => {
+      setResult(res)
+      if (res.imported.length > 0) queryClient.invalidateQueries({ queryKey: ['filters'] })
+    },
+  })
+  const filterCount = Array.isArray((doc as { filters?: unknown } | null)?.filters)
+    ? (doc as { filters: unknown[] }).filters.length
+    : 0
+
+  return (
+    <Dialog.Root open onOpenChange={(open) => { if (!open) onClose() }}>
+      <Dialog.Content maxWidth="520px">
+        <Dialog.Title>Import Filters</Dialog.Title>
+        <Dialog.Description size="2" color="gray" mb="3">
+          Adds the filters of an exported JSON file after the existing ones. Folders are matched by name.
+        </Dialog.Description>
+        <Flex direction="column" gap="3">
+          <input type="file" accept="application/json,.json" onChange={(e) => handleFile(e.target.files?.[0])} />
+          {fileError && <Text size="2" color="red">{fileError}</Text>}
+          {doc !== null && <Text size="2" color="gray">{filterCount} filter{filterCount === 1 ? '' : 's'} in the file.</Text>}
+          <label>
+            <Text size="2" weight="medium" as="div" mb="1">Account</Text>
+            <select value={accountID} onChange={(e) => setAccountID(e.target.value)} style={{ ...selectStyle, minWidth: 240 }}>
+              <option value="">Same account as exported (matched by address)</option>
+              {accounts.map((account) => (
+                <option key={account.id} value={account.id}>
+                  All into {account.display_name || account.email_address || account.username}
+                </option>
+              ))}
+            </select>
+          </label>
+          <Flex align="center" gap="2" asChild>
+            <label>
+              <Switch checked={disable} onCheckedChange={setDisable} />
+              <Text size="2">Import as disabled</Text>
+            </label>
+          </Flex>
+          {importMutation.isError && <Text size="2" color="red">{importMutation.error.message}</Text>}
+          {result && (
+            <Callout.Root color={result.skipped.length > 0 ? 'orange' : 'green'} size="1">
+              <Callout.Text>
+                Imported {result.imported.length} filter{result.imported.length === 1 ? '' : 's'}
+                {result.skipped.length > 0 && `, skipped ${result.skipped.length}:`}
+              </Callout.Text>
+              {result.skipped.length > 0 && (
+                <Box asChild style={{ margin: 0, paddingLeft: 'var(--space-4)' }}>
+                  <ul>
+                    {result.skipped.map((s) => (
+                      <li key={s.index}><Text size="1">{s.name || `#${s.index + 1}`}: {s.error}</Text></li>
+                    ))}
+                  </ul>
+                </Box>
+              )}
+            </Callout.Root>
+          )}
+          <Flex gap="2" justify="end">
+            <Dialog.Close>
+              <Button variant="soft" color="gray">{result ? 'Close' : 'Cancel'}</Button>
+            </Dialog.Close>
+            <Button
+              onClick={() => importMutation.mutate()}
+              loading={importMutation.isPending}
+              disabled={doc === null || filterCount === 0 || result !== null}
+            >
+              Import
+            </Button>
+          </Flex>
+        </Flex>
+      </Dialog.Content>
+    </Dialog.Root>
+  )
+}
+
 // ── Main settings page ───────────────────────────────────────────────────────
 
 interface PrefGroup {
@@ -561,6 +667,26 @@ export default function SettingsPage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['filters'] }),
   })
   const [editingFilter, setEditingFilter] = useState<MailFilter | null | 'new'>(null)
+  const [importingFilters, setImportingFilters] = useState(false)
+  const [exportingFilters, setExportingFilters] = useState(false)
+
+  async function handleExportFilters() {
+    setExportingFilters(true)
+    try {
+      const doc = await exportFilters()
+      const blob = new Blob([JSON.stringify(doc, null, 2) + '\n'], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `m-mail-filters-${new Date().toISOString().slice(0, 10)}.json`
+      link.click()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      addToast('Failed to export filters', err instanceof Error ? err.message : String(err))
+    } finally {
+      setExportingFilters(false)
+    }
+  }
 
   function handleDeleteFilter(filter: MailFilter) {
     if (!confirm(`Delete the filter "${filter.name}"?`)) return
@@ -741,9 +867,17 @@ export default function SettingsPage() {
       {/* ── Filters ── */}
       <Flex justify="between" align="center" mb="3">
         <Heading size="5">Filters</Heading>
-        <Button size="2" variant="soft" onClick={() => setEditingFilter('new')} disabled={accounts.length === 0}>
-          + New Filter
-        </Button>
+        <Flex gap="2">
+          <Button size="2" variant="ghost" onClick={handleExportFilters} loading={exportingFilters} disabled={filters.length === 0}>
+            Export
+          </Button>
+          <Button size="2" variant="ghost" onClick={() => setImportingFilters(true)} disabled={accounts.length === 0}>
+            Import…
+          </Button>
+          <Button size="2" variant="soft" onClick={() => setEditingFilter('new')} disabled={accounts.length === 0}>
+            + New Filter
+          </Button>
+        </Flex>
       </Flex>
 
       {filtersLoading ? (
@@ -948,6 +1082,10 @@ export default function SettingsPage() {
           mailboxesLoading={mailboxesLoading}
           onClose={() => setEditingFilter(null)}
         />
+      )}
+
+      {importingFilters && (
+        <FilterImportDialog accounts={accounts} onClose={() => setImportingFilters(false)} />
       )}
     </Box>
   )
