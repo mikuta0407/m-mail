@@ -91,10 +91,42 @@ export function exportFilters(): Promise<FilterExport> {
   return apiFetch('/api/filters/export')
 }
 
+/** Why a filter of a document cannot be imported (or replace the filters). */
+export interface FilterIssue {
+  /** Position in the document's filters; -1 for the document as a whole. */
+  index: number
+  name: string
+  /** Field of the filter ("account", "target_mailbox", "conditions[2].value"); missing = the whole filter. */
+  path?: string
+  error: string
+  code: string
+}
+
 export interface FilterImportResult {
   imported: MailFilter[]
   /** Filters of the document that were not imported, with the reason. */
-  skipped: { index: number; name: string; error: string; code: string }[]
+  skipped: FilterIssue[]
+}
+
+export interface FilterReplaceResult {
+  /** Whether the document can replace the filters; when false nothing changed. */
+  valid: boolean
+  errors: FilterIssue[]
+  /** The filters after the replacement (not on a dry run). */
+  filters?: MailFilter[]
+}
+
+/**
+ * Replace all filters by those of an export document (in its order). Nothing
+ * changes unless all are valid; dryRun only validates. 409 FILTER_RUNNING
+ * while a filter runs.
+ */
+export function replaceFilters(doc: unknown, options: { dryRun?: boolean; signal?: AbortSignal } = {}): Promise<FilterReplaceResult> {
+  return apiFetch(`/api/filters${options.dryRun ? '?dry_run=1' : ''}`, {
+    method: 'PUT',
+    body: JSON.stringify(doc),
+    signal: options.signal,
+  })
 }
 
 /**

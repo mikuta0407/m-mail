@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { lazy, Suspense, useEffect } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Spinner, Flex } from '@radix-ui/themes'
@@ -11,6 +11,8 @@ import RegisterPage from './pages/RegisterPage'
 import MailboxPage from './pages/MailboxPage'
 import SettingsPage from './pages/SettingsPage'
 import FiltersPage from './pages/FiltersPage'
+// The JSON editor (CodeMirror) is loaded only when opened.
+const FiltersJsonPage = lazy(() => import('./pages/FiltersJsonPage'))
 import AccountsPage from './pages/AccountsPage'
 import SearchPage from './pages/SearchPage'
 
@@ -83,6 +85,14 @@ export default function App() {
         <Route path="mailbox/:accountId/:mailboxId/:uid" element={<MailboxPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="filters" element={<FiltersPage />} />
+        <Route
+          path="filters/json"
+          element={
+            <Suspense fallback={<Flex align="center" justify="center" style={{ height: '100%' }}><Spinner size="3" /></Flex>}>
+              <FiltersJsonPage />
+            </Suspense>
+          }
+        />
         <Route path="accounts" element={<AccountsPage />} />
         <Route path="search" element={<SearchPage />} />
       </Route>

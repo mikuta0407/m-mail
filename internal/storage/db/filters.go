@@ -181,7 +181,50 @@ func (db *DB) CreateFilter(ctx context.Context, userID string, p FilterParams) (
 			return MailFilter{}, fmt.Errorf("next filter order: %w", err)
 		}
 	}
+	filterID, err := insertFilter(ctx, tx, userID, p)
+	if err != nil {
+		return MailFilter{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return MailFilter{}, fmt.Errorf("commit filter create: %w", err)
+	}
+	return db.GetFilter(ctx, userID, filterID)
+}
 
+// ReplaceFilters replaces all filters of the user by new ones made from
+// params, in that order, in one transaction.
+func (db *DB) ReplaceFilters(ctx context.Context, userID string, params []FilterParams) ([]MailFilter, error) {
+	for i := range params {
+		params[i].Normalize()
+		if err := params[i].Validate(); err != nil {
+			return nil, fmt.Errorf("filter %d: %w", i, err)
+		}
+		params[i].SortOrder = i
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin filter replace: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mail_filters WHERE user_id = ?`, userID); err != nil {
+		return nil, fmt.Errorf("delete filters: %w", err)
+	}
+	for _, p := range params {
+		if _, err := insertFilter(ctx, tx, userID, p); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit filter replace: %w", err)
+	}
+	return db.ListFilters(ctx, userID)
+}
+
+// insertFilter inserts a filter made from normalized, valid p and returns
+// its ID.
+func insertFilter(ctx context.Context, tx *sql.Tx, userID string, p FilterParams) (string, error) {
 	row := tx.QueryRowContext(ctx, `
 		INSERT INTO mail_filters (user_id, account_id, name, enabled, match_mode, target_mailbox_id, sort_order)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -190,15 +233,12 @@ func (db *DB) CreateFilter(ctx context.Context, userID string, p FilterParams) (
 	)
 	var filterID string
 	if err := row.Scan(&filterID); err != nil {
-		return MailFilter{}, fmt.Errorf("insert filter: %w", err)
+		return "", fmt.Errorf("insert filter: %w", err)
 	}
 	if err := insertFilterConditions(ctx, tx, filterID, p.Conditions); err != nil {
-		return MailFilter{}, err
+		return "", err
 	}
-	if err := tx.Commit(); err != nil {
-		return MailFilter{}, fmt.Errorf("commit filter create: %w", err)
-	}
-	return db.GetFilter(ctx, userID, filterID)
+	return filterID, nil
 }
 
 func (db *DB) UpdateFilter(ctx context.Context, userID, filterID string, p FilterParams) (MailFilter, error) {

@@ -767,6 +767,9 @@ export default function FiltersPage() {
           >
             {t('Run all')}
           </Button>
+          <Button size="2" variant="ghost" asChild>
+            <Link to="/filters/json">{t('Edit as JSON')}</Link>
+          </Button>
           <Button size="2" variant="ghost" onClick={handleExportFilters} loading={exportingFilters} disabled={filters.length === 0}>
             {t('Export')}
           </Button>

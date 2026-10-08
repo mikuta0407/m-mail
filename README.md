@@ -283,6 +283,10 @@ For the current MVP these remain local preferences rather than server-side setti
 - A filter whose target disappears from the server (or can no longer be opened) is disabled, not deleted, and its target is cleared; pick a new target to enable it again.
 - "Export" on the Filters page downloads all filters as a JSON file and "Import…" adds the filters of such a file (`GET /api/filters/export`, `POST /api/filters/import`). The file refers to accounts by address (same IMAP server and username, else same email address) and to folders by name, so it can be imported on another m-mail instance or after an account was re-added. An import can put all filters into one chosen account and can import them disabled. Imported filters are added after the existing ones; filters without a matching account or folder, filters failing the usual checks (loops, ...) and filters identical to an existing one are skipped and reported with the reason.
 
+### Editing Filters as JSON
+
+"Edit as JSON" on the Filters page edits all filters as one document in this format, in the browser (CodeMirror: highlighting, folding, completion of keys, values and folder names with Ctrl+Space, problems list with Ctrl+Shift+M). The structure is checked while typing and the document is validated by the server without saving (`PUT /api/filters?dry_run=1`: accounts, folders, loops); problems are marked where they are. Saving replaces all filters with the document, in its order, in one transaction and only if every filter is valid (`PUT /api/filters`). Unsaved text is kept in the browser as a draft.
+
 ### Filter File Format
 
 A filter file can also be written by hand. Exporting an existing filter gives a template with the folder names as the server spells them.

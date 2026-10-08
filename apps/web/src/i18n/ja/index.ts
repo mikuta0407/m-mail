@@ -2,6 +2,7 @@
 // area of the UI; keep the {placeholders} of the key.
 import { common } from './common'
 import { compose } from './compose'
+import { jsonEditor } from './jsonEditor'
 import { layout } from './layout'
 import { messages } from './messages'
 import { settings } from './settings'
@@ -12,4 +13,5 @@ export const ja: Record<string, string> = {
   ...messages,
   ...compose,
   ...settings,
+  ...jsonEditor,
 }

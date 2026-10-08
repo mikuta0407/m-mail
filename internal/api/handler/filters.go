@@ -233,7 +233,7 @@ func (h *FilterHandler) RunAll(w http.ResponseWriter, r *http.Request) {
 // validateFilterParams checks req for a create (filterID "") or an update
 // of filterID and writes the error response if it is invalid.
 func (h *FilterHandler) validateFilterParams(w http.ResponseWriter, r *http.Request, userID, filterID string, req *db.FilterParams) bool {
-	if err := h.checkFilterParams(r.Context(), userID, filterID, req); err != nil {
+	if err := h.checkFilterParams(r.Context(), userID, filterID, req, true); err != nil {
 		writeError(w, err.status, err.message, err.code)
 		return false
 	}
@@ -248,8 +248,9 @@ type filterParamsError struct {
 }
 
 // checkFilterParams normalizes req and checks it for a create (filterID
-// "") or an update of filterID.
-func (h *FilterHandler) checkFilterParams(ctx context.Context, userID, filterID string, req *db.FilterParams) *filterParamsError {
+// "") or an update of filterID. checkCycle also checks that it forms no
+// cycle with the account's other enabled filters.
+func (h *FilterHandler) checkFilterParams(ctx context.Context, userID, filterID string, req *db.FilterParams, checkCycle bool) *filterParamsError {
 	invalid := func(message, code string) *filterParamsError {
 		return &filterParamsError{status: http.StatusBadRequest, message: message, code: code}
 	}
@@ -289,7 +290,7 @@ func (h *FilterHandler) checkFilterParams(ctx context.Context, userID, filterID 
 		return invalid("the filter would move messages to the mailbox they are already in; choose a different target or source mailbox",
 			"SAME_MAILBOX")
 	}
-	if req.Enabled {
+	if req.Enabled && checkCycle {
 		cycle, err := h.filterCycle(ctx, filterID, req)
 		if err != nil {
 			return &filterParamsError{status: http.StatusInternalServerError, message: "internal error", code: "INTERNAL_ERROR"}
