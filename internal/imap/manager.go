@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
@@ -105,6 +106,10 @@ type idleLoop struct {
 	// uidValidity is the mailbox's UIDVALIDITY when the loop last started
 	// watching it (0 = not yet).
 	uidValidity uint32
+	// notify is set while the mailbox has notifications enabled: the loop
+	// then announces new mail. Without, it only filters it (the mailbox
+	// is a filter source).
+	notify bool
 }
 
 // handlesMailbox reports whether the loop is in charge of filtering its
@@ -212,17 +217,37 @@ func (m *AccountManager) AddIDLEMailbox(ctx context.Context, accountID, mailboxI
 	return nil
 }
 
-// RemoveIDLEMailbox stops the IDLE loop for a mailbox (called when
-// notify_enabled → false) and gives the freed connection to an enabled
+// RemoveIDLEMailbox stops announcing new mail of a mailbox (called when
+// notify_enabled → false) at once, then stops its IDLE loop unless the
+// mailbox is a filter source, giving the freed connection to an enabled
 // mailbox that was waiting for one.
 func (m *AccountManager) RemoveIDLEMailbox(accountID, mailboxID string) {
 	m.mu.Lock()
 	state, ok := m.states[accountID]
 	if ok {
-		m.stopIDLELoopLocked(state, mailboxID)
+		if loop := state.loops[mailboxID]; loop != nil {
+			loop.notify = false
+		}
 	}
 	m.mu.Unlock()
 	if ok {
+		m.reconcileIDLELoops(state)
+	}
+}
+
+// RefreshFilterSources makes the IDLE loops of the user's accounts follow
+// the source mailboxes of their enabled filters (see reconcileIDLELoops).
+// Call it after the user's filters were changed.
+func (m *AccountManager) RefreshFilterSources(userID string) {
+	m.mu.RLock()
+	var states []*accountState
+	for _, state := range m.states {
+		if state.userID == userID {
+			states = append(states, state)
+		}
+	}
+	m.mu.RUnlock()
+	for _, state := range states {
 		m.reconcileIDLELoops(state)
 	}
 }
@@ -606,7 +631,12 @@ func (m *AccountManager) publishSyncResult(state *accountState, result mailboxSy
 }
 
 // reconcileIDLELoops makes the running IDLE loops match the notify-enabled
-// selectable mailboxes in the DB. Loops already running are kept (a
+// selectable mailboxes in the DB, plus the source mailboxes of enabled
+// filters as far as connections are left: those are then filtered as mail
+// arrives instead of on the periodic filter pass, without announcing it.
+// A notify-enabled mailbox always gets a connection before a filter source
+// (stopping a source's loop if need be), so the notify limit the API
+// enforces still holds. Loops already running are kept (a
 // mailbox enabled later never displaces one that works); free connections
 // go to waiting mailboxes in name order. A loop whose mailbox was renamed
 // is restarted under the new name, announcing what arrived meanwhile; one
@@ -630,6 +660,27 @@ func (m *AccountManager) reconcileIDLELoops(state *accountState) {
 		}
 		return
 	}
+	notifying := make(map[string]bool, len(mailboxes))
+	for _, mb := range mailboxes {
+		notifying[mb.ID] = true
+	}
+	sources, err := m.filterSourceMailboxes(state.ctx, accountID)
+	if err != nil {
+		if state.ctx.Err() == nil {
+			slog.Warn("manager: list filter sources failed", "account", accountID, "error", err)
+		}
+		return
+	}
+	free := maxIDLEConnections - len(mailboxes)
+	for _, mb := range sources {
+		if free <= 0 {
+			break
+		}
+		if !notifying[mb.ID] {
+			mailboxes = append(mailboxes, mb)
+			free--
+		}
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -648,6 +699,7 @@ func (m *AccountManager) reconcileIDLELoops(state *accountState) {
 			m.stopIDLELoopLocked(state, id)
 			continue
 		}
+		loop.notify = notifying[id]
 		recreated := loop.uidValidity != 0 && mb.UIDValidity != 0 && int64(loop.uidValidity) != mb.UIDValidity
 		if recreated || loop.name != mb.Name {
 			slog.Info("manager: restarting IDLE loop",
@@ -663,10 +715,12 @@ func (m *AccountManager) reconcileIDLELoops(state *accountState) {
 			continue
 		}
 		if len(state.idleLoops) >= maxIDLEConnections {
-			waiting = append(waiting, mb.Name)
+			if notifying[mb.ID] {
+				waiting = append(waiting, mb.Name)
+			}
 			continue
 		}
-		if err := m.startIDLELoopLocked(state, mb, resume[mb.ID]); err != nil {
+		if err := m.startIDLELoopLocked(state, mb, notifying[mb.ID], resume[mb.ID]); err != nil {
 			slog.Warn("manager: start IDLE failed",
 				"account", accountID, "mailbox", mb.Name, "error", err)
 		}
@@ -676,6 +730,35 @@ func (m *AccountManager) reconcileIDLELoops(state *accountState) {
 			"account", accountID, "limit", maxIDLEConnections, "mailboxes", waiting)
 	}
 	m.refreshHealthLocked(state)
+}
+
+// filterSourceMailboxes returns the selectable source mailboxes of the
+// account's enabled filters, in name order.
+func (m *AccountManager) filterSourceMailboxes(ctx context.Context, accountID string) ([]db.Mailbox, error) {
+	filters, err := m.database.ListEnabledFiltersForAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	ids := sourceMailboxIDs(filters)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	all, err := m.database.ListMailboxes(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	isSource := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		isSource[id] = true
+	}
+	var sources []db.Mailbox
+	for _, mb := range all {
+		if isSource[mb.ID] && mb.Selectable() {
+			sources = append(sources, mb)
+		}
+	}
+	sort.Slice(sources, func(i, j int) bool { return sources[i].Name < sources[j].Name })
+	return sources, nil
 }
 
 // stopIDLELoopLocked stops the IDLE loop of a mailbox. Caller must hold m.mu.
@@ -761,9 +844,9 @@ func (m *AccountManager) publishSyncStatus(userID, accountID, status, message st
 }
 
 // startIDLELoopLocked starts an IDLE loop goroutine. Caller must hold m.mu.
-// It is a no-op if a loop already runs for the mailbox. resume: see
-// IDLEConfig.ResumeNotify.
-func (m *AccountManager) startIDLELoopLocked(state *accountState, mailbox db.Mailbox, resume bool) error {
+// It is a no-op if a loop already runs for the mailbox. notify: see
+// idleLoop.notify; resume: see IDLEConfig.ResumeNotify.
+func (m *AccountManager) startIDLELoopLocked(state *accountState, mailbox db.Mailbox, notify, resume bool) error {
 	if m.stopped || state.ctx.Err() != nil {
 		return fmt.Errorf("account %s is stopping", state.account.ID)
 	}
@@ -786,7 +869,7 @@ func (m *AccountManager) startIDLELoopLocked(state *accountState, mailbox db.Mai
 	}
 
 	loopCtx, loopCancel := context.WithCancel(state.ctx)
-	loop := &idleLoop{name: mailbox.Name}
+	loop := &idleLoop{name: mailbox.Name, notify: notify}
 	state.idleLoops[mailbox.ID] = loopCancel
 	state.loops[mailbox.ID] = loop
 
@@ -814,7 +897,12 @@ func (m *AccountManager) startIDLELoopLocked(state *accountState, mailbox db.Mai
 		OnReady: func(uidValidity uint32) {
 			update(func() { loop.connected, loop.failures, loop.uidValidity = true, 0, uidValidity })
 		},
-		OnError:      func(error) { update(func() { loop.connected = false; loop.failures++ }) },
+		OnError: func(error) { update(func() { loop.connected = false; loop.failures++ }) },
+		Announce: func() bool {
+			m.mu.RLock()
+			defer m.mu.RUnlock()
+			return loop.notify
+		},
 		Gate:         state.gate,
 		ResumeNotify: resume,
 	}

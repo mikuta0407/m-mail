@@ -109,6 +109,7 @@ func (h *FilterHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.baselineSourceMailboxes(filter)
+	h.manager.RefreshFilterSources(userID)
 	writeJSON(w, http.StatusOK, filter)
 }
 
@@ -123,6 +124,7 @@ func (h *FilterHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
 	}
+	h.manager.RefreshFilterSources(userID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

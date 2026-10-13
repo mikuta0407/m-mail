@@ -462,17 +462,17 @@ func TestStartIDLELoopIsIdempotent(t *testing.T) {
 	m.states["acc1"] = state
 	mb := db.Mailbox{ID: "mb1", AccountID: "acc1", Name: "INBOX", UIDValidity: 1}
 	for i := 0; i < 2; i++ {
-		if err := m.startIDLELoopLocked(state, mb, false); err != nil {
+		if err := m.startIDLELoopLocked(state, mb, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	n := len(state.idleLoops)
 	for i := 0; len(state.idleLoops) < maxIDLEConnections; i++ {
-		if err := m.startIDLELoopLocked(state, db.Mailbox{ID: fmt.Sprintf("x%d", i), AccountID: "acc1", Name: "INBOX"}, false); err != nil {
+		if err := m.startIDLELoopLocked(state, db.Mailbox{ID: fmt.Sprintf("x%d", i), AccountID: "acc1", Name: "INBOX"}, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	limitErr := m.startIDLELoopLocked(state, db.Mailbox{ID: "over", AccountID: "acc1", Name: "INBOX"}, false)
+	limitErr := m.startIDLELoopLocked(state, db.Mailbox{ID: "over", AccountID: "acc1", Name: "INBOX"}, true, false)
 	m.mu.Unlock()
 
 	if n != 1 {

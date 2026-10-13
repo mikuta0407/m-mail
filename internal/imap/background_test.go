@@ -318,33 +318,8 @@ func TestReconcileIDLELoopsKeepsRunningAndPromotes(t *testing.T) {
 	s := startServer(t)
 	e := newFilterEnv(t, s)
 	ctx := context.Background()
-	m := NewAccountManager(e.db, notify.NewBroker(), nil)
-	defer m.Shutdown(context.Background())
-
-	accCtx, cancel := context.WithCancel(m.ctx)
-	state := &accountState{
-		account:   db.AccountWithSecret{Account: e.account},
-		userID:    e.userID,
-		password:  testPass,
-		opClient:  NewClient(s.host, s.port, "none", testUser, testPass),
-		idleLoops: map[string]context.CancelFunc{},
-		loops:     map[string]*idleLoop{},
-		ctx:       accCtx,
-		cancel:    cancel,
-		resync:    make(chan struct{}, 1),
-	}
-	m.mu.Lock()
-	m.states[e.account.ID] = state
-	m.mu.Unlock()
-
-	var ids []string
-	for i := 0; i < maxIDLEConnections+1; i++ {
-		mb, err := e.db.UpsertMailbox(ctx, e.account.ID, db.MailboxUpsertParams{Name: fmt.Sprintf("F%d", i), Delimiter: "/"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids = append(ids, mb.ID)
-	}
+	m, state := newReconcileManager(t, s, e)
+	ids := addFolders(t, e, maxIDLEConnections+1)
 	// Enable F1..F5 first, then F0 (sorts first by name).
 	for _, id := range ids[1:] {
 		if err := e.db.UpsertNotificationPref(ctx, e.userID, id, true, false); err != nil {
@@ -371,6 +346,123 @@ func TestReconcileIDLELoopsKeepsRunningAndPromotes(t *testing.T) {
 	m.RemoveIDLEMailbox(e.account.ID, ids[3])
 	if running(ids[3]) || !running(ids[0]) {
 		t.Fatal("waiting mailbox not promoted after a loop was removed")
+	}
+}
+
+// newReconcileManager returns a manager with a started-looking account
+// state for e's account, for driving reconcileIDLELoops directly.
+func newReconcileManager(t *testing.T, s *testServer, e *filterEnv) (*AccountManager, *accountState) {
+	t.Helper()
+	m := NewAccountManager(e.db, notify.NewBroker(), nil)
+	t.Cleanup(func() { m.Shutdown(context.Background()) })
+	accCtx, cancel := context.WithCancel(m.ctx)
+	op := NewClient(s.host, s.port, "none", testUser, testPass)
+	t.Cleanup(op.Close)
+	state := &accountState{
+		account:   db.AccountWithSecret{Account: e.account},
+		userID:    e.userID,
+		password:  testPass,
+		opClient:  op,
+		idleLoops: map[string]context.CancelFunc{},
+		loops:     map[string]*idleLoop{},
+		ctx:       accCtx,
+		cancel:    cancel,
+		resync:    make(chan struct{}, 1),
+	}
+	m.mu.Lock()
+	m.states[e.account.ID] = state
+	m.mu.Unlock()
+	return m, state
+}
+
+// addFolders adds n mailboxes F0, F1, ... to e's account and returns their
+// IDs.
+func addFolders(t *testing.T, e *filterEnv, n int) []string {
+	t.Helper()
+	var ids []string
+	for i := 0; i < n; i++ {
+		mb, err := e.db.UpsertMailbox(context.Background(), e.account.ID, db.MailboxUpsertParams{Name: fmt.Sprintf("F%d", i), Delimiter: "/"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, mb.ID)
+	}
+	return ids
+}
+
+// A filter source gets an IDLE loop that does not announce mail, from the
+// connections notify-enabled mailboxes leave; one that needs it takes it
+// over. Toggling the source's own notifications keeps its loop.
+func TestReconcileIDLELoopsWatchesFilterSources(t *testing.T) {
+	s := startServer(t)
+	e := newFilterEnv(t, s)
+	ctx := context.Background()
+	m, state := newReconcileManager(t, s, e)
+	loopOf := func(id string) *idleLoop {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return state.loops[id]
+	}
+	setNotify := func(id string, on bool) {
+		t.Helper()
+		if err := e.db.UpsertNotificationPref(ctx, e.userID, id, on, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notifyOf := func(l *idleLoop) bool {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return l.notify
+	}
+
+	f := e.addFilter(t, true, "x")
+	m.RefreshFilterSources(e.userID)
+	inboxLoop := loopOf(e.inbox.ID)
+	if inboxLoop == nil || notifyOf(inboxLoop) {
+		t.Fatalf("filter source loop = %+v, want running without notify", inboxLoop)
+	}
+
+	ids := addFolders(t, e, maxIDLEConnections)
+	for _, id := range ids[:maxIDLEConnections-1] {
+		setNotify(id, true)
+	}
+	m.reconcileIDLELoops(state)
+	if loopOf(e.inbox.ID) != inboxLoop {
+		t.Fatal("filter source loop replaced while connections were left")
+	}
+	setNotify(ids[maxIDLEConnections-1], true)
+	if err := m.AddIDLEMailbox(ctx, e.account.ID, ids[maxIDLEConnections-1]); err != nil {
+		t.Fatal(err)
+	}
+	if loopOf(e.inbox.ID) != nil || loopOf(ids[maxIDLEConnections-1]) == nil {
+		t.Fatal("notify-enabled mailbox did not take the filter source's connection")
+	}
+	setNotify(ids[0], false)
+	m.RemoveIDLEMailbox(e.account.ID, ids[0])
+	if loopOf(ids[0]) != nil || loopOf(e.inbox.ID) == nil {
+		t.Fatal("filter source not watched again after a connection was freed")
+	}
+
+	inboxLoop = loopOf(e.inbox.ID)
+	setNotify(e.inbox.ID, true)
+	if err := m.AddIDLEMailbox(ctx, e.account.ID, e.inbox.ID); err != nil {
+		t.Fatal(err)
+	}
+	if loopOf(e.inbox.ID) != inboxLoop || !notifyOf(inboxLoop) {
+		t.Fatal("enabling notifications did not switch the running loop to announcing")
+	}
+	setNotify(e.inbox.ID, false)
+	m.RemoveIDLEMailbox(e.account.ID, e.inbox.ID)
+	if loopOf(e.inbox.ID) != inboxLoop || notifyOf(inboxLoop) {
+		t.Fatal("disabling notifications stopped the filter source loop or kept announcing")
+	}
+
+	if err := e.db.DeleteFilter(ctx, e.userID, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	m.RefreshFilterSources(e.userID)
+	if loopOf(e.inbox.ID) != nil {
+		t.Fatal("loop kept after the mailbox stopped being a filter source")
 	}
 }
 

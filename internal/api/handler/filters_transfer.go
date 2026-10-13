@@ -298,6 +298,7 @@ func (h *FilterHandler) Replace(w http.ResponseWriter, r *http.Request) {
 	for _, f := range filters {
 		h.baselineSourceMailboxes(f)
 	}
+	h.manager.RefreshFilterSources(userID)
 	result.Filters = filters
 	writeJSON(w, http.StatusOK, result)
 }
@@ -518,5 +519,6 @@ func (h *FilterHandler) createFilter(ctx context.Context, userID string, req db.
 		return db.MailFilter{}, err
 	}
 	h.baselineSourceMailboxes(filter)
+	h.manager.RefreshFilterSources(userID)
 	return filter, nil
 }

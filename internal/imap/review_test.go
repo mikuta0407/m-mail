@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,7 +104,8 @@ func appendDated(t *testing.T, c *imapclient.Client, subject string, date time.T
 }
 
 // startFilterIDLE runs IDLELoop for the env's INBOX with filters active.
-func startFilterIDLE(t *testing.T, s *testServer, e *filterEnv, mailbox db.Mailbox) *idleHarness {
+// opts adjust the config before the loop starts.
+func startFilterIDLE(t *testing.T, s *testServer, e *filterEnv, mailbox db.Mailbox, opts ...func(*IDLEConfig)) *idleHarness {
 	t.Helper()
 	broker := notify.NewBroker()
 	events, unsub := broker.Subscribe("u1")
@@ -118,6 +120,9 @@ func startFilterIDLE(t *testing.T, s *testServer, e *filterEnv, mailbox db.Mailb
 		OpClient: op,
 		Broker:   broker,
 		Database: e.db,
+	}
+	for _, opt := range opts {
+		opt(&cfg)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -163,6 +168,60 @@ func TestIDLEFlagChangeWithFiltersDoesNotHang(t *testing.T) {
 	}, "unread.count 0 after flag change")
 	appendMsg(t, a, "fresh")
 	h.waitMailNew(t, "fresh")
+}
+
+// A loop watching a filter source without notifications filters new mail
+// but announces none until Announce says so.
+func TestIDLEFilterOnlyLoopDoesNotAnnounce(t *testing.T) {
+	s := startServer(t)
+	e := newFilterEnv(t, s)
+	e.addFilter(t, true, "move me")
+	a := s.admin(t)
+	appendMsg(t, a, "seen before") // UID 1, the stored position
+	appendMsg(t, a, "move me")     // UID 2, backlog
+	sel, err := a.Select("INBOX", nil).Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Unselect().Wait()
+	ctx := context.Background()
+	if err := e.db.ResetMailboxUIDs(ctx, e.inbox.ID, int64(sel.UIDValidity), 1); err != nil {
+		t.Fatal(err)
+	}
+	inbox, _ := e.db.GetMailboxByID(ctx, e.inbox.ID)
+	var announce atomic.Bool
+	h := startFilterIDLE(t, s, e, inbox, func(cfg *IDLEConfig) { cfg.Announce = announce.Load })
+	h.waitFor(t, func(ev notify.Event) bool {
+		d, ok := ev.Data.(notify.MailMovedData)
+		return ev.Type == notify.EventMailMoved && ok && d.UID == 2
+	}, "mail.moved of UID 2")
+
+	appendMsg(t, a, "stay quiet") // UID 3
+	// The loop decides on announcing before it stores its position.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mb, _ := e.db.GetMailboxByID(ctx, e.inbox.ID)
+		if mb.LastUID == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("last_uid = %d, want 3", mb.LastUID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	announce.Store(true)
+	appendMsg(t, a, "live")
+	h.waitFor(t, func(ev notify.Event) bool {
+		d, ok := ev.Data.(notify.MailNewData)
+		if ev.Type != notify.EventMailNew || !ok {
+			return false
+		}
+		if d.Subject != "live" {
+			t.Errorf("unexpected mail.new: %+v", d)
+		}
+		return d.Subject == "live"
+	}, "mail.new live")
 }
 
 // Mail that arrived while nothing watched the mailbox is filtered from the

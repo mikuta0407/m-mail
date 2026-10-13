@@ -66,6 +66,10 @@ type IDLEConfig struct {
 	// OnReady gets the mailbox's UIDVALIDITY.
 	OnReady func(uidValidity uint32)
 	OnError func(err error)
+	// Announce, if set, says whether new mail is announced (mail.new)
+	// right now; a loop that only filters the mailbox (a filter source
+	// without notifications) returns false. Nil announces always.
+	Announce func() bool
 	// Gate, if set, is the account's login gate shared with its other
 	// connections (see authGate).
 	Gate *authGate
@@ -663,6 +667,9 @@ func checkMailbox(ctx context.Context, cfg *IDLEConfig, conn *imapclient.Client,
 			ownArrival := arrivals.take(cfg.Mailbox.ID, msg.Envelope.MessageID)
 			if ownArrival || uid <= state.notifyAfter || slices.Contains(msg.Flags, imap.FlagSeen) {
 				continue // moved or saved here by m-mail itself, backlog, or already read
+			}
+			if cfg.Announce != nil && !cfg.Announce() {
+				continue // notifications are off: the loop only filters
 			}
 			event := notify.MailNewData{
 				AccountID: cfg.Account.ID,
