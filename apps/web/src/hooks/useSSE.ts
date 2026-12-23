@@ -65,9 +65,15 @@ const EVENT_TYPES = [
 // New-mail notifications arriving within this window of the last one shown
 // are combined into a single "N new messages" notification.
 const NOTIFY_COALESCE_MS = 2000
-// New-mail list refreshes are batched over this delay, so a burst of events
-// refetches each list once instead of once per message.
-const NEW_MAIL_REFRESH_MS = 300
+// Message-list refreshes caused by events (new, moved, flag changes) are
+// batched over this delay, so a burst of events refetches each list once
+// instead of once per message.
+const MESSAGE_LIST_REFRESH_MS = 300
+// Folder-list refetches caused by events are throttled to one per this
+// interval: a filter pass moving mail one message at a time sends a few
+// events per message, and refetching on each made hundreds of requests.
+// Badges stay live meanwhile: unread.count patches the cached counts.
+const MAILBOX_LIST_REFRESH_MS = 1000
 // A mail.moved for the open message may be our own move/delete, whose caller
 // selects the next message itself; give it this long before leaving.
 const MOVED_AWAY_GRACE_MS = 2000
@@ -114,10 +120,11 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
     let noticeTimer: ReturnType<typeof setTimeout> | null = null
     let pendingNotices: NewMailNotice[] = []
     let batchSeq = 0
-    // Mailboxes whose lists to refresh after a new-mail burst.
+    // Mailboxes whose message lists to refresh (see invalidateMessageList).
     const refreshMailboxes = new Set<string>()
     let refreshTimer: ReturnType<typeof setTimeout> | null = null
     const timers = new Set<ReturnType<typeof setTimeout>>()
+    let mailboxListTimer: ReturnType<typeof setTimeout> | null = null
 
     function connect() {
       if (stopped) return
@@ -187,7 +194,7 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
     function refetchAfterLostEvents() {
       queryClient.invalidateQueries({ queryKey: ['messages'] })
       queryClient.invalidateQueries({ queryKey: ['message'] })
-      queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      invalidateMailboxList()
       queryClient.invalidateQueries({ queryKey: ['search'] })
       // A filter.run_done may have been among the lost events: stop showing
       // the runs as running (a run still going is re-detected on "Run now").
@@ -224,7 +231,21 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
       return changed
     }
 
-    function refreshAfterNewMail(mailboxId: string) {
+    /**
+     * Refetch the cached folder lists, at most once per
+     * MAILBOX_LIST_REFRESH_MS. Trailing: the refetch runs after the window,
+     * so it always sees the state after the last event in it.
+     */
+    function invalidateMailboxList() {
+      if (mailboxListTimer) return
+      mailboxListTimer = setTimeout(() => {
+        mailboxListTimer = null
+        queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+      }, MAILBOX_LIST_REFRESH_MS)
+    }
+
+    /** Refetch a mailbox's message lists, batched over MESSAGE_LIST_REFRESH_MS. */
+    function invalidateMessageList(mailboxId: string) {
       refreshMailboxes.add(mailboxId)
       if (refreshTimer) return
       refreshTimer = setTimeout(() => {
@@ -233,8 +254,7 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           queryClient.invalidateQueries({ queryKey: ['messages', id] })
         }
         refreshMailboxes.clear()
-        queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
-      }, NEW_MAIL_REFRESH_MS)
+      }, MESSAGE_LIST_REFRESH_MS)
     }
 
     /**
@@ -299,14 +319,16 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
       switch (event.type) {
         case 'mail.new': {
           const data = event.data as MailNewData
-          refreshAfterNewMail(data.mailbox_id)
+          invalidateMessageList(data.mailbox_id)
+          invalidateMailboxList()
           notifyNewMail({ mailboxId: data.mailbox_id, count: 1, message: data })
           break
         }
         case 'mail.new_batch': {
           // Sent instead of individual mail.new events when many arrived at once.
           const data = event.data as MailNewBatchData
-          refreshAfterNewMail(data.mailbox_id)
+          invalidateMessageList(data.mailbox_id)
+          invalidateMailboxList()
           if (data.count > 0) notifyNewMail({ mailboxId: data.mailbox_id, count: data.count })
           break
         }
@@ -314,29 +336,29 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           const data = event.data as FlagsUpdatedData
           if (!data.uid) {
             // uid 0: the whole mailbox changed (mark-all-read).
-            queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
+            invalidateMessageList(data.mailbox_id)
             queryClient.invalidateQueries({ queryKey: ['message', data.mailbox_id] })
-            queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+            invalidateMailboxList()
             break
           }
           // Patch the cached flags instead of refetching the message body.
           const wasSeen = cachedSeen(queryClient, data.mailbox_id, data.uid)
           applyFlagsToCache(queryClient, data.mailbox_id, data.uid, data.flags)
-          queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
+          invalidateMessageList(data.mailbox_id)
           // Unread badges: the server also sends unread.count after its own
           // flag changes; refresh here only when \Seen (possibly) changed.
           if (wasSeen !== data.flags.includes('\\Seen')) {
-            queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+            invalidateMailboxList()
           }
           break
         }
         case 'mail.moved': {
           const data = event.data as MailMovedData
           const deleted = !data.target_mailbox_id
-          queryClient.invalidateQueries({ queryKey: ['messages', data.source_mailbox_id] })
-          if (!deleted) queryClient.invalidateQueries({ queryKey: ['messages', data.target_mailbox_id] })
+          invalidateMessageList(data.source_mailbox_id)
+          if (!deleted) invalidateMessageList(data.target_mailbox_id)
           queryClient.invalidateQueries({ queryKey: ['search'] })
-          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+          invalidateMailboxList()
           if (data.uid) {
             const uid = data.uid
             if (openMessageIn(data.source_mailbox_id, uid)) {
@@ -367,14 +389,14 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           // server also sends this after a list fetch that corrected it, and
           // refetching the list for an unchanged count would loop.
           if (patchUnreadCount(data.mailbox_id, data.unread_count)) {
-            queryClient.invalidateQueries({ queryKey: ['messages', data.mailbox_id] })
+            invalidateMessageList(data.mailbox_id)
           }
-          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+          invalidateMailboxList()
           break
         }
         case 'sync.status': {
           const data = event.data as SyncStatusData
-          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+          invalidateMailboxList()
           if (data.status === 'syncing') {
             addToast(t('Account syncing'), data.message || t('Connecting and refreshing mailboxes.'))
           }
@@ -403,7 +425,7 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           queryClient.removeQueries({ queryKey: ['message', data.mailbox_id] })
           queryClient.invalidateQueries({ queryKey: ['search'] })
           clearChecked(data.mailbox_id)
-          queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+          invalidateMailboxList()
           break
         }
         case 'mailboxes.changed': {
@@ -425,7 +447,7 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
           // in case of an older server or a lost event.
           if (data.moved > 0) {
             queryClient.invalidateQueries({ queryKey: ['messages'] })
-            queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
+            invalidateMailboxList()
             queryClient.invalidateQueries({ queryKey: ['search'] })
           }
           break
@@ -486,6 +508,7 @@ export function useSSE(enabled: boolean, notifPrefs: NotificationPref[] = []) {
       if (retryTimer.current) clearTimeout(retryTimer.current)
       if (noticeTimer) clearTimeout(noticeTimer)
       if (refreshTimer) clearTimeout(refreshTimer)
+      if (mailboxListTimer) clearTimeout(mailboxListTimer)
       timers.forEach((t) => clearTimeout(t))
       esRef.current?.close()
       esRef.current = null
