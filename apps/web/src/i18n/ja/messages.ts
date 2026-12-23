@@ -12,6 +12,7 @@ export const messages: Record<string, string> = {
   'Select message from {from}: {subject}': '{from} からのメールを選択: {subject}',
   'Mark as Read': '既読にする',
   'Mark as Unread': '未読にする',
+  Unread: '未読',
   Flag: 'フラグ',
   Unflag: 'フラグを外す',
   'Move to folder': 'フォルダに移動',

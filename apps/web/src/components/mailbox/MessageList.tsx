@@ -138,8 +138,26 @@ function DraggableMessageRow({
     }
   }
 
-  const rowBg = selected ? 'var(--accent-2)' : isSeen ? 'transparent' : 'var(--blue-1)'
+  // Selection and unread must not both be shades of the accent (blue by
+  // default, where accent-2 and blue-1 look the same): selection fills the
+  // row and gets the side bar, unread is a dot plus bold text.
+  const rowBg = selected ? 'var(--accent-4)' : checked ? 'var(--accent-3)' : 'transparent'
   const rowBorderLeft = selected ? '3px solid var(--accent-9)' : '3px solid transparent'
+
+  const unreadDot = (
+    <span
+      role={isSeen ? undefined : 'img'}
+      aria-label={isSeen ? undefined : t('Unread')}
+      title={isSeen ? undefined : t('Unread')}
+      style={{
+        width: 8,
+        height: 8,
+        borderRadius: '50%',
+        flexShrink: 0,
+        background: isSeen ? 'transparent' : 'var(--accent-9)',
+      }}
+    />
+  )
 
   const checkboxEl = (
     <input
@@ -180,7 +198,7 @@ function DraggableMessageRow({
             style={{
               cursor: 'pointer',
               borderBottom: '1px solid var(--gray-4)',
-              background: checked ? 'var(--accent-3)' : rowBg,
+              background: rowBg,
               borderLeft: rowBorderLeft,
               opacity: isDragging ? 0.4 : 1,
               height: 30,
@@ -188,6 +206,7 @@ function DraggableMessageRow({
             }}
             onClick={onClick}
           >
+            {unreadDot}
             {checkboxEl}
             <Text size="1" style={{ color: isFlagged ? 'var(--amber-9)' : 'var(--gray-6)', flexShrink: 0 }}>★</Text>
             <Text
@@ -227,11 +246,12 @@ function DraggableMessageRow({
             style={{
               cursor: 'pointer',
               borderBottom: '1px solid var(--gray-4)',
-              background: checked ? 'var(--accent-3)' : rowBg,
+              background: rowBg,
               borderLeft: rowBorderLeft,
               opacity: isDragging ? 0.4 : 1,
             }}
           >
+            {unreadDot}
             {checkboxEl}
             <Flex direction="column" gap="1" style={{ flex: 1, minWidth: 0 }}>
               <Flex justify="between" align="center">
