@@ -72,9 +72,12 @@ const REMOTE_CSS_IMPORT = /@import\s+(['"])\s*(https?:)?\/\/[^'"]*\1[^;]*;?/gi
 function prepareMessageHTML(
   html: string,
   opts: { blockRemote: boolean; mailboxId: string; uid: number; uidValidity?: number },
-): string {
+): { html: string; blockedRemote: boolean } {
   // DOMParser documents are inert: nothing is fetched while we edit.
   const doc = new DOMParser().parseFromString(html, 'text/html')
+  // Whether blocking actually removed anything: the banner is only noise
+  // for a mail with no remote content.
+  let blockedRemote = false
 
   doc.querySelectorAll('img').forEach((img) => {
     const src = img.getAttribute('src') ?? ''
@@ -83,18 +86,30 @@ function prepareMessageHTML(
       if (cid) img.setAttribute('src', inlineURL(opts.mailboxId, opts.uid, cid, opts.uidValidity))
     } else if (opts.blockRemote && REMOTE_URL.test(src)) {
       img.removeAttribute('src')
+      blockedRemote = true
     }
   })
 
   if (opts.blockRemote) {
-    doc.querySelectorAll('[srcset]').forEach((el) => el.removeAttribute('srcset'))
+    doc.querySelectorAll('[srcset]').forEach((el) => {
+      // Candidates are comma-separated "url descriptor" pairs.
+      const remote = (el.getAttribute('srcset') ?? '')
+        .split(',')
+        .some((c) => REMOTE_URL.test(c.trim()))
+      if (remote) blockedRemote = true
+      el.removeAttribute('srcset')
+    })
     doc.querySelectorAll('[background]').forEach((el) => {
-      if (REMOTE_URL.test(el.getAttribute('background') ?? '')) el.removeAttribute('background')
+      if (REMOTE_URL.test(el.getAttribute('background') ?? '')) {
+        el.removeAttribute('background')
+        blockedRemote = true
+      }
     })
     doc.querySelectorAll('[style]').forEach((el) => {
       const style = el.getAttribute('style') ?? ''
       if (REMOTE_CSS_URL.test(style)) {
         el.setAttribute('style', style.replace(REMOTE_CSS_URL, 'none'))
+        blockedRemote = true
       }
       REMOTE_CSS_URL.lastIndex = 0
     })
@@ -102,7 +117,10 @@ function prepareMessageHTML(
     doc.querySelectorAll('style').forEach((el) => {
       const css = el.textContent ?? ''
       const cleaned = css.replace(REMOTE_CSS_URL, 'none').replace(REMOTE_CSS_IMPORT, '')
-      if (cleaned !== css) el.textContent = cleaned
+      if (cleaned !== css) {
+        el.textContent = cleaned
+        blockedRemote = true
+      }
     })
   }
 
@@ -123,7 +141,7 @@ function prepareMessageHTML(
   base.setAttribute('target', '_blank')
   csp.after(base)
 
-  return '<!doctype html>' + doc.documentElement.outerHTML
+  return { html: '<!doctype html>' + doc.documentElement.outerHTML, blockedRemote }
 }
 
 /**
@@ -225,8 +243,11 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   const blockRemote = blockRemoteImages && !imagesAllowed
   const htmlBody = msg?.html_body
   const msgUidValidity = msg?.uid_validity
-  const srcDoc = useMemo(
-    () => (htmlBody ? prepareMessageHTML(htmlBody, { blockRemote, mailboxId, uid, uidValidity: msgUidValidity }) : ''),
+  const { html: srcDoc, blockedRemote } = useMemo(
+    () =>
+      htmlBody
+        ? prepareMessageHTML(htmlBody, { blockRemote, mailboxId, uid, uidValidity: msgUidValidity })
+        : { html: '', blockedRemote: false },
     [htmlBody, blockRemote, mailboxId, uid, msgUidValidity],
   )
 
@@ -447,7 +468,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
       </Box>
 
       {/* Image blocking banner */}
-      {htmlBody && blockRemoteImages && !imagesAllowed && (
+      {blockedRemote && (
         <Flex
           align="center"
           gap="3"
