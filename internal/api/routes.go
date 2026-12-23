@@ -86,6 +86,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	filterH := handler.NewFilterHandler(deps.DB, deps.Sessions, deps.Manager)
 	searchH := handler.NewSearchHandler(deps.DB, deps.Sessions, deps.Manager)
 	searchH.Index = deps.SearchIndex
+	sendH.Index = deps.SearchIndex
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	// Failed logins per email address, whatever IPs they come from.
 	loginFailureLimiter := apimiddleware.NewRateLimiter(20, 15*time.Minute)
@@ -146,6 +147,10 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 
 			// Send & Drafts
 			r.Post("/send", sendH.SendMessage)
+			r.Post("/redirect", sendH.Redirect)
+			r.Post("/attachments", sendH.AttachmentUpload)
+			r.Post("/attachments/import", sendH.AttachmentImport)
+			r.Delete("/attachments/{id}", sendH.AttachmentDelete)
 			r.Get("/outbox/{id}", sendH.OutboxGet)
 			r.Post("/drafts", sendH.DraftCreate)
 			r.Patch("/drafts/{mailboxID}/{uid}", sendH.DraftUpdate)

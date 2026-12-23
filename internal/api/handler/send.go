@@ -22,6 +22,7 @@ import (
 
 	"github.com/mikuta0407/m-mail/internal/auth"
 	imappkg "github.com/mikuta0407/m-mail/internal/imap"
+	"github.com/mikuta0407/m-mail/internal/searchindex"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
@@ -29,6 +30,8 @@ type SendHandler struct {
 	db       *db.DB
 	sessions *auth.SessionStore
 	manager  *imappkg.AccountManager
+	// Index, if set, is a source of messages to forward (see fetchSource).
+	Index *searchindex.Client
 }
 
 func NewSendHandler(database *db.DB, sessions *auth.SessionStore, manager *imappkg.AccountManager) *SendHandler {
@@ -64,6 +67,8 @@ type sendRequest struct {
 	// previous From account: without original_*, the original is read from
 	// it. It is not deleted.
 	SourceDraft *draftSource `json:"source_draft"`
+	// AttachmentIDs are files uploaded to /api/attachments.
+	AttachmentIDs []string `json:"attachment_ids"`
 }
 
 // draftSource names an earlier copy of a draft by UID, or by Message-ID if
@@ -96,6 +101,8 @@ type draftRequest struct {
 	// SourceDraft is the copy a new draft replaces (optional): e.g. the one
 	// in the previous From account, or one that could not be updated.
 	SourceDraft *draftSource `json:"source_draft"`
+	// AttachmentIDs are files uploaded to /api/attachments.
+	AttachmentIDs []string `json:"attachment_ids"`
 }
 
 // POST /api/send
@@ -138,7 +145,11 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References)
+	attachments, ok := h.loadAttachments(w, r.Context(), userID, req.AttachmentIDs)
+	if !ok {
+		return
+	}
+	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References, attachments)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to build message", "INTERNAL_ERROR")
 		return
@@ -201,6 +212,11 @@ func (h *SendHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error", "INTERNAL_ERROR")
 		return
+	}
+
+	// The outbox has its own copy of the files.
+	if err := h.db.DeleteAttachments(r.Context(), userID, req.AttachmentIDs); err != nil {
+		slog.Warn("send: delete attachments failed", "error", err)
 	}
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -428,10 +444,14 @@ func (h *SendHandler) DraftCreate(w http.ResponseWriter, r *http.Request) {
 		original = h.sourceOriginal(r.Context(), userID, req.SourceDraft)
 	}
 
+	attachments, ok := h.loadAttachments(w, r.Context(), userID, req.AttachmentIDs)
+	if !ok {
+		return
+	}
 	// Drafts may be incomplete: unparsable addresses are kept as typed.
 	rcpt, _ := parseRecipients(req.To, req.CC, req.BCC, false)
 	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References,
-		originalHeaders(original)...)
+		attachments, originalHeaders(original)...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "build message failed", "INTERNAL_ERROR")
 		return
@@ -498,10 +518,14 @@ func (h *SendHandler) DraftUpdate(w http.ResponseWriter, r *http.Request) {
 			h.draftOriginal(r.Context(), mailbox.AccountID, mailbox.ID, oldUIDs[0], oldUIDValidity))
 	}
 
+	attachments, ok := h.loadAttachments(w, r.Context(), userID, req.AttachmentIDs)
+	if !ok {
+		return
+	}
 	// Drafts may be incomplete: unparsable addresses are kept as typed.
 	rcpt, _ := parseRecipients(req.To, req.CC, req.BCC, false)
 	msg, err := composeMIME(account, rcpt, req.Subject, req.BodyText, req.BodyHTML, req.InReplyTo, req.References,
-		originalHeaders(original)...)
+		attachments, originalHeaders(original)...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "build message failed", "INTERNAL_ERROR")
 		return
@@ -680,7 +704,7 @@ type headerField struct {
 
 // composeMIME builds a raw RFC822 message. extra headers are only meant for
 // drafts (e.g. OriginalHeader); a message to send must not carry them.
-func composeMIME(account db.Account, rcpt recipients, subject, bodyText, bodyHTML, inReplyTo, references string, extra ...headerField) (composedMessage, error) {
+func composeMIME(account db.Account, rcpt recipients, subject, bodyText, bodyHTML, inReplyTo, references string, attachments []db.Attachment, extra ...headerField) (composedMessage, error) {
 	var h mail.Header
 	h.SetDate(time.Now())
 	h.SetSubject(subject)
@@ -715,7 +739,7 @@ func composeMIME(account db.Account, rcpt recipients, subject, bodyText, bodyHTM
 		h.SetMsgIDList("References", refs)
 	}
 
-	deliver, err := renderMessage(h.Copy(), bodyText, bodyHTML)
+	deliver, err := renderMessage(h.Copy(), bodyText, bodyHTML, attachments)
 	if err != nil {
 		return composedMessage{}, err
 	}
@@ -723,7 +747,7 @@ func composeMIME(account db.Account, rcpt recipients, subject, bodyText, bodyHTM
 		return composedMessage{Deliver: deliver, Full: deliver, MessageID: messageID}, nil
 	}
 	h.SetAddressList("Bcc", rcpt.BCC)
-	full, err := renderMessage(h, bodyText, bodyHTML)
+	full, err := renderMessage(h, bodyText, bodyHTML, attachments)
 	if err != nil {
 		return composedMessage{}, err
 	}
@@ -752,8 +776,14 @@ func parseMsgIDs(s string) []string {
 	})
 }
 
-func renderMessage(h mail.Header, bodyText, bodyHTML string) ([]byte, error) {
+func renderMessage(h mail.Header, bodyText, bodyHTML string, attachments []db.Attachment) ([]byte, error) {
 	var buf bytes.Buffer
+	if len(attachments) > 0 {
+		if err := writeMixed(&buf, h, bodyText, bodyHTML, attachments); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
 	if bodyHTML != "" {
 		iw, err := mail.CreateInlineWriter(&buf, h)
 		if err != nil {
@@ -783,6 +813,58 @@ func renderMessage(h mail.Header, bodyText, bodyHTML string) ([]byte, error) {
 		}
 	}
 	return buf.Bytes(), nil
+}
+
+// writeMixed writes a message with attachments.
+func writeMixed(w io.Writer, h mail.Header, bodyText, bodyHTML string, attachments []db.Attachment) error {
+	mw, err := mail.CreateWriter(w, h)
+	if err != nil {
+		return err
+	}
+	if bodyHTML != "" {
+		iw, err := mw.CreateInline()
+		if err != nil {
+			return err
+		}
+		if err := writeMailPart(iw, "text/plain", bodyText); err != nil {
+			return err
+		}
+		if err := writeMailPart(iw, "text/html", bodyHTML); err != nil {
+			return err
+		}
+		if err := iw.Close(); err != nil {
+			return err
+		}
+	} else {
+		var ph mail.InlineHeader
+		ph.SetContentType("text/plain", map[string]string{"charset": "utf-8"})
+		pw, err := mw.CreateSingleInline(ph)
+		if err != nil {
+			return err
+		}
+		if _, err := io.WriteString(pw, bodyText); err != nil {
+			return err
+		}
+		if err := pw.Close(); err != nil {
+			return err
+		}
+	}
+	for _, a := range attachments {
+		var ah mail.AttachmentHeader
+		ah.SetContentType(a.ContentType, nil)
+		ah.SetFilename(a.Filename)
+		pw, err := mw.CreateAttachment(ah)
+		if err != nil {
+			return err
+		}
+		if _, err := pw.Write(a.Data); err != nil {
+			return err
+		}
+		if err := pw.Close(); err != nil {
+			return err
+		}
+	}
+	return mw.Close()
 }
 
 func writeMailPart(iw *mail.InlineWriter, contentType, body string) error {

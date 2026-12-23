@@ -1,5 +1,7 @@
 import { apiFetch } from './client'
-import type { SendRequest, SendResponse, OutboxItem, DraftRequest, DraftResponse } from './types'
+import type {
+  SendRequest, SendResponse, OutboxItem, DraftRequest, DraftResponse, MessageSource, RedirectRequest, UploadedAttachment,
+} from './types'
 
 export function sendMessage(req: SendRequest): Promise<SendResponse> {
   return apiFetch('/api/send', {
@@ -46,4 +48,31 @@ export function updateDraft(
 
 export function deleteDraft(mailboxID: string, uid: number, uidValidity?: number, messageId?: string): Promise<void> {
   return apiFetch(draftPath(mailboxID, uid, uidValidity, messageId), { method: 'DELETE' })
+}
+
+/** Upload a file for the message being written; its id goes into attachment_ids. */
+export function uploadAttachment(file: File): Promise<UploadedAttachment> {
+  return apiFetch(`/api/attachments?filename=${encodeURIComponent(file.name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+    body: file,
+  })
+}
+
+/** Attach parts of an existing message, in the order of partIds. */
+export async function importAttachments(source: MessageSource, partIds: string[]): Promise<UploadedAttachment[]> {
+  const res = await apiFetch<{ attachments: UploadedAttachment[] }>('/api/attachments/import', {
+    method: 'POST',
+    body: JSON.stringify({ source, part_ids: partIds }),
+  })
+  return res.attachments
+}
+
+export function deleteAttachment(id: string): Promise<void> {
+  return apiFetch(`/api/attachments/${id}`, { method: 'DELETE' })
+}
+
+/** Send an existing message unchanged to other recipients. */
+export function redirectMessage(req: RedirectRequest): Promise<SendResponse> {
+  return apiFetch('/api/redirect', { method: 'POST', body: JSON.stringify(req) })
 }

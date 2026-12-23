@@ -102,6 +102,29 @@ export interface FlagsUpdateResponse {
   flags: string[]
 }
 
+/** A file uploaded for the message being written. */
+export interface UploadedAttachment {
+  id: string
+  filename: string
+  content_type: string
+  size: number
+}
+
+/** A message to take content from: in a mailbox, or in the search index. */
+export type MessageSource =
+  | { mailbox_id: string; uid: number; uid_validity?: number }
+  | { account_id: string; message_id: string }
+
+export interface RedirectRequest {
+  account_id: string
+  to: string[]
+  source: MessageSource
+  /** The message on the mail server: flagged $Forwarded after delivery. */
+  original_mailbox_id?: string
+  original_uid?: number
+  original_uid_validity?: number
+}
+
 export interface SendRequest {
   account_id: string
   to: string[]
@@ -125,6 +148,7 @@ export interface SendRequest {
   original_uid?: number
   original_uid_validity?: number
   original_action?: 'reply' | 'forward'
+  attachment_ids?: string[]
   /** Another copy of the draft to read the original from (without original_*). */
   source_draft?: DraftSource
 }
@@ -177,6 +201,7 @@ export interface DraftRequest {
   original_uid?: number
   original_uid_validity?: number
   original_action?: 'reply' | 'forward'
+  attachment_ids?: string[]
   /** The copy this draft replaces: without original_*, its original is kept. */
   source_draft?: DraftSource
 }

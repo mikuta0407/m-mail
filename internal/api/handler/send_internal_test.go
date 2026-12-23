@@ -21,7 +21,7 @@ func TestComposeMIME_BccOnlyInFullCopy(t *testing.T) {
 	account := db.Account{SenderName: "Alice", Username: "alice-login", EmailAddress: "alice@example.com"}
 	msg, err := composeMIME(account,
 		mustRecipients(t, []string{"to@example.com"}, nil, []string{"secret@example.com"}),
-		"Hi", "body", "", "", "")
+		"Hi", "body", "", "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestComposeMIME_BccOnlyInFullCopy(t *testing.T) {
 
 func TestComposeMIME_NoBcc(t *testing.T) {
 	msg, err := composeMIME(db.Account{Username: "a@example.com"},
-		mustRecipients(t, []string{"to@example.com"}, nil, nil), "Hi", "body", "<p>body</p>", "", "")
+		mustRecipients(t, []string{"to@example.com"}, nil, nil), "Hi", "body", "<p>body</p>", "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestValidFlag(t *testing.T) {
 // The Message-ID must use the sender's domain, not the server's hostname.
 func TestComposeMIME_MessageIDUsesSenderDomain(t *testing.T) {
 	msg, err := composeMIME(db.Account{EmailAddress: "a@example.org"},
-		mustRecipients(t, []string{"b@example.com"}, nil, nil), "Hi", "body", "", "", "")
+		mustRecipients(t, []string{"b@example.com"}, nil, nil), "Hi", "body", "", "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestParseRecipients(t *testing.T) {
 
 func TestComposeMIME_DisplayNameInHeader(t *testing.T) {
 	msg, err := composeMIME(db.Account{EmailAddress: "a@example.com"},
-		mustRecipients(t, []string{`"Bob Smith" <bob@example.com>`}, nil, nil), "Hi", "body", "", "", "")
+		mustRecipients(t, []string{`"Bob Smith" <bob@example.com>`}, nil, nil), "Hi", "body", "", "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestComposeMIME_ThreadingHeaders(t *testing.T) {
 		{"<p@example.com>", "<r1@example.com><p@example.com>"},
 	} {
 		msg, err := composeMIME(db.Account{EmailAddress: "a@example.com"},
-			mustRecipients(t, []string{"b@example.com"}, nil, nil), "Re: x", "body", "", tc.inReplyTo, tc.refs)
+			mustRecipients(t, []string{"b@example.com"}, nil, nil), "Re: x", "body", "", tc.inReplyTo, tc.refs, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -264,7 +264,7 @@ func TestComposeMIME_ThreadingHeaders(t *testing.T) {
 // display_name is a UI label ("仕事用"); it must not become the From name.
 func TestComposeMIME_NoDisplayNameFallback(t *testing.T) {
 	msg, err := composeMIME(db.Account{DisplayName: "仕事用", EmailAddress: "a@example.com"},
-		mustRecipients(t, []string{"b@example.com"}, nil, nil), "Hi", "body", "", "", "")
+		mustRecipients(t, []string{"b@example.com"}, nil, nil), "Hi", "body", "", "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +408,7 @@ func TestComposeMIME_DraftKeepsUnparsableRecipients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg, err := composeMIME(db.Account{EmailAddress: "me@example.com"}, rcpt, "s", "b", "", "", "")
+	msg, err := composeMIME(db.Account{EmailAddress: "me@example.com"}, rcpt, "s", "b", "", "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,7 +443,7 @@ func TestComposeMIME_DraftKeepsUnparsableRecipients(t *testing.T) {
 func TestComposeMIME_ExtraHeaderOnlyWhenGiven(t *testing.T) {
 	rcpt := mustRecipients(t, []string{"a@example.com"}, nil, nil)
 	o := db.OutboxOriginal{MailboxID: "mb", UID: 3, UIDValidity: 9, Action: db.OriginalActionForward}
-	msg, err := composeMIME(db.Account{EmailAddress: "me@example.com"}, rcpt, "s", "b", "", "", "", originalHeaders(o)...)
+	msg, err := composeMIME(db.Account{EmailAddress: "me@example.com"}, rcpt, "s", "b", "", "", "", nil, originalHeaders(o)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -452,7 +452,7 @@ func TestComposeMIME_ExtraHeaderOnlyWhenGiven(t *testing.T) {
 	if !ok || got != o {
 		t.Fatalf("original = %+v, %v", got, ok)
 	}
-	msg, err = composeMIME(db.Account{EmailAddress: "me@example.com"}, rcpt, "s", "b", "", "", "")
+	msg, err = composeMIME(db.Account{EmailAddress: "me@example.com"}, rcpt, "s", "b", "", "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

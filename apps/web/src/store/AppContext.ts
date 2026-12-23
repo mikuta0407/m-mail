@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react'
-import type { User } from '../api/types'
+import type { Attachment, MessageSource, User } from '../api/types'
 
 export type LayoutMode = 'three-pane' | 'two-pane-switch' | 'two-pane-split'
 export type ColorScheme = 'light' | 'dark' | 'system'
@@ -28,6 +28,8 @@ export interface ComposeState {
     bcc?: string[]
     quoteText?: string
   }
+  /** Attachments of an existing message (forwarded, or a reopened draft) to take over. */
+  attachments?: { source: MessageSource; parts: Attachment[] }
   /** Message replied to / forwarded: the server flags it after delivery. */
   original?: {
     mailboxId: string

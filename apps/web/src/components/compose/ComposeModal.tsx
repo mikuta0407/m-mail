@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useId } from 'react'
-import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Box,
   Flex,
@@ -10,137 +10,31 @@ import {
   IconButton,
   Heading,
   Select,
+  Spinner,
   DropdownMenu,
-  Badge,
 } from '@radix-ui/themes'
-import { sendMessage, getOutboxItem, createDraft, updateDraft, deleteDraft } from '../../api/send'
+import { sendMessage, createDraft, updateDraft, deleteDraft } from '../../api/send'
 import { listAccounts } from '../../api/accounts'
 import { listSignatures } from '../../api/signatures'
 import { useApp, type ComposeMode } from '../../store/AppContext'
 import { useMailboxErrorHandler } from '../../hooks/useMessageActions'
-import { APIError, isAPIError } from '../../api/client'
+import { isAPIError } from '../../api/client'
 import { splitAddrs } from '../../utils/addresses'
+import { formatSize } from '../../utils/size'
+import { watchOutbox } from '../../utils/outbox'
+import { useComposeAttachments } from '../../hooks/useComposeAttachments'
+import RecipientField from './RecipientField'
 import { registerComposeSaver } from '../../utils/drafts'
 import { readStorage, writeStorage } from '../../utils/storage'
 import { t, useT } from '../../i18n'
-import type { Account, DraftRequest, DraftResponse, DraftSource, OutboxItem, SendRequest } from '../../api/types'
+import type { Account, DraftRequest, DraftResponse, DraftSource, SendRequest } from '../../api/types'
 
 const DRAFT_INTERVAL_MS = 30_000
-// Outbox polling: the server retries temporary failures with backoff for up
-// to two days. Poll with backoff too; tell the user once delivery is
-// delayed, and stop watching (telling the user it is still queued) at the cap.
-const OUTBOX_POLL_FIRST_MS = 2_000
-const OUTBOX_POLL_MAX_MS = 30_000
-const OUTBOX_POLL_TOTAL_MS = 15 * 60_000
-const OUTBOX_POLL_MAX_ERRORS = 5
-// After the outcome the server stores the Sent copy / deletes the draft (or
-// saves a failed message to Drafts) in the background, within a minute.
-const OUTBOX_FOLLOW_UP_WAIT_MS = 60_000
+// Every save uploads the attachments to the mail server again: with large
+// ones, autosave less often.
+const LARGE_ATTACHMENTS = 3 << 20
+const LARGE_DRAFT_INTERVAL_MS = 180_000
 const NOT_DRAFTS_MAILBOX = 'NOT_DRAFTS_MAILBOX'
-
-type AddToast = (title: string, body: string) => void
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function watchOutbox(id: string, addToast: AddToast, queryClient: QueryClient) {
-  const started = Date.now()
-  let delay = OUTBOX_POLL_FIRST_MS
-  let errors = 0
-  let delayedShown = false
-  let refreshed = false
-  let last: OutboxItem | null = null
-  // Sent gets the new copy, Drafts loses the draft (or gets the failed
-  // message): refresh once the server has done that, not before.
-  const refreshLists = () => {
-    if (refreshed) return
-    refreshed = true
-    queryClient.invalidateQueries({ queryKey: ['messages'] })
-    queryClient.invalidateQueries({ queryKey: ['mailboxes'] })
-  }
-  /** Poll until the work after the outcome is over (bounded). */
-  async function followUp(item: OutboxItem): Promise<OutboxItem> {
-    const until = Date.now() + OUTBOX_FOLLOW_UP_WAIT_MS
-    while (item.post_delivery_done === false && Date.now() < until) {
-      await sleep(OUTBOX_POLL_FIRST_MS)
-      try {
-        item = await getOutboxItem(id)
-      } catch {
-        break
-      }
-    }
-    return item
-  }
-  while (Date.now() - started < OUTBOX_POLL_TOTAL_MS) {
-    await sleep(delay)
-    delay = Math.min(Math.round(delay * 1.5), OUTBOX_POLL_MAX_MS)
-    let item: OutboxItem
-    try {
-      item = await getOutboxItem(id)
-      errors = 0
-    } catch (err) {
-      // The outbox entry is gone (or we are logged out): nothing to watch.
-      if (err instanceof APIError && (err.status === 404 || err.status === 401)) return
-      errors += 1
-      if (errors >= OUTBOX_POLL_MAX_ERRORS) break
-      continue
-    }
-    last = item
-    const delivered = item.delivered_to ?? []
-    if (item.status === 'pending' && item.retries > 0 && !delayedShown) {
-      delayedShown = true
-      const waiting = item.pending_recipients ?? []
-      addToast(
-        delivered.length > 0 ? t('Partially delivered') : t('Delivery delayed'),
-        delivered.length > 0
-          ? t('Delivered to {delivered}. Not accepted yet: {waiting}. m-mail keeps retrying them for up to 2 days.', {
-              delivered: delivered.join(', '),
-              waiting: waiting.join(', ') || t('some recipients'),
-            })
-          : t('{reason} m-mail keeps retrying for up to 2 days.', {
-              reason: item.error || t('The mail server is not accepting the message yet.'),
-            }),
-      )
-    }
-    // Partially delivered: the Sent copy and draft deletion don't wait for
-    // the remaining recipients.
-    if (delivered.length > 0 && item.status !== 'sent' && item.post_delivery_done) refreshLists()
-    if (item.status === 'sent') {
-      addToast(t('Message sent'), t('The queued message was delivered.'))
-      const rejected = item.rejected_recipients ?? []
-      if (rejected.length > 0) {
-        addToast(t('Some recipients were rejected'), t('Not delivered to: {recipients}', { recipients: rejected.join(', ') }))
-      }
-      await followUp(item)
-      refreshLists()
-      return
-    }
-    if (item.status === 'failed') {
-      // The server saves the message to Drafts asynchronously after the
-      // failure: give it a moment before reporting.
-      item = await followUp(item)
-      if (item.draft_saved) refreshLists()
-      const reason = item.error || t('The queued message could not be delivered.')
-      addToast(
-        t('Message failed'),
-        item.draft_saved ? t('{reason} The message was saved to Drafts.', { reason }) : reason,
-      )
-      return
-    }
-  }
-  if (last?.delivered_to?.length) {
-    addToast(
-      t('Still retrying some recipients'),
-      t('Delivered to {delivered}; m-mail keeps retrying the others in the background (for up to 2 days).', {
-        delivered: last.delivered_to.join(', '),
-      }),
-    )
-    return
-  }
-  addToast(
-    t('Message still queued'),
-    t('m-mail keeps retrying in the background (for up to 2 days). Check the Sent folder later; if it fails, the message is saved to Drafts.'),
-  )
-}
 
 // English keys; translated where rendered.
 const TITLES: Record<ComposeMode, string> = {
@@ -160,21 +54,13 @@ interface FormValues {
   bodyText: string
 }
 
-function snapshot(f: FormValues): string {
-  return JSON.stringify([f.accountId, f.to, f.cc, f.bcc, f.subject, f.bodyText])
-}
-
-/**
- * A signature below the "-- " delimiter, unless it already starts with one
- * ("-- " or a "--" line, e.g. "-- Taro" or "--\nTaro").
- */
-function delimitedSignature(body: string): string {
-  return /^--( |[ \t]*(\r?\n|$))/.test(body) ? body : `-- \n${body}`
+function snapshot(f: FormValues, attachmentKey: string): string {
+  return JSON.stringify([f.accountId, f.to, f.cc, f.bcc, f.subject, f.bodyText, attachmentKey])
 }
 
 /** The default signature as inserted into a new message: after a blank line. */
 function signatureBlock(body: string): string {
-  return `\n\n${delimitedSignature(body)}`
+  return `\n\n${body}`
 }
 
 /** A signature inserted at `at` in text, on lines of its own. */
@@ -182,7 +68,7 @@ function insertSignatureAt(text: string, at: number, body: string): { text: stri
   const before = text.slice(0, at)
   const after = text.slice(at)
   const lead = before === '' || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n'
-  const head = before + lead + delimitedSignature(body)
+  const head = before + lead + body
   const trail = after === '' || after.startsWith('\n') ? '' : '\n'
   return { text: head + trail + after, caret: head.length }
 }
@@ -230,62 +116,6 @@ function FullscreenIcon({ exit }: { exit: boolean }) {
   )
 }
 
-/** Looks like one mailbox: addr@domain, bare or as "Name <addr@domain>". */
-function looksLikeAddress(a: string): boolean {
-  const m = /<([^>]*)>\s*$/.exec(a)
-  return /^[^\s@<>]+@[^\s@<>]+$/.test((m ? m[1] : a).trim())
-}
-
-/**
- * One address-list row (To / CC / BCC). Under the input, each address as it
- * will be sent, so it shows how the list was split.
- */
-function RecipientField({ label, value, onChange, placeholder, inputRef }: {
-  label: string
-  value: string
-  onChange: (v: string) => void
-  placeholder?: string
-  inputRef?: React.Ref<HTMLInputElement>
-}) {
-  const addrs = splitAddrs(value)
-  return (
-    <Flex align="start" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
-      <Text size="2" color="gray" style={{ minWidth: 44, lineHeight: 'var(--space-5)' }}>{label}</Text>
-      <Flex direction="column" gap="1" style={{ flex: 1, minWidth: 0 }}>
-        <TextField.Root
-          variant="soft"
-          size="1"
-          ref={inputRef}
-          aria-label={label}
-          placeholder={placeholder}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          style={{ border: 'none', background: 'transparent' }}
-        />
-        {addrs.length > 0 && (
-          <Flex gap="1" wrap="wrap" aria-label={t('{label}: {count} recipients', { label, count: addrs.length })}>
-            {addrs.map((a, i) => {
-              const ok = looksLikeAddress(a)
-              return (
-                <Badge
-                  key={i}
-                  size="1"
-                  variant="soft"
-                  color={ok ? 'gray' : 'red'}
-                  title={ok ? undefined : t('Not an email address')}
-                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                >
-                  {a}
-                </Badge>
-              )
-            })}
-          </Flex>
-        )}
-      </Flex>
-    </Flex>
-  )
-}
-
 /** "Sender name (account name)"; the account name alone when they match or no sender name is set. */
 function accountLabel(a: Account): string {
   const name = a.display_name || a.username
@@ -311,6 +141,8 @@ export default function ComposeModal() {
   }
   const toInputRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const [dropping, setDropping] = useState(false)
 
   // Form as initially populated; also the baseline for "nothing changed".
   const [initialForm] = useState<FormValues>(() => ({
@@ -372,6 +204,9 @@ export default function ComposeModal() {
   }, [closeCompose])
 
   // Keep a ref to current form values to use inside interval (avoids stale closure)
+  const files = useComposeAttachments(compose.attachments)
+  const { waitForInitial, current: currentFiles, initialKey } = files
+
   const formRef = useRef({ accountId, to, cc, bcc, subject, bodyText, baseBody })
   useEffect(() => {
     formRef.current = { accountId, to, cc, bcc, subject, bodyText, baseBody }
@@ -392,7 +227,7 @@ export default function ComposeModal() {
   // typed into, a new message with only the signature) is never saved and
   // can be closed without confirmation.
   const [baseline, setBaseline] = useState(initialForm)
-  const initialSnapshot = snapshot(baseline)
+  const initialSnapshot = snapshot(baseline, initialKey)
 
   // Append default signature once when signatures are loaded (new message only).
   // Adjusted during render rather than in an effect to avoid an extra commit.
@@ -418,22 +253,27 @@ export default function ComposeModal() {
 
   // Focus the first field that needs input: To, else the body (above the quote).
   useEffect(() => {
-    if (!toInputRef.current?.value) {
+    if (!initialForm.to) {
       toInputRef.current?.focus()
     } else if (bodyRef.current) {
       bodyRef.current.focus()
       bodyRef.current.setSelectionRange(0, 0)
     }
-  }, [])
+  }, [initialForm.to])
 
   /** Save the draft if it changed; resolves true when something was saved. */
   const saveDraft = useCallback((): Promise<boolean> => {
     async function run(): Promise<boolean> {
       const { baseBody, ...form } = formRef.current
-      const snap = snapshot(form)
+      if (snapshot(form, currentFiles().key) === (lastSavedRef.current ?? initialSnapshot)) return false
+      // Saving without the files still being taken over from the draft (or
+      // the forwarded message) would lose them: wait, or fail.
+      await waitForInitial()
+      const { ids, key } = currentFiles()
+      const snap = snapshot(form, key)
       if (snap === (lastSavedRef.current ?? initialSnapshot)) return false
       const isEmpty =
-        !form.to.trim() && !form.cc.trim() && !form.bcc.trim() && !form.subject.trim() &&
+        ids.length === 0 && !form.to.trim() && !form.cc.trim() && !form.bcc.trim() && !form.subject.trim() &&
         (!form.bodyText.trim() || form.bodyText === baseBody)
       if (!draftRef.current && isEmpty) return false
 
@@ -444,6 +284,7 @@ export default function ComposeModal() {
         bcc: splitAddrs(form.bcc),
         subject: form.subject,
         body_text: form.bodyText,
+        attachment_ids: ids.length ? ids : undefined,
         in_reply_to: compose.replyTo?.inReplyTo || undefined,
         references: compose.replyTo?.references || undefined,
         // Recorded in the draft, so the original is still flagged when the
@@ -492,12 +333,15 @@ export default function ComposeModal() {
     const p = (savingRef.current ?? Promise.resolve()).then(run)
     savingRef.current = p.catch(() => {})
     return p
-  }, [compose.replyTo, compose.original, initialSnapshot, handleStale, queryClient, setComposeDraft])
+  }, [compose.replyTo, compose.original, initialSnapshot, handleStale, queryClient, setComposeDraft, waitForInitial, currentFiles])
 
   // Auto-save draft every 30 seconds
   useEffect(() => {
+    let last = Date.now()
     const interval = setInterval(() => {
       if (doneRef.current) return
+      if (currentFiles().size > LARGE_ATTACHMENTS && Date.now() - last < LARGE_DRAFT_INTERVAL_MS) return
+      last = Date.now()
       saveDraft().then(
         (saved) => {
           if (!saved || doneRef.current) return
@@ -510,7 +354,7 @@ export default function ComposeModal() {
       )
     }, DRAFT_INTERVAL_MS)
     return () => clearInterval(interval)
-  }, [saveDraft])
+  }, [saveDraft, currentFiles])
 
   // Another compose window is about to replace this one, or the user signs
   // out: save the work first. If saving fails, only a confirmed discard lets
@@ -560,11 +404,11 @@ export default function ComposeModal() {
   useEffect(() => {
     function onBeforeUnload(e: BeforeUnloadEvent) {
       if (doneRef.current) return
-      if (snapshot(formRef.current) !== (lastSavedRef.current ?? initialSnapshot)) e.preventDefault()
+      if (snapshot(formRef.current, currentFiles().key) !== (lastSavedRef.current ?? initialSnapshot)) e.preventDefault()
     }
     window.addEventListener('beforeunload', onBeforeUnload)
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [initialSnapshot])
+  }, [initialSnapshot, currentFiles])
 
   /** Stop autosaving and wait for any save that is still in flight. */
   async function finishSaving() {
@@ -653,6 +497,13 @@ export default function ComposeModal() {
       return false
     }
 
+    if (files.uploading || files.initialState !== 'ready') {
+      setError(t('Wait until all files are attached, or remove them'))
+      sendingRef.current = false
+      setSending(false)
+      return false
+    }
+
     // Wait for an in-flight autosave so the draft we hand to the server for
     // deletion is the latest one (and no save lands after sending). The draft
     // may lag behind what is sent: if sending fails for good, the server
@@ -672,6 +523,7 @@ export default function ComposeModal() {
       bcc: bccList.length ? bccList : undefined,
       subject,
       body_text: bodyText,
+      attachment_ids: currentFiles().ids.length ? currentFiles().ids : undefined,
       in_reply_to: compose.replyTo?.inReplyTo || undefined,
       references: compose.replyTo?.references || undefined,
       // Include the auto-saved (or pre-existing) draft so the server can delete it
@@ -707,7 +559,8 @@ export default function ComposeModal() {
 
   /** Discarding would lose something: edits, or a saved draft. */
   function hasContent(): boolean {
-    return draftRef.current != null || snapshot({ accountId, to, cc, bcc, subject, bodyText }) !== initialSnapshot
+    return draftRef.current != null || files.uploading ||
+      snapshot({ accountId, to, cc, bcc, subject, bodyText }, currentFiles().key) !== initialSnapshot
   }
 
   async function handleDiscard() {
@@ -716,6 +569,7 @@ export default function ComposeModal() {
     }
     setClosing(true)
     await finishSaving()
+    files.discard()
     // Delete the auto-saved draft if one was created
     const draft = draftRef.current
     if (draft) {
@@ -729,6 +583,7 @@ export default function ComposeModal() {
   }
 
   async function handleClose() {
+    if (files.uploading && !confirm(t('Files are still being uploaded and would not be saved. Close anyway?'))) return
     setClosing(true)
     setError(null)
     doneRef.current = true
@@ -760,6 +615,20 @@ export default function ComposeModal() {
       aria-modal="true"
       aria-labelledby={titleId}
       onKeyDown={handleKeyDown}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return
+        e.preventDefault()
+        setDropping(true)
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false)
+      }}
+      onDrop={(e) => {
+        setDropping(false)
+        if (!e.dataTransfer.types.includes('Files')) return
+        e.preventDefault()
+        if (!busy) files.add(e.dataTransfer.files)
+      }}
       style={{
         position: 'fixed',
         ...(fullscreen
@@ -772,6 +641,8 @@ export default function ComposeModal() {
         zIndex: 1000,
         display: 'flex',
         flexDirection: 'column',
+        outline: dropping ? '2px dashed var(--accent-9)' : undefined,
+        outlineOffset: -4,
       }}
     >
       {/* Title bar */}
@@ -859,9 +730,43 @@ export default function ComposeModal() {
             bodyCaretRef.current = e.currentTarget.selectionEnd
           }}
           // No tint: a colored body reads like quoted text.
+          onPaste={(e) => {
+            // Copied files or a screenshot; text (also with an image of it,
+            // as office apps put it) is pasted as text.
+            if (e.clipboardData.files.length === 0 || e.clipboardData.types.includes('text/plain')) return
+            e.preventDefault()
+            files.add(e.clipboardData.files)
+          }}
           style={{ flex: 1, minHeight: 200, border: 'none', resize: 'none', padding: 'var(--space-2) 0', background: 'transparent' }}
           variant="soft"
         />
+
+        {(files.items.length > 0 || files.initialState !== 'ready') && (
+          <Flex direction="column" gap="1" py="2" style={{ borderTop: '1px solid var(--gray-4)', maxHeight: 140, overflowY: 'auto', flexShrink: 0 }} aria-label={t('Attachments')}>
+            {files.initialState === 'loading' && (
+              <Flex align="center" gap="2"><Spinner size="1" /><Text size="1" color="gray">{t('Attaching the files of the message…')}</Text></Flex>
+            )}
+            {files.initialState === 'failed' && (
+              <Flex align="center" gap="2" wrap="wrap">
+                <Text size="1" color="red">{t('The files of the message could not be attached: {reason}', { reason: files.initialError })}</Text>
+                <Button size="1" variant="soft" onClick={files.retryInitial}>{t('Retry')}</Button>
+                <Button size="1" variant="soft" color="gray" onClick={files.skipInitial}>{t('Continue without them')}</Button>
+              </Flex>
+            )}
+            {files.items.map((f) => (
+              <Flex key={f.key} align="center" gap="2">
+                {f.status === 'uploading' ? <Spinner size="1" /> : <Text size="1">📎</Text>}
+                <Text size="1" color={f.status === 'failed' ? 'red' : undefined} truncate title={f.name}>{f.name}</Text>
+                <Text size="1" color={f.status === 'failed' ? 'red' : 'gray'} style={{ flexShrink: 0 }}>
+                  {f.status === 'failed' ? f.error : formatSize(f.size)}
+                </Text>
+                <IconButton size="1" variant="ghost" color="gray" disabled={busy} onClick={() => files.remove(f.key)} aria-label={t('Remove {name}', { name: f.name })} title={t('Remove {name}', { name: f.name })}>
+                  ✕
+                </IconButton>
+              </Flex>
+            ))}
+          </Flex>
+        )}
 
         {error && <Text size="1" color="red">{error}</Text>}
         {draftStatus && !error && <Text size="1" color="gray">{draftStatus}</Text>}
@@ -875,6 +780,20 @@ export default function ComposeModal() {
               disabled={closing}
             >
               {t('Send')}
+            </Button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                if (e.target.files) files.add(e.target.files)
+                // The same file can be picked again after removing it.
+                e.target.value = ''
+              }}
+            />
+            <Button variant="soft" color="gray" size="2" disabled={busy} onClick={() => fileInputRef.current?.click()}>
+              📎 {t('Attach')}
             </Button>
             {/* Signatures are only added to new messages automatically. */}
             <DropdownMenu.Root>

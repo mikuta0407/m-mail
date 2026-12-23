@@ -32,7 +32,8 @@ As of 2026-06-18:
 - Raw `.eml` download and message source view
 - SMTP outbox worker with retries and best-effort Sent-folder append
 - Draft creation/update/delete via IMAP APPEND
-- Reply, reply-all, forward, CC/BCC, and default signatures
+- Reply, reply-all, forward (with attachments), resend unchanged, edit as new, CC/BCC, and default signatures
+- File attachments (button, drag and drop, paste), up to 25 MB per message
 - SSE-based new-mail, unread-count, flag, and sync-status updates
 - Per-folder notification settings and optional desktop notifications
 - Compose window floating at the bottom right or full screen (button or double-click on its title bar; the choice is remembered)
@@ -184,7 +185,7 @@ Go API server (chi)
         `-- embedded frontend from static/dist
 ```
 
-The MVP intentionally does not cache message bodies or attachments in the database. Message lists, bodies, parts, raw `.eml`, and search results are fetched from IMAP on demand. The database stores users, account settings, mailbox metadata, unread counts, notification preferences, signatures, mail filters, and the SMTP outbox.
+The MVP intentionally does not cache received message bodies or attachments in the database. Message lists, bodies, parts, raw `.eml`, and search results are fetched from IMAP on demand. The database stores users, account settings, mailbox metadata, unread counts, notification preferences, signatures, mail filters, files attached to unsent messages, and the SMTP outbox.
 
 ## Deployment Notes
 
@@ -208,7 +209,7 @@ The MVP intentionally does not cache message bodies or attachments in the databa
 - Logging out revokes all of the user's sessions (on every device), including open notification (SSE) streams; sessions also expire server-side after 7 days.
 - Operations on a message carry the mailbox's UIDVALIDITY, so a mailbox renumbered on the server can't make them hit a different message. Draft update/delete only work on the account's Drafts mailbox.
 - Login emails are case-insensitive; login takes the same time whether or not the email exists.
-- Request bodies are limited to 25 MiB.
+- Request bodies are limited to 25 MiB; a reverse proxy in front must allow that too for attachments (nginx: `client_max_body_size 26m;`).
 
 ## Logging Notes
 
@@ -301,10 +302,13 @@ Then set the `SEARCH_INDEX_*` variables of m-mail (see [Configuration](#configur
 
 ## Compose Behavior
 
-- Default signatures are inserted automatically for new messages only, below a `-- ` delimiter line unless the signature already starts with one. An untouched new message containing only the signature closes without a prompt and is not saved as a draft.
+- Default signatures are inserted automatically for new messages only, exactly as written in Settings (start the signature with a `-- ` line to get the usual delimiter). An untouched new message containing only the signature closes without a prompt and is not saved as a draft.
 - Replies and forwards preserve the quoted content without auto-inserting the default signature; any signature can be inserted at the cursor from the compose window's "Signature" menu.
 - Once a reply or forward is delivered, the original message is flagged `\Answered` / `$Forwarded`. Reply/forward drafts record the original (an `X-MMail-Original` header), so this also works when the draft is resumed and sent later (the header is never part of the sent message).
 - Opening another compose window, or signing out, saves the current one as a draft first (and asks before discarding it if saving fails).
+- Files are uploaded when attached and stored in the database until the message is sent or discarded (or for 7 days after the last draft save). Drafts contain their attachments; reopening a draft, forwarding and "Edit as New Message" take the attachments over. Inline images of HTML mail are not taken over. While more than 3 MB are attached, drafts are autosaved every 3 minutes instead of every 30 seconds.
+- "Resend unchanged" sends a message to other recipients as it is: sender, To, date, text and attachments stay, only `Resent-*` header fields are added (RFC 5322 3.6.6). SMTP servers that only accept your own address as the sender may refuse it.
+- A recipient becomes a chip on a comma, semicolon, Enter, Tab, or a space after an address; click a chip to edit it.
 - Recipients are separated by commas or semicolons; quoted display names such as `"Doe, John" <j@example.com>` are kept intact. Drafts keep recipients that are not valid addresses yet (e.g. `yamada@`) exactly as typed and restore them when reopened (stored as the display name of the undeliverable address `incomplete@m-mail.invalid`; sending such a recipient is refused).
 - On IMAP servers without UIDPLUS, the UID of a saved draft is looked up by Message-ID; if it cannot be found, the draft is replaced/deleted by Message-ID, so autosaves never pile up copies. A draft whose UID is unknown at send time is also found by Message-ID and deleted after delivery (or after a failed message was saved). Deleting a message flags it `\Deleted` and expunges only when no other message is flagged `\Deleted`; otherwise (another client flagged messages) it stays flagged `\Deleted`, hidden from the list.
 - Temporary send failures (SMTP 4xx, connection errors) are retried for up to 48 hours after queueing, with exponential backoff (30 seconds doubling, capped at 1 hour). When only some recipients are refused temporarily (e.g. greylisting), the message is delivered to the accepted ones and only the refused ones are retried later (nobody receives it twice); the Sent copy, draft deletion and original's flags happen once, as soon as any recipient has received it; those still refused when the retry period ends are reported as rejected.

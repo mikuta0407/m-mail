@@ -49,6 +49,9 @@ const (
 	// cleanupInterval. Clients poll an item only right after queueing it.
 	outboxRetention = 7 * 24 * time.Hour
 	cleanupInterval = time.Hour
+	// attachmentRetention is how long files of an unsent message are kept
+	// after the upload or the last draft save.
+	attachmentRetention = 7 * 24 * time.Hour
 )
 
 // markDeliveredBackoff is the wait between attempts to record a delivery.
@@ -117,6 +120,10 @@ func (w *Worker) cleanup(ctx context.Context) {
 		slog.Error("outbox: cleanup failed", "error", err)
 	} else if n > 0 {
 		slog.Info("outbox: deleted finished items", "count", n)
+	}
+	// Files of compose windows that were abandoned without discarding.
+	if _, err := w.database.DeleteUnusedAttachments(ctx, time.Now().Add(-attachmentRetention)); err != nil {
+		slog.Error("outbox: attachment cleanup failed", "error", err)
 	}
 }
 

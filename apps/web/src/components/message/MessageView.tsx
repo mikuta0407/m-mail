@@ -11,6 +11,7 @@ import {
   IconButton,
   Badge,
   Dialog,
+  DropdownMenu,
   ScrollArea,
 } from '@radix-ui/themes'
 import { getMessage, updateFlags, attachmentURL, inlineURL, rawURL, sourceURL } from '../../api/messages'
@@ -24,12 +25,13 @@ import { APIError, handleUnauthorized, isAPIError } from '../../api/client'
 import { useApp } from '../../store/AppContext'
 import { MAILBOX_NOT_FOUND, useLeaveGoneMailbox, useMailboxErrorHandler, useOpenDraft } from '../../hooks/useMessageActions'
 import { messageText } from '../../utils/htmlToText'
-import { formatAddresses, forwardOptions, replyThreading } from '../../utils/forward'
+import RedirectDialog from './RedirectDialog'
+import { editAsNewOptions, formatAddresses, forwardOptions, replyThreading } from '../../utils/forward'
 import type { MessageLocation } from '../../utils/forward'
 import { isDraftsMailbox } from '../../utils/drafts'
 import { afterFlagsChanged, applyFlagsToIndexResults, cachedUidValidity } from '../../utils/messageCache'
 import { useT, dateLocale } from '../../i18n'
-import type { EmailAddress, MessageDetail } from '../../api/types'
+import type { EmailAddress, MessageDetail, MessageSource } from '../../api/types'
 
 // 413 for a message over the server's MAX_MESSAGE_SIZE_MB.
 const MESSAGE_TOO_LARGE = 'MESSAGE_TOO_LARGE'
@@ -201,6 +203,7 @@ export default function MessageView({ mailboxId, uid, accountId, indexedId }: Pr
   const queryClient = useQueryClient()
   const [showSource, setShowSource] = useState(false)
   const [sourceText, setSourceText] = useState('')
+  const [redirecting, setRedirecting] = useState(false)
   // Reset per message: MailboxPage keys this component by mailbox + uid.
   const [imagesAllowed, setImagesAllowed] = useState(false)
 
@@ -361,9 +364,14 @@ export default function MessageView({ mailboxId, uid, accountId, indexedId }: Pr
     })
   }
 
+  // Where the server takes the message (attachments, resend) from.
+  const source: MessageSource = indexedId
+    ? { account_id: accountId, message_id: indexedId }
+    : { mailbox_id: mailboxId, uid, uid_validity: msg.uid_validity }
+
   function handleForward() {
     if (!msg) return
-    void openCompose(forwardOptions(msg, accountId, location))
+    void openCompose(forwardOptions(msg, accountId, source, location))
   }
 
   function handleReplyAll() {
@@ -465,7 +473,18 @@ export default function MessageView({ mailboxId, uid, accountId, indexedId }: Pr
             )}
             <Button size="2" variant="soft" onClick={handleReply}>{t('Reply')}</Button>
             <Button size="2" variant="soft" onClick={handleReplyAll}>{t('Reply All')}</Button>
-            <Button size="2" variant="soft" onClick={handleForward}>{t('Forward')}</Button>
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger>
+                <Button size="2" variant="soft">{t('Forward')}<DropdownMenu.TriggerIcon /></Button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Content>
+                <DropdownMenu.Item onSelect={handleForward}>{t('Forward (Fwd:, quoted)')}</DropdownMenu.Item>
+                <DropdownMenu.Item onSelect={() => setRedirecting(true)}>{t('Resend unchanged…')}</DropdownMenu.Item>
+                <DropdownMenu.Item onSelect={() => void openCompose(editAsNewOptions(msg, accountId, source))}>
+                  {t('Edit as New Message')}
+                </DropdownMenu.Item>
+              </DropdownMenu.Content>
+            </DropdownMenu.Root>
             <a href={indexedId ? indexedRawURL(accountId, indexedId) : rawURL(mailboxId, uid, msg.uid_validity)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none' }}>
               <Button size="2" variant="soft" color="gray" asChild>
                 <span>⬇ eml</span>
@@ -588,6 +607,16 @@ export default function MessageView({ mailboxId, uid, accountId, indexedId }: Pr
           </Box>
         )}
       </Box>
+
+      {redirecting && (
+        <RedirectDialog
+          accountId={accountId}
+          source={source}
+          original={location}
+          subject={msg.subject}
+          onClose={() => setRedirecting(false)}
+        />
+      )}
 
       {/* Source dialog */}
       <Dialog.Root open={showSource} onOpenChange={setShowSource}>

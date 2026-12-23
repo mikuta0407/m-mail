@@ -9,8 +9,8 @@ import {
   MAILBOX_NOT_FOUND, useDeleteMessages, useLeaveGoneMailbox, useMailboxErrorHandler, useMoveMessages, useOpenDraft,
 } from '../../hooks/useMessageActions'
 import { isAPIError } from '../../api/client'
-import { messageText } from '../../utils/htmlToText'
-import { forwardOptions } from '../../utils/forward'
+import RedirectDialog from '../message/RedirectDialog'
+import { editAsNewOptions, forwardOptions } from '../../utils/forward'
 import { isDraftsMailbox, isSentMailbox, moveTargets } from '../../utils/mailbox'
 import { afterFlagsChanged } from '../../utils/messageCache'
 import { readStorage, writeStorage } from '../../utils/storage'
@@ -35,13 +35,6 @@ function formatDate(dateStr: string): string {
   const d = new Date(dateStr)
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-}
-
-/** An address as it would be typed: `Name <a@x>`, quoting the name if needed. */
-function typedAddress(a: { name?: string; address: string }): string {
-  if (!a.name) return a.address
-  const name = /[()<>[\]:;@\\,."]/.test(a.name) ? `"${a.name.replace(/(["\\])/g, '\\$1')}"` : a.name
-  return `${name} <${a.address}>`
 }
 
 function loadPref<T>(key: string, defaultVal: T, valid: T[]): T {
@@ -98,24 +91,13 @@ function DraggableMessageRow({
   const isFlagged = msg.flags?.includes('\\Flagged')
   const safeSubject = (msg.subject || 'message').replace(/[/\\:*?"<>|]/g, '_')
 
+  const [redirecting, setRedirecting] = useState(false)
+  const source = { mailbox_id: mailboxId, uid: msg.uid, uid_validity: uidValidity }
+
   async function handleEditAsNew() {
     try {
       const detail = await getMessage(mailboxId, msg.uid, uidValidity)
-      await openCompose({
-        accountId,
-        mode: 'new',
-        replyTo: {
-          messageId: '',
-          inReplyTo: '',
-          references: '',
-          subject: detail.subject || '',
-          // Display names kept; Bcc is known for the sender's own copy.
-          to: detail.to?.map(typedAddress) ?? [],
-          cc: detail.cc?.map(typedAddress),
-          bcc: detail.bcc?.map(typedAddress),
-          quoteText: messageText(detail),
-        },
-      })
+      await openCompose(editAsNewOptions(detail, accountId, source))
     } catch (err) {
       reportError(err, mailboxId, t('Failed to open message'))
     }
@@ -124,7 +106,7 @@ function DraggableMessageRow({
   async function handleForward() {
     try {
       const detail = await getMessage(mailboxId, msg.uid, uidValidity)
-      await openCompose(forwardOptions(detail, accountId, { mailboxId, uid: msg.uid, uidValidity: detail.uid_validity }))
+      await openCompose(forwardOptions(detail, accountId, source, { mailboxId, uid: msg.uid, uidValidity: detail.uid_validity }))
     } catch (err) {
       reportError(err, mailboxId, t('Failed to open message'))
     }
@@ -316,16 +298,27 @@ function DraggableMessageRow({
         <ContextMenu.Item onClick={() => void handleForward()}>
           {t('Forward')}
         </ContextMenu.Item>
-        {isSent ? (
-          <ContextMenu.Item onClick={handleEditAsNew}>
-            {t('Edit as New Message')}
-          </ContextMenu.Item>
-        ) : (
+        <ContextMenu.Item onClick={() => setRedirecting(true)}>
+          {t('Resend unchanged…')}
+        </ContextMenu.Item>
+        <ContextMenu.Item onClick={() => void handleEditAsNew()}>
+          {t('Edit as New Message')}
+        </ContextMenu.Item>
+        {!isSent && (
           <ContextMenu.Item onClick={() => void openCompose({ accountId })}>
             {t('New Message')}
           </ContextMenu.Item>
         )}
       </ContextMenu.Content>
+      {redirecting && (
+        <RedirectDialog
+          accountId={accountId}
+          source={source}
+          original={{ mailboxId, uid: msg.uid, uidValidity }}
+          subject={msg.subject}
+          onClose={() => setRedirecting(false)}
+        />
+      )}
     </ContextMenu.Root>
   )
 }

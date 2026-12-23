@@ -1,6 +1,7 @@
 import { messageText } from './htmlToText'
 import type { ComposeOptions } from '../store/AppContext'
-import type { Attachment, EmailAddress, MessageDetail } from '../api/types'
+import { typedAddress } from './addresses'
+import type { EmailAddress, MessageDetail, MessageSource } from '../api/types'
 
 export function formatAddresses(addrs: EmailAddress[]): string {
   return (addrs ?? [])
@@ -20,17 +21,11 @@ function buildForwardQuote(
   from: EmailAddress[],
   subject: string,
   text: string,
-  attachments: Attachment[] = [],
 ): string {
   // Goes into the outgoing mail: not translated.
   const dateLabel = new Date(dateStr).toLocaleString()
   const fromLabel = formatAddresses(from)
-  // Attachments are not re-attached when forwarding; say which were left out.
-  const names = attachments.map((a) => a.filename || 'attachment')
-  const attachmentNote = names.length
-    ? `\n\n[Attachments of the original message not included: ${names.join(', ')}]`
-    : ''
-  return `\n\n---------- Forwarded message ----------\nFrom: ${fromLabel}\nDate: ${dateLabel}\nSubject: ${subject}\n\n${text}${attachmentNote}`
+  return `\n\n---------- Forwarded message ----------\nFrom: ${fromLabel}\nDate: ${dateLabel}\nSubject: ${subject}\n\n${text}`
 }
 
 /** Threading headers for a reply to msg (RFC 5322 §3.6.4). */
@@ -49,8 +44,33 @@ export interface MessageLocation {
   uidValidity?: number
 }
 
-/** Compose options for forwarding msg. original is flagged as forwarded, if given. */
-export function forwardOptions(msg: MessageDetail, accountId: string, original?: MessageLocation): ComposeOptions {
+/** msg's attachments, for the compose window to take over from source. */
+export function takeAttachments(msg: MessageDetail, source: MessageSource): ComposeOptions['attachments'] {
+  return msg.attachments?.length ? { source, parts: msg.attachments } : undefined
+}
+
+/** Compose options for a new message with the recipients, text and attachments of msg. */
+export function editAsNewOptions(msg: MessageDetail, accountId: string, source: MessageSource): ComposeOptions {
+  return {
+    accountId,
+    mode: 'new',
+    replyTo: {
+      messageId: '',
+      inReplyTo: '',
+      references: '',
+      subject: msg.subject || '',
+      // Display names kept; Bcc is known for the sender's own copy.
+      to: msg.to?.map(typedAddress) ?? [],
+      cc: msg.cc?.map(typedAddress),
+      bcc: msg.bcc?.map(typedAddress),
+      quoteText: messageText(msg),
+    },
+    attachments: takeAttachments(msg, source),
+  }
+}
+
+/** Compose options for forwarding msg with its attachments (from source). original is flagged as forwarded, if given. */
+export function forwardOptions(msg: MessageDetail, accountId: string, source: MessageSource, original?: MessageLocation): ComposeOptions {
   // A forward starts a new conversation: no In-Reply-To. References keeps
   // the link to the original so clients can still relate the two.
   return {
@@ -63,7 +83,8 @@ export function forwardOptions(msg: MessageDetail, accountId: string, original?:
       references: replyThreading(msg).references,
       subject: normalizeForwardSubject(msg.subject || ''),
       to: [],
-      quoteText: buildForwardQuote(msg.date, msg.from, msg.subject || '', messageText(msg), msg.attachments),
+      quoteText: buildForwardQuote(msg.date, msg.from, msg.subject || '', messageText(msg)),
     },
+    attachments: takeAttachments(msg, source),
   }
 }

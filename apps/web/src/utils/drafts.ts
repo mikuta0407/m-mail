@@ -1,5 +1,7 @@
 import type { EmailAddress, MessageDetail } from '../api/types'
 import type { ComposeState } from '../store/AppContext'
+import { typedAddress } from './addresses'
+import { takeAttachments } from './forward'
 import { messageText } from './htmlToText'
 
 /** Drafts folder detection: the server's role (see utils/mailbox). */
@@ -12,12 +14,8 @@ export { isDraftsMailbox } from './mailbox'
  */
 const INCOMPLETE_ADDRESS = 'incomplete@m-mail.invalid'
 
-/** An address as it would be typed: `Name <a@x>`, quoting the name if needed. */
 function formatAddress(a: EmailAddress): string {
-  if (a.address.toLowerCase() === INCOMPLETE_ADDRESS) return a.name
-  if (!a.name) return a.address
-  const name = /[()<>[\]:;@\\,."]/.test(a.name) ? `"${a.name.replace(/(["\\])/g, '\\$1')}"` : a.name
-  return `${name} <${a.address}>`
+  return a.address.toLowerCase() === INCOMPLETE_ADDRESS ? a.name : typedAddress(a)
 }
 
 /** Compose options that reopen a saved draft for editing. */
@@ -39,6 +37,7 @@ export function draftComposeOptions(
       bcc: detail.bcc?.map(formatAddress),
       quoteText: messageText(detail),
     },
+    attachments: takeAttachments(detail, { mailbox_id: mailboxId, uid: detail.uid, uid_validity: detail.uid_validity }),
     // The message the draft replies to / forwards is recorded in the draft
     // itself: the server keeps it when the draft is saved again and flags
     // it when the draft is sent.
