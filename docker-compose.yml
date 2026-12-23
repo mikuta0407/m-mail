@@ -14,8 +14,9 @@ services:
       DB_PATH: /data/m-mail.db
     restart: unless-stopped
     healthcheck:
-      # The alpine runtime image ships busybox wget.
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
+      # The alpine runtime image ships busybox wget, which ignores no_proxy:
+      # -Y off keeps it from asking a proxy configured for containers.
+      test: ["CMD-SHELL", "wget -Y off -qO- http://localhost:8080/healthz || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
