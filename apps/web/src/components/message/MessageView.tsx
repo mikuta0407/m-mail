@@ -401,11 +401,12 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     <Flex direction="column" style={{ height: '100%', overflow: 'hidden' }}>
       {/* Header */}
       <Box px="4" py="3" style={{ borderBottom: '1px solid var(--gray-4)', flexShrink: 0 }}>
-        <Flex justify="between" align="start" gap="2">
-          <Heading size="4" style={{ flex: 1 }}>
-            {msg.subject || t('(no subject)')}
-          </Heading>
-          <Flex gap="2" align="center">
+        {/* Subject on its own line: beside the actions it gets squeezed in a narrow pane. */}
+        <Heading size="4" style={{ overflowWrap: 'anywhere' }}>
+          {msg.subject || t('(no subject)')}
+        </Heading>
+        <Flex justify="end" mt="2">
+          <Flex gap="2" align="center" wrap="wrap" justify="end">
             <IconButton variant="ghost" color={isFlagged ? 'amber' : 'gray'} onClick={toggleFlag} title={isFlagged ? t('Unflag') : t('Flag')}>
               ★
             </IconButton>
