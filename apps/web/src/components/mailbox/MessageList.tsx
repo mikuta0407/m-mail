@@ -10,6 +10,7 @@ import {
 } from '../../hooks/useMessageActions'
 import { isAPIError } from '../../api/client'
 import { messageText } from '../../utils/htmlToText'
+import { forwardOptions } from '../../utils/forward'
 import { isDraftsMailbox, isSentMailbox, moveTargets } from '../../utils/mailbox'
 import { afterFlagsChanged } from '../../utils/messageCache'
 import { readStorage, writeStorage } from '../../utils/storage'
@@ -115,6 +116,15 @@ function DraggableMessageRow({
           quoteText: messageText(detail),
         },
       })
+    } catch (err) {
+      reportError(err, mailboxId, t('Failed to open message'))
+    }
+  }
+
+  async function handleForward() {
+    try {
+      const detail = await getMessage(mailboxId, msg.uid, uidValidity)
+      await openCompose(forwardOptions(detail, accountId, mailboxId, msg.uid))
     } catch (err) {
       reportError(err, mailboxId, t('Failed to open message'))
     }
@@ -283,6 +293,9 @@ function DraggableMessageRow({
         </ContextMenu.Item>
         <ContextMenu.Separator />
 
+        <ContextMenu.Item onClick={() => void handleForward()}>
+          {t('Forward')}
+        </ContextMenu.Item>
         {isSent ? (
           <ContextMenu.Item onClick={handleEditAsNew}>
             {t('Edit as New Message')}

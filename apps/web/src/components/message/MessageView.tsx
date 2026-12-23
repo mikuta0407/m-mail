@@ -20,10 +20,11 @@ import { APIError, handleUnauthorized, isAPIError } from '../../api/client'
 import { useApp } from '../../store/AppContext'
 import { MAILBOX_NOT_FOUND, useLeaveGoneMailbox, useMailboxErrorHandler, useOpenDraft } from '../../hooks/useMessageActions'
 import { messageText } from '../../utils/htmlToText'
+import { formatAddresses, forwardOptions, replyThreading } from '../../utils/forward'
 import { isDraftsMailbox } from '../../utils/drafts'
 import { afterFlagsChanged, cachedUidValidity } from '../../utils/messageCache'
 import { useT, dateLocale } from '../../i18n'
-import type { Attachment, EmailAddress, MessageDetail } from '../../api/types'
+import type { EmailAddress, MessageDetail } from '../../api/types'
 
 // 413 for a message over the server's MAX_MESSAGE_SIZE_MB.
 const MESSAGE_TOO_LARGE = 'MESSAGE_TOO_LARGE'
@@ -34,50 +35,10 @@ interface Props {
   accountId: string
 }
 
-function formatAddresses(addrs: EmailAddress[]): string {
-  return (addrs ?? [])
-    .map((a) => (a.name ? `${a.name} <${a.address}>` : a.address))
-    .join(', ')
-}
-
 /** Normalize Re: prefix: collapse multiple Re:/RE:/re: into a single "Re: " */
 function normalizeReSubject(subject: string): string {
   const stripped = subject.replace(/^(Re:\s*)+/i, '').trim()
   return `Re: ${stripped}`
-}
-
-/** Normalize Fwd: prefix: collapse multiple Fwd:/FW:/Fw: into a single "Fwd: " */
-function normalizeForwardSubject(subject: string): string {
-  const stripped = subject.replace(/^(Fwd?:\s*|FW:\s*)+/i, '').trim()
-  return `Fwd: ${stripped}`
-}
-
-/** Build forwarded text block */
-function buildForwardQuote(
-  dateStr: string,
-  from: EmailAddress[],
-  subject: string,
-  text: string,
-  attachments: Attachment[] = [],
-): string {
-  // Goes into the outgoing mail: not translated.
-  const dateLabel = new Date(dateStr).toLocaleString()
-  const fromLabel = formatAddresses(from)
-  // Attachments are not re-attached when forwarding; say which were left out.
-  const names = attachments.map((a) => a.filename || 'attachment')
-  const attachmentNote = names.length
-    ? `\n\n[Attachments of the original message not included: ${names.join(', ')}]`
-    : ''
-  return `\n\n---------- Forwarded message ----------\nFrom: ${fromLabel}\nDate: ${dateLabel}\nSubject: ${subject}\n\n${text}${attachmentNote}`
-}
-
-/** Threading headers for a reply to msg (RFC 5322 §3.6.4). */
-function replyThreading(msg: MessageDetail): { inReplyTo: string; references: string } {
-  const messageId = msg.message_id ?? ''
-  return {
-    inReplyTo: messageId,
-    references: `${msg.references ?? ''} ${messageId}`.trim(),
-  }
 }
 
 /** Build quoted text for reply */
@@ -335,21 +296,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
 
   function handleForward() {
     if (!msg) return
-    // A forward starts a new conversation: no In-Reply-To. References keeps
-    // the link to the original so clients can still relate the two.
-    void openCompose({
-      accountId,
-      mode: 'forward',
-      original: { mailboxId, uid, uidValidity: msg.uid_validity, action: 'forward' },
-      replyTo: {
-        messageId: msg.message_id ?? '',
-        inReplyTo: '',
-        references: replyThreading(msg).references,
-        subject: normalizeForwardSubject(msg.subject || ''),
-        to: [],
-        quoteText: buildForwardQuote(msg.date, msg.from, msg.subject || '', messageText(msg), msg.attachments),
-      },
-    })
+    void openCompose(forwardOptions(msg, accountId, mailboxId, uid))
   }
 
   function handleReplyAll() {
