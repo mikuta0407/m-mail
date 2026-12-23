@@ -210,3 +210,7 @@ For the current MVP these remain local preferences rather than server-side setti
 - [TODO.md](TODO.md): the canonical list of remaining tasks before completion.
 
 Older planning files were removed after being consolidated into this README and [TODO.md](TODO.md).
+
+## License
+
+[MIT](LICENSE)
