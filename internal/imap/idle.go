@@ -594,6 +594,7 @@ func checkMailbox(ctx context.Context, cfg *IDLEConfig, conn *imapclient.Client,
 		return fmt.Errorf("search new: %w", err)
 	}
 	startUID := state.lastUID
+	movedAny := false
 	uids := slices.DeleteFunc(searchData.AllUIDs(), func(uid imap.UID) bool { return uid <= startUID })
 	slices.Sort(uids)
 	if len(uids) > maxFilterCandidatesBatch {
@@ -653,6 +654,7 @@ func checkMailbox(ctx context.Context, cfg *IDLEConfig, conn *imapclient.Client,
 					// mailbox.
 					slog.Warn("imap: apply filter to new message failed, leaving it unfiltered", "mailbox", cfg.Mailbox.Name, "uid", candidate.UID, "error", err)
 				} else if result.Moved || result.Gone {
+					movedAny = movedAny || result.Moved
 					state.lastUID = uid
 					continue
 				}
@@ -695,6 +697,17 @@ func checkMailbox(ctx context.Context, cfg *IDLEConfig, conn *imapclient.Client,
 		cfg.Mailbox.LastUID = int64(state.lastUID)
 	}
 
+	if movedAny {
+		// The moves ran on the op connection. This session may not have
+		// been told of the expunges yet (some servers hold them back
+		// until a NOOP rather than sending them during IDLE), and its
+		// SEARCH would then still count the moved mail: that pre-filter
+		// count, published last, would stay on the badge. NOOP collects
+		// the pending expunges first.
+		if err := conn.Noop().Wait(); err != nil {
+			return fmt.Errorf("NOOP: %w", err)
+		}
+	}
 	return fetchAndPublishUnread(ctx, cfg, conn)
 }
 
