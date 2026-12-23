@@ -10,6 +10,8 @@ export const compose: Record<string, string> = {
   From: '差出人',
   'From account': '差出人アカウント',
   To: '宛先',
+  '{label}: {count} recipients': '{label}: {count} 件の宛先',
+  'Not an email address': 'メールアドレスではありません',
   Subject: '件名',
   'Message body': '本文',
   'Write your message...': 'メッセージを入力…',

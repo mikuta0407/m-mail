@@ -11,6 +11,7 @@ import {
   Heading,
   Select,
   DropdownMenu,
+  Badge,
 } from '@radix-ui/themes'
 import { sendMessage, getOutboxItem, createDraft, updateDraft, deleteDraft } from '../../api/send'
 import { listAccounts } from '../../api/accounts'
@@ -227,6 +228,69 @@ function FullscreenIcon({ exit }: { exit: boolean }) {
         : <path d="M1 5V1h4M13 5V1H9M1 9v4h4M13 9v4H9" />}
     </svg>
   )
+}
+
+/** Looks like one mailbox: addr@domain, bare or as "Name <addr@domain>". */
+function looksLikeAddress(a: string): boolean {
+  const m = /<([^>]*)>\s*$/.exec(a)
+  return /^[^\s@<>]+@[^\s@<>]+$/.test((m ? m[1] : a).trim())
+}
+
+/**
+ * One address-list row (To / CC / BCC). Under the input, each address as it
+ * will be sent, so it shows how the list was split.
+ */
+function RecipientField({ label, value, onChange, placeholder, inputRef }: {
+  label: string
+  value: string
+  onChange: (v: string) => void
+  placeholder?: string
+  inputRef?: React.Ref<HTMLInputElement>
+}) {
+  const addrs = splitAddrs(value)
+  return (
+    <Flex align="start" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
+      <Text size="2" color="gray" style={{ minWidth: 44, lineHeight: 'var(--space-5)' }}>{label}</Text>
+      <Flex direction="column" gap="1" style={{ flex: 1, minWidth: 0 }}>
+        <TextField.Root
+          variant="soft"
+          size="1"
+          ref={inputRef}
+          aria-label={label}
+          placeholder={placeholder}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          style={{ border: 'none', background: 'transparent' }}
+        />
+        {addrs.length > 0 && (
+          <Flex gap="1" wrap="wrap" aria-label={t('{label}: {count} recipients', { label, count: addrs.length })}>
+            {addrs.map((a, i) => {
+              const ok = looksLikeAddress(a)
+              return (
+                <Badge
+                  key={i}
+                  size="1"
+                  variant="soft"
+                  color={ok ? 'gray' : 'red'}
+                  title={ok ? undefined : t('Not an email address')}
+                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                >
+                  {a}
+                </Badge>
+              )
+            })}
+          </Flex>
+        )}
+      </Flex>
+    </Flex>
+  )
+}
+
+/** "Sender name (account name)"; the account name alone when they match or no sender name is set. */
+function accountLabel(a: Account): string {
+  const name = a.display_name || a.username
+  const sender = a.sender_name?.trim()
+  return sender && sender !== name ? `${sender} (${name})` : name
 }
 
 export default function ComposeModal() {
@@ -723,7 +787,7 @@ export default function ComposeModal() {
         }}
         onDoubleClick={toggleFullscreen}
       >
-        <Heading id={titleId} size="2" style={{ color: 'white' }}>
+        <Heading id={titleId} size="2" style={{ color: 'var(--gray-1)' }}>
           {t(TITLES[compose.mode ?? 'new'])}
         </Heading>
         <Flex align="center" gap="3">
@@ -734,7 +798,7 @@ export default function ComposeModal() {
             title={fullscreen ? t('Exit full screen') : t('Full screen')}
             aria-label={fullscreen ? t('Exit full screen') : t('Full screen')}
             aria-pressed={fullscreen}
-            style={{ color: 'white' }}
+            style={{ color: 'var(--gray-1)' }}
           >
             <FullscreenIcon exit={fullscreen} />
           </IconButton>
@@ -745,7 +809,7 @@ export default function ComposeModal() {
             disabled={busy}
             title={t('Save draft and close')}
             aria-label={t('Save draft and close')}
-            style={{ color: 'white' }}
+            style={{ color: 'var(--gray-1)' }}
           >
             ✕
           </IconButton>
@@ -761,52 +825,16 @@ export default function ComposeModal() {
             <Select.Content>
               {accounts?.map((a) => (
                 <Select.Item key={a.id} value={a.id}>
-                  {a.display_name || a.username}
+                  {accountLabel(a)}
                 </Select.Item>
               ))}
             </Select.Content>
           </Select.Root>
         </Flex>
 
-        <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
-          <Text size="2" color="gray" style={{ minWidth: 44 }}>{t('To')}</Text>
-          <TextField.Root
-            variant="soft"
-            size="1"
-            ref={toInputRef}
-            aria-label={t('To')}
-            placeholder="recipient@example.com"
-            value={to}
-            onChange={(e) => setTo(e.target.value)}
-            style={{ flex: 1, border: 'none', background: 'transparent' }}
-          />
-        </Flex>
-
-        <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
-          <Text size="2" color="gray" style={{ minWidth: 44 }}>CC</Text>
-          <TextField.Root
-            variant="soft"
-            size="1"
-            placeholder=""
-            aria-label="CC"
-            value={cc}
-            onChange={(e) => setCc(e.target.value)}
-            style={{ flex: 1, border: 'none', background: 'transparent' }}
-          />
-        </Flex>
-
-        <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
-          <Text size="2" color="gray" style={{ minWidth: 44 }}>BCC</Text>
-          <TextField.Root
-            variant="soft"
-            size="1"
-            placeholder=""
-            aria-label="BCC"
-            value={bcc}
-            onChange={(e) => setBcc(e.target.value)}
-            style={{ flex: 1, border: 'none', background: 'transparent' }}
-          />
-        </Flex>
+        <RecipientField label={t('To')} value={to} onChange={setTo} placeholder="recipient@example.com" inputRef={toInputRef} />
+        <RecipientField label="CC" value={cc} onChange={setCc} />
+        <RecipientField label="BCC" value={bcc} onChange={setBcc} />
 
         <Flex align="center" gap="2" py="1" style={{ borderBottom: '1px solid var(--gray-4)' }}>
           <Text size="2" color="gray" style={{ minWidth: 44 }}>{t('Subject')}</Text>
@@ -830,7 +858,8 @@ export default function ComposeModal() {
           onSelect={(e) => {
             bodyCaretRef.current = e.currentTarget.selectionEnd
           }}
-          style={{ flex: 1, minHeight: 200, border: 'none', resize: 'none', padding: 'var(--space-2) 0' }}
+          // No tint: a colored body reads like quoted text.
+          style={{ flex: 1, minHeight: 200, border: 'none', resize: 'none', padding: 'var(--space-2) 0', background: 'transparent' }}
           variant="soft"
         />
 
