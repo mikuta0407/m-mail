@@ -14,6 +14,7 @@ import (
 
 	"github.com/mikuta0407/m-mail/internal/auth"
 	imappkg "github.com/mikuta0407/m-mail/internal/imap"
+	"github.com/mikuta0407/m-mail/internal/searchindex"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 
 	imap "github.com/emersion/go-imap/v2"
@@ -23,6 +24,8 @@ type SearchHandler struct {
 	db       *db.DB
 	sessions *auth.SessionStore
 	manager  *imappkg.AccountManager
+	// Index, if set, searches the account it serves (see search_index.go).
+	Index *searchindex.Client
 }
 
 func NewSearchHandler(database *db.DB, sessions *auth.SessionStore, manager *imappkg.AccountManager) *SearchHandler {
@@ -42,6 +45,10 @@ type searchResultItem struct {
 	Flags       []string          `json:"flags"`
 	Size        int64             `json:"size"`
 	Seen        bool              `json:"seen"`
+	// MessageID is set (and UID 0) for results of the search index: they are
+	// opened with /api/search/message. MailboxID is "" if the folder is not
+	// one of the account's (e.g. a local archive).
+	MessageID string `json:"message_id,omitempty"`
 }
 
 const (
@@ -70,6 +77,9 @@ const (
 // MAILBOX_NOT_FOUND, also when mailbox_id is unknown, 502 IMAP_ERROR). Across mailboxes, \Noselect ones are
 // skipped and failing ones are listed in failed_mailboxes with partial
 // set; only when every mailbox failed is the search an error.
+//
+// backend tells what was searched: "index" (see searchIndex) or "imap".
+// index_unavailable is set when IMAP stood in for an index that failed.
 func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	userID, _ := h.sessions.GetUserID(r)
 
@@ -181,6 +191,23 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	indexUnavailable := false
+	if h.Index.Serves(accountID) {
+		err := h.searchIndex(w, r, accountID, crit, mailboxes, specificMailboxID != "", offset, limit)
+		if err == nil {
+			return
+		}
+		if r.Context().Err() != nil {
+			writeError(w, http.StatusServiceUnavailable, "request cancelled", "CANCELLED")
+			return
+		}
+		// Terms the index cannot look up are no failure of the index.
+		if !errors.Is(err, searchindex.ErrUnsearchable) {
+			slog.Warn("search index failed, searching with IMAP", "account", accountID, "error", err)
+			indexUnavailable = true
+		}
+	}
+
 	client := h.manager.GetOpClient(accountID)
 	if client == nil {
 		writeError(w, http.StatusServiceUnavailable, "account not connected", "ACCOUNT_NOT_CONNECTED")
@@ -260,8 +287,10 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 		"limit":    limit,
 		"has_more": offset+len(results) < total && offset+limit <= maxSearchOffset,
 		// Some mailboxes could not be searched: the results are incomplete.
-		"partial":          len(failed) > 0,
-		"failed_mailboxes": failed,
+		"partial":           len(failed) > 0,
+		"failed_mailboxes":  failed,
+		"backend":           "imap",
+		"index_unavailable": indexUnavailable,
 	})
 }
 

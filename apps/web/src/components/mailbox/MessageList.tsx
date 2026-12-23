@@ -124,7 +124,7 @@ function DraggableMessageRow({
   async function handleForward() {
     try {
       const detail = await getMessage(mailboxId, msg.uid, uidValidity)
-      await openCompose(forwardOptions(detail, accountId, mailboxId, msg.uid))
+      await openCompose(forwardOptions(detail, accountId, { mailboxId, uid: msg.uid, uidValidity: detail.uid_validity }))
     } catch (err) {
       reportError(err, mailboxId, t('Failed to open message'))
     }

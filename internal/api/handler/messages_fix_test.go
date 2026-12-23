@@ -39,6 +39,7 @@ type messageEnv struct {
 	inbox   storagedb.Mailbox
 	archive storagedb.Mailbox
 	account string
+	search  *handler.SearchHandler
 }
 
 func newMessageEnv(t *testing.T) *messageEnv {
@@ -113,9 +114,14 @@ func newMessageEnv(t *testing.T) *messageEnv {
 	r.Post("/api/mailboxes/{mailboxID}/messages/{uid}/move", h.Move)
 	r.Delete("/api/mailboxes/{mailboxID}/messages/{uid}", h.Delete)
 	r.Get("/api/search", sh.Search)
+	r.Get("/api/search/message", sh.IndexedGet)
+	r.Get("/api/search/message/location", sh.IndexedLocation)
+	r.Get("/api/search/message/raw", sh.IndexedRaw)
+	r.Get("/api/search/message/attachments/{partID}", sh.IndexedAttachment)
+	r.Get("/api/search/message/inline/{cid}", sh.IndexedInline)
 	return &messageEnv{
 		t: t, user: user, db: db, userID: userID, cookies: sessionCookies(t, sessions, userID, 0),
-		router: r, events: events, inbox: inbox, archive: archive, account: acc.ID,
+		router: r, events: events, inbox: inbox, archive: archive, account: acc.ID, search: sh,
 	}
 }
 

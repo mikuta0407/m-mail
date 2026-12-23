@@ -150,6 +150,11 @@ func (h *MessageHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	writeMessageDetail(w, uid, fetched)
+}
+
+// writeMessageDetail responds with the parsed, sanitized message.
+func writeMessageDetail(w http.ResponseWriter, uid uint32, fetched imappkg.RawMessage) {
 	parsed, err := mimepkg.Parse(fetched.Raw)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "parse failed", "PARSE_ERROR")
@@ -218,7 +223,12 @@ func (h *MessageHandler) AttachmentGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	part, err := mimepkg.GetPart(fetched.Raw, partID)
+	writeAttachment(w, fetched.Raw, partID)
+}
+
+// writeAttachment responds with a part of raw as a download.
+func writeAttachment(w http.ResponseWriter, raw []byte, partID string) {
+	part, err := mimepkg.GetPart(raw, partID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "part not found", "NOT_FOUND")
 		return
@@ -269,7 +279,12 @@ func (h *MessageHandler) InlineGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, ct, err := mimepkg.GetPartByCID(fetched.Raw, cid)
+	writeInline(w, fetched.Raw, cid)
+}
+
+// writeInline responds with the inline image cid of raw.
+func writeInline(w http.ResponseWriter, raw []byte, cid string) {
+	data, ct, err := mimepkg.GetPartByCID(raw, cid)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "inline not found", "NOT_FOUND")
 		return
@@ -596,8 +611,12 @@ func (h *MessageHandler) RawGet(w http.ResponseWriter, r *http.Request) {
 		h.writeMailboxError(w, mailbox, "fetch raw message", err)
 		return
 	}
-	raw := fetched.Raw
+	writeRaw(w, r, fetched.Raw)
+}
 
+// writeRaw responds with the message source: as a download, or with
+// ?source=1 as text.
+func writeRaw(w http.ResponseWriter, r *http.Request, raw []byte) {
 	// Build a safe filename from the subject (only the header is needed).
 	filename := "message.eml"
 	if subject := mimepkg.Subject(raw); subject != "" {

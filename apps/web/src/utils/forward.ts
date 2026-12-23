@@ -42,14 +42,21 @@ export function replyThreading(msg: MessageDetail): { inReplyTo: string; referen
   }
 }
 
-/** Compose options for forwarding msg (mailboxId / uid locate the original). */
-export function forwardOptions(msg: MessageDetail, accountId: string, mailboxId: string, uid: number): ComposeOptions {
+/** Where a message is on the mail server. */
+export interface MessageLocation {
+  mailboxId: string
+  uid: number
+  uidValidity?: number
+}
+
+/** Compose options for forwarding msg. original is flagged as forwarded, if given. */
+export function forwardOptions(msg: MessageDetail, accountId: string, original?: MessageLocation): ComposeOptions {
   // A forward starts a new conversation: no In-Reply-To. References keeps
   // the link to the original so clients can still relate the two.
   return {
     accountId,
     mode: 'forward',
-    original: { mailboxId, uid, uidValidity: msg.uid_validity, action: 'forward' },
+    original: original && { ...original, action: 'forward' },
     replyTo: {
       messageId: msg.message_id ?? '',
       inReplyTo: '',

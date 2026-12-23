@@ -473,3 +473,68 @@ func StoreAndFetchFlags(ctx context.Context, client *Client, mailboxName string,
 	}
 	return currentFlags, err
 }
+
+// Located is a message found by its Message-ID.
+type Located struct {
+	UID         uint32
+	UIDValidity uint32
+	Flags       []string
+}
+
+// LocateMessageID finds the newest message of mailboxName with the
+// Message-ID messageID, or returns ErrMessageNotFound. Unlike
+// FindByMessageID it only searches, which keeps going through all mailboxes
+// of an account cheap.
+func LocateMessageID(ctx context.Context, client *Client, mailboxName, messageID string) (Located, error) {
+	var loc Located
+	want := normalizeMsgID(messageID)
+	if want == "" {
+		return loc, ErrMessageNotFound
+	}
+	err := client.Do(ctx, func(c *imapclient.Client) error {
+		selectData, err := selectMailbox(c, mailboxName, true, 0)
+		if err != nil {
+			return err
+		}
+		if selectData.NumMessages == 0 {
+			return ErrMessageNotFound
+		}
+		data, err := c.UIDSearch(&imap.SearchCriteria{
+			Header:  []imap.SearchCriteriaHeaderField{{Key: "Message-Id", Value: want}},
+			NotFlag: []imap.Flag{imap.FlagDeleted},
+		}, nil).Wait()
+		if err != nil {
+			return fmt.Errorf("search message-id: %w", err)
+		}
+		uids := data.AllUIDs()
+		if len(uids) == 0 {
+			return ErrMessageNotFound
+		}
+		// SEARCH matches substrings: compare the whole ID.
+		msgs, err := c.Fetch(imap.UIDSetNum(uids...), &imap.FetchOptions{
+			UID: true, Flags: true,
+			BodySection: []*imap.FetchItemBodySection{{
+				Specifier: imap.PartSpecifierHeader, HeaderFields: []string{"Message-Id"}, Peek: true,
+			}},
+		}).Collect()
+		if err != nil {
+			return fmt.Errorf("fetch message-ids: %w", err)
+		}
+		loc = Located{}
+		for _, m := range msgs {
+			if uint32(m.UID) <= loc.UID || len(m.BodySection) == 0 ||
+				normalizeMsgID(headerValue(m.BodySection[0].Bytes, "Message-Id")) != want {
+				continue
+			}
+			loc = Located{UID: uint32(m.UID), UIDValidity: selectData.UIDValidity, Flags: []string{}}
+			for _, f := range m.Flags {
+				loc.Flags = append(loc.Flags, string(f))
+			}
+		}
+		if loc.UID == 0 {
+			return ErrMessageNotFound
+		}
+		return nil
+	})
+	return loc, err
+}

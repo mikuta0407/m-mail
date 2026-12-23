@@ -66,6 +66,15 @@ export function applyFlagsToCache(queryClient: QueryClient, mailboxId: string, u
   })
 }
 
+/** Write the flags of a message opened from the search index into cached search results. */
+export function applyFlagsToIndexResults(queryClient: QueryClient, accountId: string, messageId: string, flags: string[]) {
+  queryClient.setQueriesData<SearchResponse>({ queryKey: ['search'] }, (old) => {
+    const hit = (r: SearchResponse['results'][number]) => r.account_id === accountId && r.message_id === messageId
+    if (!old?.results?.some(hit)) return old
+    return { ...old, results: old.results.map((r) => (hit(r) ? { ...r, flags, seen: flags.includes(SEEN) } : r)) }
+  })
+}
+
 /** Apply flags and refresh what depends on them (list order/filters, unread badges). */
 export function afterFlagsChanged(queryClient: QueryClient, mailboxId: string, uid: number, flags: string[]) {
   applyFlagsToCache(queryClient, mailboxId, uid, flags)

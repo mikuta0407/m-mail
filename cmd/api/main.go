@@ -17,6 +17,7 @@ import (
 	imapmanager "github.com/mikuta0407/m-mail/internal/imap"
 	"github.com/mikuta0407/m-mail/internal/netguard"
 	"github.com/mikuta0407/m-mail/internal/notify"
+	"github.com/mikuta0407/m-mail/internal/searchindex"
 	smtppkg "github.com/mikuta0407/m-mail/internal/smtp"
 	storagedb "github.com/mikuta0407/m-mail/internal/storage/db"
 	"github.com/mikuta0407/m-mail/static"
@@ -66,6 +67,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	var searchIndex *searchindex.Client
+	if cfg.SearchIndex.URL != "" {
+		searchIndex, err = searchindex.NewClient(cfg.SearchIndex)
+		if err != nil {
+			slog.Error("invalid SEARCH_INDEX_* configuration", "error", err)
+			os.Exit(1)
+		}
+	}
+
 	sessions := auth.NewSessionStore(cfg.SessionAuthKey, cfg.SessionEncKey, cfg.Secure)
 	broker := notify.NewBroker()
 	manager := imapmanager.NewAccountManager(database, broker, crypto)
@@ -108,6 +118,7 @@ func main() {
 		TrustedProxies:    cfg.TrustedProxies,
 		TrustedOrigins:    cfg.TrustedOrigins,
 		MaxAccounts:       cfg.MaxAccountsPerUser,
+		SearchIndex:       searchIndex,
 	})
 
 	server := &http.Server{

@@ -17,6 +17,7 @@ import (
 	"github.com/mikuta0407/m-mail/internal/auth"
 	imappkg "github.com/mikuta0407/m-mail/internal/imap"
 	"github.com/mikuta0407/m-mail/internal/notify"
+	"github.com/mikuta0407/m-mail/internal/searchindex"
 	"github.com/mikuta0407/m-mail/internal/storage/db"
 )
 
@@ -40,6 +41,8 @@ type RouterDeps struct {
 	TrustedOrigins []string
 	// MaxAccounts limits the mail accounts per user (0 = unlimited).
 	MaxAccounts int
+	// SearchIndex is the optional search index (nil = search with IMAP only).
+	SearchIndex *searchindex.Client
 }
 
 // NewRouter builds the HTTP router and returns the handler plus a cleanup
@@ -82,6 +85,7 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 	sigH := handler.NewSignatureHandler(deps.DB, deps.Sessions)
 	filterH := handler.NewFilterHandler(deps.DB, deps.Sessions, deps.Manager)
 	searchH := handler.NewSearchHandler(deps.DB, deps.Sessions, deps.Manager)
+	searchH.Index = deps.SearchIndex
 	loginLimiter := apimiddleware.NewRateLimiter(10, time.Minute)
 	// Failed logins per email address, whatever IPs they come from.
 	loginFailureLimiter := apimiddleware.NewRateLimiter(20, 15*time.Minute)
@@ -171,6 +175,11 @@ func NewRouter(deps RouterDeps) (http.Handler, func()) {
 
 			// Search
 			r.Get("/search", searchH.Search)
+			r.Get("/search/message", searchH.IndexedGet)
+			r.Get("/search/message/location", searchH.IndexedLocation)
+			r.Get("/search/message/raw", searchH.IndexedRaw)
+			r.Get("/search/message/attachments/{partID}", searchH.IndexedAttachment)
+			r.Get("/search/message/inline/{cid}", searchH.IndexedInline)
 
 			// SSE
 			r.Get("/events", handler.SSEEventsHandler(deps.Sessions, deps.DB, deps.Broker))

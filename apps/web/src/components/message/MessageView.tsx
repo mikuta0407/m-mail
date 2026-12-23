@@ -14,6 +14,10 @@ import {
   ScrollArea,
 } from '@radix-ui/themes'
 import { getMessage, updateFlags, attachmentURL, inlineURL, rawURL, sourceURL } from '../../api/messages'
+import {
+  getIndexedMessage, indexedAttachmentURL, indexedInlineURL, indexedRawURL, locateIndexedMessage,
+} from '../../api/search'
+import type { IndexedLocation } from '../../api/search'
 import { listAccounts } from '../../api/accounts'
 import { listMailboxes } from '../../api/mailboxes'
 import { APIError, handleUnauthorized, isAPIError } from '../../api/client'
@@ -21,8 +25,9 @@ import { useApp } from '../../store/AppContext'
 import { MAILBOX_NOT_FOUND, useLeaveGoneMailbox, useMailboxErrorHandler, useOpenDraft } from '../../hooks/useMessageActions'
 import { messageText } from '../../utils/htmlToText'
 import { formatAddresses, forwardOptions, replyThreading } from '../../utils/forward'
+import type { MessageLocation } from '../../utils/forward'
 import { isDraftsMailbox } from '../../utils/drafts'
-import { afterFlagsChanged, cachedUidValidity } from '../../utils/messageCache'
+import { afterFlagsChanged, applyFlagsToIndexResults, cachedUidValidity } from '../../utils/messageCache'
 import { useT, dateLocale } from '../../i18n'
 import type { EmailAddress, MessageDetail } from '../../api/types'
 
@@ -30,9 +35,16 @@ import type { EmailAddress, MessageDetail } from '../../api/types'
 const MESSAGE_TOO_LARGE = 'MESSAGE_TOO_LARGE'
 
 interface Props {
+  /** With indexedId: the folder the index knows, '' if not on the server. */
   mailboxId: string
   uid: number
   accountId: string
+  /**
+   * Message-ID of a message to show from the search index instead of the
+   * mail server (uid is then unused). What needs the server (flags, opening
+   * the folder) is offered once the message was found there.
+   */
+  indexedId?: string
 }
 
 /** Normalize Re: prefix: collapse multiple Re:/RE:/re: into a single "Re: " */
@@ -71,7 +83,7 @@ const REMOTE_CSS_IMPORT = /@import\s+(['"])\s*(https?:)?\/\/[^'"]*\1[^;]*;?/gi
  */
 function prepareMessageHTML(
   html: string,
-  opts: { blockRemote: boolean; mailboxId: string; uid: number; uidValidity?: number },
+  opts: { blockRemote: boolean; inlineSrc: (cid: string) => string },
 ): { html: string; blockedRemote: boolean } {
   // DOMParser documents are inert: nothing is fetched while we edit.
   const doc = new DOMParser().parseFromString(html, 'text/html')
@@ -83,7 +95,7 @@ function prepareMessageHTML(
     const src = img.getAttribute('src') ?? ''
     if (src.toLowerCase().startsWith('cid:')) {
       const cid = normalizeCID(src)
-      if (cid) img.setAttribute('src', inlineURL(opts.mailboxId, opts.uid, cid, opts.uidValidity))
+      if (cid) img.setAttribute('src', opts.inlineSrc(cid))
     } else if (opts.blockRemote && REMOTE_URL.test(src)) {
       img.removeAttribute('src')
       blockedRemote = true
@@ -182,7 +194,7 @@ function normalizeCID(value: string): string {
   return cid
 }
 
-export default function MessageView({ mailboxId, uid, accountId }: Props) {
+export default function MessageView({ mailboxId, uid, accountId, indexedId }: Props) {
   const t = useT()
   const { openCompose, user, blockRemoteImages, addToast } = useApp()
   const { reportError, handleStale } = useMailboxErrorHandler()
@@ -207,26 +219,46 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   )
   const openedUidValidityRef = useRef(initialUidValidity)
   const { data: msg, isLoading, isError, error, isFetching } = useQuery({
-    queryKey: ['message', mailboxId, uid],
+    queryKey: indexedId ? ['indexed-message', accountId, indexedId] : ['message', mailboxId, uid],
     queryFn: async () => {
+      if (indexedId) return getIndexedMessage(accountId, indexedId)
       const detail = await getMessage(mailboxId, uid, openedUidValidityRef.current)
       openedUidValidityRef.current ??= detail.uid_validity
       return detail
     },
   })
 
+  // Where the message is on the server. The index only knows the folder it
+  // was in at the last sync, and no UID.
+  const locationKey = ['indexed-location', accountId, indexedId, mailboxId]
+  const { data: indexedLocation, isError: locateFailed } = useQuery({
+    queryKey: locationKey,
+    queryFn: () => locateIndexedMessage(accountId, indexedId!, mailboxId),
+    enabled: !!indexedId && !!mailboxId,
+  })
+  const found = indexedLocation?.status === 'found' ? indexedLocation : undefined
+  const openedUidValidity = msg?.uid_validity
+  const location = useMemo<MessageLocation | undefined>(
+    () => !indexedId
+      ? { mailboxId, uid, uidValidity: openedUidValidity }
+      : found && { mailboxId: found.mailbox_id, uid: found.uid, uidValidity: found.uid_validity },
+    [indexedId, mailboxId, uid, openedUidValidity, found],
+  )
+  const flags = indexedId ? found?.flags : msg?.flags
+
   // The mailbox was reset: the uid in the URL means nothing any more.
   // The mailbox is gone from the server: go to the INBOX (unless the
   // refreshed folder list still has it: renamed on the server).
   const leaveGoneMailbox = useLeaveGoneMailbox()
   useEffect(() => {
+    if (indexedId) return
     if (isAPIError(error, 'UIDVALIDITY_CHANGED')) {
       handleStale(error, mailboxId)
       navigate(`/mailbox/${accountId}/${mailboxId}${search}`, { replace: true })
     } else if (isAPIError(error, MAILBOX_NOT_FOUND)) {
       void leaveGoneMailbox(accountId, mailboxId)
     }
-  }, [error, handleStale, leaveGoneMailbox, mailboxId, accountId, navigate, search])
+  }, [error, handleStale, leaveGoneMailbox, mailboxId, accountId, navigate, search, indexedId])
 
   const { data: accounts } = useQuery({
     queryKey: ['accounts'],
@@ -238,7 +270,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     queryFn: () => listMailboxes(accountId),
     enabled: !!accountId,
   })
-  const isDraft = isDraftsMailbox(mailboxes, mailboxId)
+  const isDraft = !!location && isDraftsMailbox(mailboxes, location.mailboxId)
 
   const blockRemote = blockRemoteImages && !imagesAllowed
   const htmlBody = msg?.html_body
@@ -246,16 +278,30 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   const { html: srcDoc, blockedRemote } = useMemo(
     () =>
       htmlBody
-        ? prepareMessageHTML(htmlBody, { blockRemote, mailboxId, uid, uidValidity: msgUidValidity })
+        ? prepareMessageHTML(htmlBody, {
+            blockRemote,
+            inlineSrc: (cid) => indexedId
+              ? indexedInlineURL(accountId, indexedId, cid)
+              : inlineURL(mailboxId, uid, cid, msgUidValidity),
+          })
         : { html: '', blockedRemote: false },
-    [htmlBody, blockRemote, mailboxId, uid, msgUidValidity],
+    [htmlBody, blockRemote, mailboxId, uid, msgUidValidity, accountId, indexedId],
   )
 
   const { mutate: markRead } = useMutation({
-    mutationFn: (uidValidity?: number) => updateFlags(mailboxId, uid, { add: ['\\Seen'] }, uidValidity),
-    onSuccess: (res) => afterFlagsChanged(queryClient, mailboxId, uid, res.flags),
-    onError: (err) => { handleStale(err, mailboxId) },
+    mutationFn: (at: MessageLocation) => updateFlags(at.mailboxId, at.uid, { add: ['\\Seen'] }, at.uidValidity),
+    onSuccess: (res, at) => flagsChanged(at, res.flags),
+    onError: (err, at) => { handleStale(err, at.mailboxId) },
   })
+
+  function flagsChanged(at: MessageLocation, next: string[]) {
+    afterFlagsChanged(queryClient, at.mailboxId, at.uid, next)
+    if (!indexedId) return
+    applyFlagsToIndexResults(queryClient, accountId, indexedId, next)
+    queryClient.setQueryData<IndexedLocation>(locationKey, (old) =>
+      old?.status === 'found' ? { ...old, flags: next } : old,
+    )
+  }
 
   // Mark read once per open (this component is keyed by mailbox + uid),
   // decided on the first settled load: a fresh cached copy, or else the
@@ -264,10 +310,10 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   // another client - is then left alone.
   const readDecidedRef = useRef(false)
   useEffect(() => {
-    if (readDecidedRef.current || !msg || isFetching) return
+    if (readDecidedRef.current || !msg || isFetching || !location) return
     readDecidedRef.current = true
-    if (!msg.flags.includes('\\Seen')) markRead(msg.uid_validity)
-  }, [msg, isFetching, markRead])
+    if (!flags?.includes('\\Seen')) markRead(location)
+  }, [msg, isFetching, markRead, location, flags])
 
   if (isLoading) {
     return (
@@ -304,7 +350,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     void openCompose({
       accountId,
       mode: 'reply',
-      original: { mailboxId, uid, uidValidity: msg.uid_validity, action: 'reply' },
+      original: location && { ...location, action: 'reply' },
       replyTo: {
         messageId: msg.message_id ?? '',
         ...replyThreading(msg),
@@ -317,7 +363,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
 
   function handleForward() {
     if (!msg) return
-    void openCompose(forwardOptions(msg, accountId, mailboxId, uid))
+    void openCompose(forwardOptions(msg, accountId, location))
   }
 
   function handleReplyAll() {
@@ -354,7 +400,7 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
     void openCompose({
       accountId,
       mode: 'replyAll',
-      original: { mailboxId, uid, uidValidity: msg.uid_validity, action: 'reply' },
+      original: location && { ...location, action: 'reply' },
       replyTo: {
         messageId: msg.message_id ?? '',
         ...replyThreading(msg),
@@ -367,7 +413,9 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
   }
 
   async function handleShowSource() {
-    const url = sourceURL(mailboxId, uid, msg?.uid_validity)
+    const url = indexedId
+      ? indexedRawURL(accountId, indexedId, true)
+      : sourceURL(mailboxId, uid, msg?.uid_validity)
     try {
       const res = await fetch(url)
       if (res.status === 401 && handleUnauthorized(url)) return
@@ -384,16 +432,14 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
 
   const safeSubject = (msg.subject || 'message').replace(/[/\\:*?"<>|]/g, '_')
 
-  const isFlagged = msg.flags.includes('\\Flagged')
+  const isFlagged = !!flags?.includes('\\Flagged')
 
   function toggleFlag() {
-    const uidValidity = msg?.uid_validity
-    const op = isFlagged
-      ? updateFlags(mailboxId, uid, { remove: ['\\Flagged'] }, uidValidity)
-      : updateFlags(mailboxId, uid, { add: ['\\Flagged'] }, uidValidity)
-    op.then(
-      (res) => afterFlagsChanged(queryClient, mailboxId, uid, res.flags),
-      (err: unknown) => reportError(err, mailboxId, t('Failed to update flag')),
+    if (!location) return
+    const at = location
+    updateFlags(at.mailboxId, at.uid, isFlagged ? { remove: ['\\Flagged'] } : { add: ['\\Flagged'] }, at.uidValidity).then(
+      (res) => flagsChanged(at, res.flags),
+      (err: unknown) => reportError(err, at.mailboxId, t('Failed to update flag')),
     )
   }
 
@@ -407,18 +453,20 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
         </Heading>
         <Flex justify="end" mt="2">
           <Flex gap="2" align="center" wrap="wrap" justify="end">
-            <IconButton variant="ghost" color={isFlagged ? 'amber' : 'gray'} onClick={toggleFlag} title={isFlagged ? t('Unflag') : t('Flag')}>
-              ★
-            </IconButton>
-            {isDraft && (
-              <Button size="2" onClick={() => void openDraft(accountId, mailboxId, uid, msg.uid_validity)}>
+            {location && (
+              <IconButton variant="ghost" color={isFlagged ? 'amber' : 'gray'} onClick={toggleFlag} title={isFlagged ? t('Unflag') : t('Flag')}>
+                ★
+              </IconButton>
+            )}
+            {isDraft && location && (
+              <Button size="2" onClick={() => void openDraft(accountId, location.mailboxId, location.uid, location.uidValidity)}>
                 {t('Edit draft')}
               </Button>
             )}
             <Button size="2" variant="soft" onClick={handleReply}>{t('Reply')}</Button>
             <Button size="2" variant="soft" onClick={handleReplyAll}>{t('Reply All')}</Button>
             <Button size="2" variant="soft" onClick={handleForward}>{t('Forward')}</Button>
-            <a href={rawURL(mailboxId, uid, msg.uid_validity)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none' }}>
+            <a href={indexedId ? indexedRawURL(accountId, indexedId) : rawURL(mailboxId, uid, msg.uid_validity)} download={`${safeSubject}.eml`} style={{ textDecoration: 'none' }}>
               <Button size="2" variant="soft" color="gray" asChild>
                 <span>⬇ eml</span>
               </Button>
@@ -455,7 +503,9 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
             {msg.attachments.map((att) => (
               <a
                 key={att.part_id}
-                href={attachmentURL(mailboxId, uid, att.part_id, msg.uid_validity)}
+                href={indexedId
+                  ? indexedAttachmentURL(accountId, indexedId, att.part_id)
+                  : attachmentURL(mailboxId, uid, att.part_id, msg.uid_validity)}
                 download={att.filename}
                 style={{ textDecoration: 'none' }}
               >
@@ -467,6 +517,35 @@ export default function MessageView({ mailboxId, uid, accountId }: Props) {
           </Flex>
         )}
       </Box>
+
+      {/* Copy from the search index: where the message is on the server */}
+      {indexedId && (
+        <Flex
+          align="center"
+          gap="3"
+          px="4"
+          py="2"
+          role="status"
+          style={{ flexShrink: 0, background: 'var(--gray-3)', borderBottom: '1px solid var(--gray-5)' }}
+        >
+          <Text size="2" color="gray" style={{ flex: 1 }}>
+            {!mailboxId
+              ? t('This message is in the local archive, not on the mail server.')
+              : found
+              ? t('Copy from the search index. To move or delete the message, open its folder.')
+              : indexedLocation?.status === 'missing'
+              ? t('This message is no longer on the mail server. Showing the copy from the search index.')
+              : indexedLocation || locateFailed
+              ? t('Could not check whether this message is still on the mail server. Showing the copy from the search index.')
+              : t('Looking for this message on the mail server…')}
+          </Text>
+          {found && (
+            <Button size="1" variant="soft" onClick={() => navigate(`/mailbox/${accountId}/${found.mailbox_id}/${found.uid}`)}>
+              {t('Open in folder')}
+            </Button>
+          )}
+        </Flex>
+      )}
 
       {/* Image blocking banner */}
       {blockedRemote && (

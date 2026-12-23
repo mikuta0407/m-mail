@@ -186,6 +186,12 @@ export default function SearchPage() {
   }
 
   function handleResultClick(item: SearchResultItem) {
+    if (item.message_id) {
+      const params = new URLSearchParams({ account_id: item.account_id, message_id: item.message_id })
+      if (item.mailbox_id) params.set('mailbox_id', item.mailbox_id)
+      navigate(`/search/message?${params.toString()}`)
+      return
+    }
     navigate(`/mailbox/${item.account_id}/${item.mailbox_id}/${item.uid}`)
   }
 
@@ -329,6 +335,16 @@ export default function SearchPage() {
                 </Callout.Text>
               </Callout.Root>
             )}
+            {results.index_unavailable && (
+              <Callout.Root color="amber" size="1" mb="3" role="status">
+                <Callout.Text>{t('The search index is not available, so the mail server was searched instead. Archived mail is not included.')}</Callout.Text>
+              </Callout.Root>
+            )}
+            {results.recent_incomplete && (
+              <Callout.Root color="amber" size="1" mb="3" role="status">
+                <Callout.Text>{t('Mail received recently could not all be searched, so new messages may be missing.')}</Callout.Text>
+              </Callout.Root>
+            )}
             <Flex align="center" justify="between" mb="3">
               <Text size="2" color="gray" style={{ display: 'block' }}>
                 {results.total === 0
@@ -372,7 +388,7 @@ export default function SearchPage() {
               <Flex direction="column" gap="0">
                 {results.results.map((item) => (
                   <ResultRow
-                    key={`${item.mailbox_id}-${item.uid}`}
+                    key={item.message_id ? `id-${item.message_id}` : `${item.mailbox_id}-${item.uid}`}
                     item={item}
                     mailbox={resultMailboxes.find((m) => m.id === item.mailbox_id)}
                     onClick={handleResultClick}

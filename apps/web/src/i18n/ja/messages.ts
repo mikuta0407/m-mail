@@ -65,5 +65,16 @@ export const messages: Record<string, string> = {
   'Remote images are blocked.': 'リモート画像はブロックされています。',
   'Load images': '画像を表示',
   'message body': 'メール本文',
+  'This message is in the local archive, not on the mail server.': 'このメールはローカルのアーカイブにあり、メールサーバーにはありません。',
+  'Copy from the search index. To move or delete the message, open its folder.':
+    '検索インデックスのコピーです。移動や削除をするには、フォルダで開いてください。',
+  'This message is no longer on the mail server. Showing the copy from the search index.':
+    'このメールはメールサーバーにありません。検索インデックスのコピーを表示しています。',
+  'Could not check whether this message is still on the mail server. Showing the copy from the search index.':
+    'このメールがメールサーバーに残っているか確認できませんでした。検索インデックスのコピーを表示しています。',
+  'Looking for this message on the mail server…': 'メールサーバー上のメールを探しています…',
+  'Open in folder': 'フォルダで開く',
+  'Back to results': '検索結果に戻る',
+  'No message to show.': '表示するメールがありません。',
   'Message Source': 'メールのソース',
 }

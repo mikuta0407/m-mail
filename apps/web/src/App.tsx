@@ -15,6 +15,7 @@ import FiltersPage from './pages/FiltersPage'
 const FiltersJsonPage = lazy(() => import('./pages/FiltersJsonPage'))
 import AccountsPage from './pages/AccountsPage'
 import SearchPage from './pages/SearchPage'
+import IndexedMessagePage from './pages/IndexedMessagePage'
 
 function AuthGate({ children }: { children: React.ReactNode }) {
   const { user, setUser } = useApp()
@@ -95,6 +96,7 @@ export default function App() {
         />
         <Route path="accounts" element={<AccountsPage />} />
         <Route path="search" element={<SearchPage />} />
+        <Route path="search/message" element={<IndexedMessagePage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

@@ -76,6 +76,7 @@ The following areas are implemented enough that they are no longer tracked as op
 - Visible account deletion errors in the Accounts page.
 - MIME regression tests for ISO-2022-JP headers/body and RFC 2047 attachment filenames.
 - Documented default signature behavior for compose/reply/forward.
+- Optional notmuch search index (`cmd/searchd`, `SEARCH_INDEX_*`) with IMAP fallback, IMAP search for mail not indexed yet, and indexed copies located on the server by Message-ID.
 - Paginated `/api/search` results with frontend Previous/Next controls.
 - Documented local browser preferences as local-only for the MVP.
 - Documented the current Vite chunk-size warning as accepted for the MVP.

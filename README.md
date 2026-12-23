@@ -25,7 +25,7 @@ As of 2026-06-18:
 - IMAP mailbox discovery and cached unread counts
 - Message list, message detail, flag updates, mark-all-read, folder sync
 - Server-side message sorting by date/from/subject (`UID SORT` when the server supports it)
-- IMAP search across one mailbox or all account mailboxes
+- IMAP search across one mailbox or all account mailboxes, or through an optional [notmuch](https://notmuchmail.org/) index
 - Automatic mail filters with source mailbox scoping, AND/OR condition matching, IMAP move actions, and on-demand runs over existing mail
 - HTML email sanitization with bluemonday
 - Attachment download with safe content headers
@@ -163,6 +163,10 @@ All runtime configuration comes from environment variables or `.env`.
 | `TRUSTED_PROXIES` | no | Comma-separated IPs/CIDRs of reverse proxies (e.g. `127.0.0.1,10.0.0.0/8`) whose `X-Forwarded-For` / `X-Real-IP` are trusted for the client IP. Unset: these headers are ignored. Set this when running behind a proxy, otherwise all clients share the proxy's login rate-limit bucket |
 | `TRUSTED_ORIGINS` | no | Public origins the browser uses, for a reverse proxy that rewrites the `Host` header (comma-separated, `mail.example.com` or `https://mail.example.com`). CSRF protection compares `Origin` with `Host`; without this, a rewritten Host makes every state-changing request, including login, fail with `403 CSRF_ORIGIN_INVALID`. Preferably have the proxy forward `Host` (nginx: `proxy_set_header Host $host;`) |
 | `ALLOW_PRIVATE_MAIL_HOSTS` | no | Default `false`: IMAP/SMTP hosts that resolve to loopback, private or link-local addresses are rejected (prevents using the server to reach internal services). Set to `true` if your mail server is on the LAN or localhost |
+| `SEARCH_INDEX_URL` | no | URL of a search index server (see [Search Index](#search-index-optional)). Unset (default): searches use IMAP. Must be `https://`, or `http://` on a loopback address. `HTTP_PROXY` is not used for it |
+| `SEARCH_INDEX_TOKEN` | with the URL | The server's `SEARCHD_TOKEN` |
+| `SEARCH_INDEX_ACCOUNT_ID` | with the URL | ID of the one m-mail account whose mail is in the index: the `<id>` in the address `/mailbox/<id>/...` of its folders. No other account can reach the index |
+| `SEARCH_INDEX_CA_FILE` | no | PEM file with the certificate (or CA) to trust for the server instead of the system's CAs, for a self-signed one |
 
 ## Architecture
 
@@ -236,6 +240,64 @@ For the current MVP these remain local preferences rather than server-side setti
 - Mail with an unknown or wrong charset label (`cp932`, `ISO-2022-JP-2`, 8-bit bodies declared `us-ascii`, ...) is decoded by guessing the Japanese charset. `format=flowed` text mail is reflowed for display.
 - Search finds mail containing every whitespace-separated term (wrap a phrase in `"..."` to keep it together). The recipient condition matches To and Cc. Date conditions use the date shown in the list (the Date header, else the received time) in the browser's time zone and include both the start and end day.
 - If some folders could not be searched, the results found are shown with a warning. Servers that cannot search non-ASCII text (no CHARSET UTF-8) return an error.
+
+## Search Index (Optional)
+
+IMAP searches are only as fast as the mail server. If the mail of an account is also synced to Maildirs that [notmuch](https://notmuchmail.org/) indexes (e.g. with mbsync), m-mail can search that index instead. `cmd/searchd` is a small read-only HTTP server for it that runs on the host of the index, as the user owning it; it needs the `notmuch` command.
+
+```text
+Browser -> m-mail --(HTTPS + token)--> searchd -> notmuch index, Maildirs
+              `---(IMAP)---> mail server
+```
+
+Build it with `make build-searchd` (`bin/searchd`) and configure it with environment variables:
+
+| Variable | Description |
+|----------|-------------|
+| `SEARCHD_TOKEN` | Required. Shared secret of at least 32 characters |
+| `SEARCHD_LISTEN` | Listen address, default `127.0.0.1:8090`. Any address that is not loopback requires TLS and `SEARCHD_ALLOW_FROM` |
+| `SEARCHD_TLS_CERT`, `SEARCHD_TLS_KEY` | PEM files. The certificate must be valid for the host name or IP address in `SEARCH_INDEX_URL` |
+| `SEARCHD_ALLOW_FROM` | Comma-separated IPs/CIDRs of allowed clients |
+| `SEARCHD_IMAP_ROOT` | Folder of the synced IMAP folders, relative to notmuch's mail root. Default: the mail root itself. Mail outside it (e.g. a local archive) is searched too and shown as not being on the server |
+| `SEARCHD_NOTMUCH` | The notmuch command, default `notmuch` |
+| `NOTMUCH_CONFIG`, `XAPIAN_CJK_NGRAM` | Passed on to notmuch. If the index was built with `XAPIAN_CJK_NGRAM=1` (needed to find Chinese, Japanese and Korean words), set it here as well, or such words are not found |
+
+```sh
+# /etc/m-mail-searchd.env (chmod 600)
+SEARCHD_LISTEN=:8090
+SEARCHD_TOKEN=<openssl rand -hex 32>
+SEARCHD_TLS_CERT=/etc/m-mail-searchd/cert.pem
+SEARCHD_TLS_KEY=/etc/m-mail-searchd/key.pem
+SEARCHD_ALLOW_FROM=192.0.2.10
+SEARCHD_IMAP_ROOT=imap
+XAPIAN_CJK_NGRAM=1
+```
+
+```ini
+# /etc/systemd/system/m-mail-searchd.service
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mail-owner
+EnvironmentFile=/etc/m-mail-searchd.env
+ExecStart=/usr/local/bin/searchd
+Restart=on-failure
+ProtectSystem=strict
+ProtectHome=read-only
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then set the `SEARCH_INDEX_*` variables of m-mail (see [Configuration](#configuration)).
+
+- Folder paths must match the IMAP folder names with `/` between the levels, as mbsync writes them with `SubFolders Verbatim` and `INBOX` next to the other folders.
+- Mail that arrived after the newest indexed message is searched with IMAP and listed first, for up to 5 seconds; a warning says if that was not enough. If the index cannot be reached, the whole search uses IMAP and a warning says so.
+- The index finds words, not parts of words: `meeting` also finds `meetings`, but `meet` needs a wildcard (`meet*`, at least 3 letters) to do so. Terms without any letter or digit are searched with IMAP.
+- Folder and read/flagged state in results are as of the last sync. An opened result shows the indexed copy at once, and is meanwhile looked up on the mail server by its Message-ID; when found, it can be flagged and opened in its folder. Messages deleted on the server but still in the Maildirs say so.
 
 ## Compose Behavior
 
@@ -334,7 +396,7 @@ A filter file can also be written by hand. Exporting an existing filter gives a 
 ## Non-Goals For The Current MVP
 
 - OAuth2 provider login
-- Offline mail cache or full-text indexing
+- Offline mail cache or a built-in full-text index (an external notmuch index can be used)
 - Shared mailboxes, delegation, or admin console features
 - Caching message bodies or attachments in SQLite
 

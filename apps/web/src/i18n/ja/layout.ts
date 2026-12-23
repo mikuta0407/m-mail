@@ -83,6 +83,8 @@ export const layout: Record<string, string> = {
   'Search failed: {reason}': '検索に失敗しました：{reason}',
   'Some folders could not be searched, so results may be incomplete: {folders}': '一部のフォルダを検索できなかったため、結果が不完全な可能性があります：{folders}',
   'Some folders could not be searched, so results may be incomplete.': '一部のフォルダを検索できなかったため、結果が不完全な可能性があります。',
+  'The search index is not available, so the mail server was searched instead. Archived mail is not included.': '検索インデックスを利用できないため、メールサーバーを検索しました。アーカイブのメールは含まれません。',
+  'Mail received recently could not all be searched, so new messages may be missing.': '最近届いたメールの一部を検索できなかったため、新しいメールが結果に含まれていない可能性があります。',
   '0 results': '0 件',
   '{n} results': '{n} 件',
   'Showing {start}-{end} of {total}': '{total} 件中 {start}〜{end} 件を表示',

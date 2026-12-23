@@ -23,7 +23,7 @@ GmailライクなUIを備えた、セルフホスト型のWeb IMAP/SMTPメール
 - IMAPメールボックス検出と未読数キャッシュ
 - メッセージ一覧、詳細、フラグ更新、既読化、フォルダ同期
 - 日付/差出人/件名によるサーバー側ソート(SORT対応サーバーでは `UID SORT`)
-- 単一メールボックスまたはアカウント横断IMAP検索
+- 単一メールボックスまたはアカウント横断IMAP検索。任意で [notmuch](https://notmuchmail.org/) のインデックスも利用可能
 - ソースメールボックス条件、AND/OR条件、IMAP移動を使った自動メールフィルタと既存メールへの手動実行
 - bluemondayによるHTMLメールサニタイズ
 - 安全なコンテンツヘッダ付き添付ファイルダウンロード
@@ -149,6 +149,10 @@ cd apps/web && npm run build
 | `TRUSTED_PROXIES` | no | `X-Forwarded-For` / `X-Real-IP` を信頼するリバースプロキシのIP/CIDR(カンマ区切り、例 `127.0.0.1,10.0.0.0/8`)。未設定ならこれらのヘッダは無視。プロキシ配下では設定しないと全クライアントがログインレート制限を共有する |
 | `TRUSTED_ORIGINS` | no | リバースプロキシが `Host` ヘッダを書き換える場合に、ブラウザから見た公開オリジンを列挙(カンマ区切り、`mail.example.com` または `https://mail.example.com` 形式)。CSRF保護は `Origin` と `Host` を照合するため、未設定でHostが書き換わると、ログインを含む全ての変更リクエストが `403 CSRF_ORIGIN_INVALID` になる。基本はプロキシで `Host` を転送する(nginxなら `proxy_set_header Host $host;`)ことを推奨 |
 | `ALLOW_PRIVATE_MAIL_HOSTS` | no | デフォルト `false`: ループバック/プライベート/リンクローカルアドレスに解決されるIMAP/SMTPホストを拒否(サーバー経由で内部サービスに到達されるのを防ぐ)。メールサーバーがLAN内やlocalhostにある場合は `true` |
+| `SEARCH_INDEX_URL` | no | 検索インデックスサーバーのURL([検索インデックス](#検索インデックス任意)を参照)。未設定(デフォルト)ではIMAPで検索。`https://` が必須(ループバックアドレスのみ `http://` 可)。`HTTP_PROXY` は使わない |
+| `SEARCH_INDEX_TOKEN` | URL設定時 | サーバーの `SEARCHD_TOKEN` |
+| `SEARCH_INDEX_ACCOUNT_ID` | URL設定時 | インデックスにメールが入っているm-mailアカウント(1つ)のID。そのアカウントのフォルダを開いたときのアドレス `/mailbox/<id>/...` の `<id>`。他のアカウントからはインデックスを使えない |
+| `SEARCH_INDEX_CA_FILE` | no | システムのCAの代わりに信頼する証明書(またはCA)のPEMファイル。自己署名証明書用 |
 
 ## アーキテクチャ
 
@@ -208,6 +212,64 @@ MVPではメッセージ本文や添付をDBにキャッシュしません。メ
 - 文字コード名が不明・誤っているメール(`cp932`、`ISO-2022-JP-2`、`us-ascii` 宣言の8bit本文など)は、日本語の文字コードを推定してデコードします。`format=flowed` のテキストメールは改行を復元して表示します。
 - 検索語は空白区切りの各語をすべて含むメールを探します(`"..."` で囲むと1語として扱います)。宛先条件は To と Cc の両方を対象とします。期間条件は一覧に表示される日付(Date ヘッダー、無ければ受信日時)を閲覧しているブラウザのタイムゾーンで判定し、開始日・終了日を含みます。
 - 一部のフォルダを検索できなかった場合は、検索できた分の結果とともに警告を表示します。サーバーが日本語検索(CHARSET UTF-8)に対応していない場合はエラーになります。
+
+## 検索インデックス(任意)
+
+IMAP検索の速さはメールサーバー次第です。アカウントのメールをMaildirにも同期し(mbsyncなど)、[notmuch](https://notmuchmail.org/) でインデックスしている場合は、代わりにそのインデックスを検索できます。`cmd/searchd` はそのための小さな読み取り専用HTTPサーバーで、インデックスのあるホスト上で、インデックスの所有ユーザーとして動かします。`notmuch` コマンドが必要です。
+
+```text
+ブラウザ -> m-mail --(HTTPS + トークン)--> searchd -> notmuchインデックス、Maildir
+               `---(IMAP)---> メールサーバー
+```
+
+`make build-searchd` でビルドし(`bin/searchd`)、環境変数で設定します。
+
+| 変数 | 説明 |
+|------|------|
+| `SEARCHD_TOKEN` | 必須。32文字以上の共有シークレット |
+| `SEARCHD_LISTEN` | 待ち受けアドレス。デフォルト `127.0.0.1:8090`。ループバック以外ではTLSと `SEARCHD_ALLOW_FROM` が必須 |
+| `SEARCHD_TLS_CERT`, `SEARCHD_TLS_KEY` | PEMファイル。証明書は `SEARCH_INDEX_URL` のホスト名またはIPアドレスに対して有効なこと |
+| `SEARCHD_ALLOW_FROM` | 接続を許可するIP/CIDR(カンマ区切り) |
+| `SEARCHD_IMAP_ROOT` | 同期したIMAPフォルダの置き場所(notmuchのメールルートからの相対パス)。デフォルトはメールルート自体。この外にあるメール(ローカルのアーカイブなど)も検索対象になり、サーバーにないメールとして表示される |
+| `SEARCHD_NOTMUCH` | notmuchコマンド。デフォルト `notmuch` |
+| `NOTMUCH_CONFIG`, `XAPIAN_CJK_NGRAM` | notmuchにそのまま渡される。`XAPIAN_CJK_NGRAM=1` で作成したインデックス(日本語などの検索に必要)では、ここでも設定しないと日本語の語が見つからない |
+
+```sh
+# /etc/m-mail-searchd.env (chmod 600)
+SEARCHD_LISTEN=:8090
+SEARCHD_TOKEN=<openssl rand -hex 32>
+SEARCHD_TLS_CERT=/etc/m-mail-searchd/cert.pem
+SEARCHD_TLS_KEY=/etc/m-mail-searchd/key.pem
+SEARCHD_ALLOW_FROM=192.0.2.10
+SEARCHD_IMAP_ROOT=imap
+XAPIAN_CJK_NGRAM=1
+```
+
+```ini
+# /etc/systemd/system/m-mail-searchd.service
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mail-owner
+EnvironmentFile=/etc/m-mail-searchd.env
+ExecStart=/usr/local/bin/searchd
+Restart=on-failure
+ProtectSystem=strict
+ProtectHome=read-only
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+その後、m-mail側の `SEARCH_INDEX_*` を設定します([設定](#設定)を参照)。
+
+- フォルダのパスは、IMAPのフォルダ名の階層を `/` で区切ったものと一致している必要があります。mbsyncでは `SubFolders Verbatim` を使い、`INBOX` を他のフォルダと同じ場所に置きます。
+- インデックス内の最新メールより後に届いたメールは、最大5秒までIMAPで検索し、先頭に表示します。時間内に終わらなければ警告を表示します。インデックスに接続できないときは、全体をIMAPで検索し、その旨を表示します。
+- インデックスは語単位で検索します。`meeting` は `meetings` にも一致しますが、`meet` で見つけるにはワイルドカードが必要です(`meet*`、3文字以上)。文字も数字も含まない検索語はIMAPで検索します。
+- 結果のフォルダと既読・フラグの状態は最後の同期時点のものです。結果を開くとインデックスのコピーをすぐに表示し、並行してMessage-IDでメールサーバー上のメールを探します。見つかればフラグの変更やフォルダでの表示ができます。サーバーで削除されMaildirにだけ残っているメールは、その旨を表示します。
 
 ## Compose挙動
 
@@ -306,7 +368,7 @@ MVPではメッセージ本文や添付をDBにキャッシュしません。メ
 ## 現MVPの非目標
 
 - OAuth2プロバイダログイン
-- オフラインメールキャッシュや全文索引
+- オフラインメールキャッシュや内蔵の全文索引(外部のnotmuchインデックスは利用可能)
 - 共有メールボックス、委任、管理コンソール機能
 - メッセージ本文や添付のSQLiteキャッシュ
 

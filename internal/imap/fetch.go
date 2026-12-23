@@ -31,6 +31,8 @@ type MessageHeader struct {
 	Flags   []string  `json:"flags"`
 	Size    int64     `json:"size"`
 	Seen    bool      `json:"seen"`
+	// MessageID is the Message-ID without angle brackets ("" if absent).
+	MessageID string `json:"-"`
 }
 
 var (
@@ -193,6 +195,7 @@ func fetchHeaderPage(c *imapclient.Client, uids []imap.UID) ([]MessageHeader, er
 		}
 		if m.Envelope != nil {
 			h.Subject = decodeHeader(m.Envelope.Subject)
+			h.MessageID = m.Envelope.MessageID
 			if !m.Envelope.Date.IsZero() {
 				h.Date = m.Envelope.Date
 			}

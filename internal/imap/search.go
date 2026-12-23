@@ -28,6 +28,9 @@ type SearchCriteria struct {
 	Since    time.Time // zero = no limit
 	Before   time.Time // zero = no limit
 	Location *time.Location
+	// ArrivedSince limits the search to messages received (INTERNALDATE) on
+	// or after its calendar date. Zero = no limit.
+	ArrivedSince time.Time
 }
 
 // localDates reports whether crit has a date range to compare in
@@ -93,6 +96,7 @@ func SearchTerms(s string) []string {
 // \Deleted are left out (as in list views) and every term must match.
 func buildSearchCriteria(crit SearchCriteria) *imap.SearchCriteria {
 	sc := listCriteria()
+	sc.Since = crit.ArrivedSince
 	// TEXT matches the header and body, so a word of the Cc (or any other
 	// header) is found by the free-text query too.
 	sc.Text = append(sc.Text, SearchTerms(crit.Query)...)

@@ -10,6 +10,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/mikuta0407/m-mail/internal/searchindex"
 )
 
 type Config struct {
@@ -45,6 +47,10 @@ type Config struct {
 	// MaxMessageSize is the largest message (bytes) the server loads to
 	// display or download it (MAX_MESSAGE_SIZE_MB, default 50).
 	MaxMessageSize int64
+
+	// SearchIndex is the optional search index server (SEARCH_INDEX_*).
+	// Without a URL, searches use IMAP only.
+	SearchIndex searchindex.Config
 }
 
 func Load() (*Config, error) {
@@ -103,7 +109,7 @@ func Load() (*Config, error) {
 		cfg.AllowRegistration = &b
 	}
 
-	proxies, err := parsePrefixes(os.Getenv("TRUSTED_PROXIES"))
+	proxies, err := ParsePrefixes(os.Getenv("TRUSTED_PROXIES"))
 	if err != nil {
 		return nil, fmt.Errorf("TRUSTED_PROXIES: %w", err)
 	}
@@ -114,6 +120,13 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("TRUSTED_ORIGINS: %w", err)
 	}
 	cfg.TrustedOrigins = origins
+
+	cfg.SearchIndex = searchindex.Config{
+		URL:       os.Getenv("SEARCH_INDEX_URL"),
+		Token:     os.Getenv("SEARCH_INDEX_TOKEN"),
+		CAFile:    os.Getenv("SEARCH_INDEX_CA_FILE"),
+		AccountID: os.Getenv("SEARCH_INDEX_ACCOUNT_ID"),
+	}
 
 	secretHex := mustEnv("APP_SECRET_KEY")
 	key, err := decodeHexKey(secretHex, 32)
@@ -192,9 +205,9 @@ func (c *Config) SlogLevel() slog.Level {
 	return l
 }
 
-// parsePrefixes parses a comma-separated list of IPs and CIDRs.
+// ParsePrefixes parses a comma-separated list of IPs and CIDRs.
 // A bare IP is treated as a single-address prefix.
-func parsePrefixes(s string) ([]netip.Prefix, error) {
+func ParsePrefixes(s string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for _, item := range strings.Split(s, ",") {
 		item = strings.TrimSpace(item)

@@ -8,7 +8,7 @@ endif
 # does not walk node_modules, where some npm packages ship stray .go files.
 GO_PKGS := ./...
 
-.PHONY: dev-api dev-web build build-web migrate migrate-down test vet lint docker-build docker-up docker-down
+.PHONY: dev-api dev-web build build-searchd build-web migrate migrate-down test vet lint docker-build docker-up docker-down
 
 # Run API server (requires .env or environment variables set)
 dev-api:
@@ -21,6 +21,10 @@ dev-web:
 # Build frontend into static/dist, then build Go binary (single binary with embedded frontend)
 build: build-web
 	go build -o bin/m-mail ./cmd/api
+
+# Build the optional search index server (runs on the notmuch host)
+build-searchd:
+	go build -o bin/searchd ./cmd/searchd
 
 # Build frontend only
 build-web:
